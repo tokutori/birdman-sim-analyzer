@@ -1,0 +1,5 @@
+/target
+# TORICA measured data is never stored in this repository (see README "Data policy").
+# The fetch script clones TORICA's repositories into a cache OUTSIDE this tree.
+/data/
+*.local.csv

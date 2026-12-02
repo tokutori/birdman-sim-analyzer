@@ -1,0 +1,16 @@
+[package]
+name = "birdman-sim-analyzer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+description = "Evaluation harness for birdman-sim-physics: behaviour inspection and comparison against real aircraft-design tools and measured flight data. Evaluation only; not a blocking gate."
+
+[dependencies]
+birdman-sim-physics = { git = "https://github.com/tokutori/birdman-sim-physics", rev = "296bff4a1a31f1d699ca78375c19591d4dadbb93" }
+plotters = "0.3"
+
+[profile.dev]
+# The physics tick is evaluated at 100 Hz for up to ~90 s of flight; keep the
+# harness usable in debug builds while release stays the reference.
+opt-level = 2
