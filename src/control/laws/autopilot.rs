@@ -112,6 +112,18 @@ pub struct AutopilotParams {
     /// the feedforward deflection, leaving the commanded speed
     /// seen by the outer speed loop unfiltered.
     pub feedforward_tau_s: f64,
+    /// Monotone flare reference altitude: after flare entry the
+    /// scheduled speed reads the minimum-so-far of the
+    /// low-passed altitude instead of the instantaneous
+    /// altitude, so a slight balloon-up cannot command a
+    /// pitch-down restoration through the steep flare schedule
+    /// (the roughly 3.5 s altitude-loop oscillation). 0
+    /// disables (default); 1 enables. Swept and rejected as
+    /// the default: stage2 pitch rate calms to about
+    /// [-1.8, +1.8] deg/s, but the ratchet pulls deeper under
+    /// gust/bias draws and Monte Carlo stall-break exceedance
+    /// rises to 6/60 with a lower mean.
+    pub flare_monotone_altitude: f64,
 }
 
 impl Default for AutopilotParams {
@@ -134,8 +146,9 @@ impl Default for AutopilotParams {
             speed_floor_mps: 8.2,
             speed_floor_gain_rad_per_mps: 0.06,
             speed_derivative_pitch_gain_rad_per_mps2: 0.0,
-            flare_commanded_speed_tau_s: 0.3,
+            flare_commanded_speed_tau_s: 0.08,
             feedforward_tau_s: 0.0,
+            flare_monotone_altitude: 0.0,
         }
     }
 }
@@ -161,6 +174,7 @@ impl AutopilotParams {
             "ap-kdv" => self.speed_derivative_pitch_gain_rad_per_mps2 = value,
             "ap-flare-cmd-tau" => self.flare_commanded_speed_tau_s = value,
             "ap-ff-tau" => self.feedforward_tau_s = value,
+            "ap-flare-monotone" => self.flare_monotone_altitude = value,
             _ => return false,
         }
         true
@@ -196,6 +210,10 @@ pub struct ElevatorAutopilot {
     elevator_saturated_low: bool,
     /// Low-passed trim feedforward deflection (rad).
     feedforward_rad: Option<f64>,
+    /// Low-passed altitude (m) and its minimum-so-far after
+    /// flare entry, for the monotone flare reference.
+    filtered_altitude_m: Option<f64>,
+    flare_reference_altitude_m: Option<f64>,
 }
 
 impl ElevatorAutopilot {
@@ -223,6 +241,8 @@ impl ElevatorAutopilot {
             elevator_saturated_high: false,
             elevator_saturated_low: false,
             feedforward_rad: None,
+            filtered_altitude_m: None,
+            flare_reference_altitude_m: None,
         }
     }
 
@@ -250,7 +270,25 @@ impl ElevatorAutopilot {
 
 impl ControlLaw for ElevatorAutopilot {
     fn step(&mut self, input: &EstimatedState, dt_s: f64) -> ActuatorCommand {
-        let scheduled_speed = self.commanded_speed_mps(input.altitude_m, input.headwind_mps);
+        // Monotone flare reference (optional): low-pass the
+        // altitude (0.3 s, so rangefinder negative spikes do not
+        // latch the reference) and, once in the flare band, hold
+        // its minimum-so-far as the schedule reference altitude.
+        let filtered_altitude = self.filtered_altitude_m.get_or_insert(input.altitude_m);
+        let alt_alpha = dt_s / (0.3 + dt_s);
+        *filtered_altitude += alt_alpha * (input.altitude_m - *filtered_altitude);
+        let schedule_altitude_m = if self.params.flare_monotone_altitude > 0.0
+            && input.altitude_m < self.params.flare_start_altitude_m + 0.5
+        {
+            let reference = self
+                .flare_reference_altitude_m
+                .get_or_insert(*filtered_altitude);
+            *reference = reference.min(*filtered_altitude);
+            *reference
+        } else {
+            input.altitude_m
+        };
+        let scheduled_speed = self.commanded_speed_mps(schedule_altitude_m, input.headwind_mps);
         // Commanded-speed low-pass, continued through the flare
         // band: the launch ramp (0.3 s, as sf-v5) removes the
         // step speed error at t = 0, and keeping the filter in
@@ -258,7 +296,13 @@ impl ControlLaw for ElevatorAutopilot {
         // 2.5 m and amplified by the steep flare schedule —
         // from reaching the trim feedforward unfiltered. The
         // flare schedule itself moves slowly (seconds), so the
-        // lag costs no schedule tracking.
+        // lag costs no schedule tracking. The 0.08 s default is
+        // swept (0 to 0.3 s): 0.3 s excites a roughly 3.5 s
+        // altitude-loop oscillation through the steep schedule
+        // (ideal 361.8 m, Monte Carlo mean 286.8 m), while
+        // 0.08 s still cuts the 10 Hz-class rangefinder noise
+        // and keeps ideal 363.5 m and Monte Carlo mean 296.0 m;
+        // the lower tail is identical across the sweep.
         let tau_s = if input.altitude_m >= self.params.flare_start_altitude_m {
             0.3
         } else {

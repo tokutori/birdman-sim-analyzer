@@ -224,6 +224,7 @@ pub const TUNE_KEYS: &[&str] = &[
     "ap-kdv",
     "ap-flare-cmd-tau",
     "ap-ff-tau",
+    "ap-flare-monotone",
     "est-beta",
     "human-delay",
     "human-decision",

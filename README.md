@@ -289,31 +289,45 @@ exit, ideal / stage2 / stage3):
   theta bias hides from the alpha proxy; the alpha-proxy guard
   has no flare release (robust flare: lower tail before mean).
   It defaults to the vertical-acceleration fusion estimator
-  (`--estimator vertical`; see below). Ideal 361.8 m,
-  stage2 353.0 m, stage3 314.2 m (custom exit; Ryukai exit
+  (`--estimator vertical`; see below). Ideal 363.5 m,
+  stage2 349.6 m, stage3 315.3 m (custom exit; Ryukai exit
   479.3 / 462.3 / 365.4 m before the 2026-12-12 review fixes).
   The flare sink term ramps in over the 0.5 m above the flare
   start and its gain is 0.16 rad per m/s (swept: lower gains
   calm the flare pitch-rate limit cycle and cut stall
   exceedance, at some Monte Carlo mean cost; estimator BETA
   and speed-derivative damping sweeps did not help). The
-  commanded-speed low-pass (0.3 s) continues through the flare
+  commanded-speed low-pass continues through the flare
   band instead of releasing at the flare start: unfiltered, the
   steep altitude schedule connected rangefinder noise straight
   through the trim feedforward to the elevator (flare-band
-  pitch rate beyond 225 m [-3.21, +2.95] deg/s at stage2);
-  filtered it is [-1.82, +2.72] deg/s and stage2 gains 4.6 m
-  (348.4 to 353.0 m, ahead of the allocated law's 352.2 m),
-  at an ideal-observation cost of 1.5 m. Filtering only the
-  feedforward (`--tune ap-ff-tau`) was weaker on both counts
-  and is left off. Monte Carlo
-  (60 runs, stage-3 draws): custom mean 286.8 m, p50 286.1,
-  p10 155.3, p5 121.4, min 86.4, stall-break exceedance 1/60 —
-  the mean is below the unfiltered form's 297.5 m (p50 299.9,
-  p10 155.5, p5 121.4, exceedance 2/60), about half of it one
-  favourable ballooning draw (567.1 m) the filtered schedule
-  no longer produces; the lower tail is unchanged and stall
-  exceedance halves —
+  pitch rate beyond 225 m [-3.21, +2.95] deg/s at stage2).
+  Its time constant is swept (`--tune ap-flare-cmd-tau`, 0 to
+  0.3 s): 0.3 s calms the high-frequency pitch rate
+  ([-1.82, +2.72] deg/s, stage2 353.0 m on the default seed)
+  but the added phase lag excites a roughly 3.5 s
+  altitude-loop oscillation through the steep schedule (ideal
+  361.8 m, smoothed sink-rate peak-to-peak 0.125 m/s beyond
+  240 m, Monte Carlo mean 286.8 m / p50 286.1). The 0.08 s
+  default still cuts the 10 Hz-class rangefinder noise while
+  the 0.28 Hz phase lag falls to about a quarter: ideal
+  363.5 m, sink peak-to-peak 0.083 m/s, stage2 349.6 m
+  (six-seed mean 349.2 m, ahead of 0.3 s at 347.3 m; the
+  single-seed 353.0 m was seed-specific), Monte Carlo mean
+  296.0 m / p50 299.5. The lower tail (p10 155.4, p5 121.4,
+  min 86.4) is identical across the whole sweep; stall-break
+  exceedance is 2/60 at 0.08 s against 1/60 at 0.3 s.
+  Filtering only the feedforward (`--tune ap-ff-tau`) was
+  weaker on both counts and is left off. A monotone flare
+  reference (`--tune ap-flare-monotone=1`: scheduled speed
+  from the minimum-so-far of the 0.3 s low-passed altitude
+  after flare entry) calms stage2 pitch rate to about
+  [-1.8, +1.8] deg/s and gains ideal distance (363.9 m), but
+  the ratchet pulls deeper under gust/bias draws: Monte Carlo
+  mean 288.2 m, p10 152.0, stall exceedance 6/60. It is left
+  off by default. Monte Carlo
+  (60 runs, stage-3 draws): custom mean 296.0 m, p50 299.5,
+  p10 155.4, p5 121.4, min 86.4, stall-break exceedance 2/60 —
   against the allocated law's 285.4 / 285.3 / 129.5 / 107.7 /
   79.0 / 1. Ryukai mean 399.6, p10 212.8, p5 157.0 (allocated:
   396.0 / 202.1 / 156.7). Error sensitivity (custom, design-exact
@@ -362,6 +376,13 @@ exit, ideal / stage2 / stage3):
   experiment overrides, off by default: at human perception
   and movement rates the altitude-based flare balloon is the
   honest reference, and its cost is part of the human limit.
+  Reference only (defaults unchanged): raising the time-ramp
+  floor (`--tune human-flare-floor`) stops the ramp at a
+  higher target speed and avoids the stall — at an 8 s ramp,
+  floor 1.45 m gives 345.4 m with max alpha 6.89 deg (contact
+  7.86 m/s), floor 1.50 m gives 332.0 m / 5.30 deg, floor
+  1.55 m gives 300.8 m / 5.96 deg. The 1.45 m form is a
+  no-stall human-speed reference, not the default law.
 - `combined-separated` (combined, fully separated roles): CG
   flies the sf-v5 trim/speed law; the elevator is only a
   high-pass pitch-rate damper (gain 0.6 rad per rad/s, 1.0 s
