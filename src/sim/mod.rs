@@ -809,13 +809,13 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
                         [1]
                     .to_degrees(),
                     pilot_velocity_mps: terminal.flight_state().pilot_velocity_mps(),
-                    alpha_hat_deg: controller
-                        .alpha_estimate_rad()
-                        .map_or(f64::NAN, f64::to_degrees),
-                    e_alpha_deg: match (sensors.datum_alpha_rad, controller.alpha_estimate_rad()) {
-                        (Some(true_alpha), Some(hat)) => (true_alpha - hat).to_degrees(),
-                        _ => f64::NAN,
-                    },
+                    // No controller update happens at the
+                    // contact instant, so there is no alpha_hat
+                    // contemporaneous with this sample; pairing
+                    // the held estimate with terminal true alpha
+                    // would misstate e_alpha.
+                    alpha_hat_deg: f64::NAN,
+                    e_alpha_deg: f64::NAN,
                 });
                 break;
             }

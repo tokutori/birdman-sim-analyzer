@@ -189,17 +189,31 @@ fn file_hash(path: &std::path::Path) -> String {
     }
 }
 
-/// Analyzer commit at run time (the working tree the binary was
-/// launched from), or "unknown" outside a git checkout.
+/// Analyzer commit of the checkout this binary was built
+/// from (the manifest directory, not the caller's working
+/// directory — running from another repo must not record
+/// that repo's HEAD), with `-dirty` appended when the tree
+/// has uncommitted changes, or "unknown" outside a git
+/// checkout.
 fn analyzer_commit() -> String {
-    let output = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let head = std::process::Command::new("git")
+        .args(["-C", manifest_dir, "rev-parse", "HEAD"])
         .output();
-    match output {
+    let commit = match head {
         Ok(output) if output.status.success() => {
             String::from_utf8_lossy(&output.stdout).trim().to_string()
         }
-        _ => "unknown".to_string(),
+        _ => return "unknown".to_string(),
+    };
+    let dirty = std::process::Command::new("git")
+        .args(["-C", manifest_dir, "status", "--porcelain"])
+        .output()
+        .is_ok_and(|output| output.status.success() && !output.stdout.is_empty());
+    if dirty {
+        format!("{commit}-dirty")
+    } else {
+        commit
     }
 }
 
@@ -207,7 +221,7 @@ fn analyzer_commit() -> String {
 /// analyzer commit, physics pin and model version, measured-data
 /// identity, CLI arguments and seed. Interpretation is kept out;
 /// this is identification only.
-fn provenance(input: Option<&std::path::Path>, seed: Option<u64>) -> String {
+fn provenance(input: Option<&std::path::Path>, seed: Option<String>) -> String {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (physics_rev, physics_crate_version) = physics_pin();
     let mut text = format!(
@@ -230,7 +244,7 @@ fn provenance(input: Option<&std::path::Path>, seed: Option<u64>) -> String {
         ));
     }
     if let Some(seed) = seed {
-        text.push_str(&format!("; seed {seed}"));
+        text.push_str(&format!("; {seed}"));
     }
     text
 }
@@ -1203,6 +1217,7 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
             &tune,
         );
     }
+    let run_seed = scenario.conditions.map(|conditions| conditions.seed);
     let run = run_flight(RunSpec {
         division: Division::new(mask, scenario.observation),
         controller: build_controller(&BuildSpec {
@@ -1294,7 +1309,10 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
         "distance: displacement {:.1} m, track length {:.1} m, projected {:.1} m",
         last.distance_m, last.track_length_m, last.projected_distance_m
     );
-    println!("{}", provenance(None, None));
+    println!(
+        "{}",
+        provenance(None, run_seed.map(|seed| format!("seed {seed}")))
+    );
     match run.contact_time_s() {
         Some(t) => println!("flight time (water contact): {t:.2} s"),
         None => println!("flight time: no water contact within the time cap"),
@@ -1765,7 +1783,16 @@ fn run_monte_carlo(
     if non_finite_runs > 0 {
         println!("numerical-failure runs excluded from statistics: {non_finite_runs} / {runs}");
     }
-    println!("{}", provenance(None, Some(seed_base)));
+    println!(
+        "{}",
+        provenance(
+            None,
+            Some(format!(
+                "seed_set {}, seed_base {seed_base} (run seeds seed_base + run index)",
+                seed_set.name()
+            ))
+        )
+    );
     println!("wrote {}", csv_path.display());
     Ok(())
 }
@@ -1837,7 +1864,10 @@ fn run_error_sensitivity(
         "benchmark (design-exact): distance {benchmark_m:.1} m, contact alpha {benchmark_alpha:.2} deg, stall margin (max alpha) {benchmark_margin:.2} deg, termination {}",
         benchmark_termination.label()
     );
-    println!("{}", provenance(None, Some(base_conditions.seed)));
+    println!(
+        "{}",
+        provenance(None, Some(format!("seed {}", base_conditions.seed)))
+    );
     println!(
         "{:<20} {:<16} {:>22} {:>22} {:>22} {:>22} {:>10}",
         "item", "1 sigma", "-2 sigma", "-1 sigma", "+1 sigma", "+2 sigma", "worst dm"

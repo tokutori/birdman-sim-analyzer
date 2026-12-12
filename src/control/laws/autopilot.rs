@@ -233,6 +233,9 @@ pub struct ElevatorAutopilot {
     /// flare entry, for the monotone flare reference.
     filtered_altitude_m: Option<f64>,
     flare_reference_altitude_m: Option<f64>,
+    /// Effective guard threshold at the most recent update
+    /// (altitude-released), for guard evaluation.
+    last_guard_threshold_rad: f64,
 }
 
 impl ElevatorAutopilot {
@@ -243,6 +246,7 @@ impl ElevatorAutopilot {
         fixed_pilot_position_m: f64,
         params: AutopilotParams,
     ) -> Self {
+        let last_guard_threshold_rad = params.alpha_guard_threshold_rad;
         Self {
             params,
             schedule,
@@ -262,6 +266,7 @@ impl ElevatorAutopilot {
             feedforward_rad: None,
             filtered_altitude_m: None,
             flare_reference_altitude_m: None,
+            last_guard_threshold_rad,
         }
     }
 
@@ -289,7 +294,7 @@ impl ElevatorAutopilot {
 
 impl ControlLaw for ElevatorAutopilot {
     fn alpha_guard_threshold_rad(&self) -> f64 {
-        self.params.alpha_guard_threshold_rad
+        self.last_guard_threshold_rad
     }
 
     fn step(&mut self, input: &EstimatedState, dt_s: f64) -> ActuatorCommand {
@@ -444,6 +449,7 @@ impl ControlLaw for ElevatorAutopilot {
         } else {
             self.params.alpha_guard_threshold_rad
         };
+        self.last_guard_threshold_rad = guard_threshold;
         elevator_rad = elevator_rad.max(alpha_guard_floor_rad(
             alpha_proxy_rad(input),
             guard_threshold,

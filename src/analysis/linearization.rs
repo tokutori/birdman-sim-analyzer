@@ -170,7 +170,12 @@ pub fn linearize(speed_mps: f64) -> Linearization {
     // alpha_dot row first (q_dot substitutes it for the
     // Cm_alpha_dot term).
     let a_alpha_u = -(2.0 * lift_n / v) / (TOTAL_MASS_KG * v);
-    let a_alpha_alpha = -(qbar * area_m2 * cl_alpha) / (TOTAL_MASS_KG * v);
+    // Gravity enters through gamma = theta - alpha in both
+    // rows: d(-g sin gamma)/d alpha = +g cos gamma in the
+    // speed row, d(g cos gamma / V)/d alpha = +g sin gamma / V
+    // in the alpha row (the theta partials are the negatives).
+    let a_alpha_alpha =
+        -(qbar * area_m2 * cl_alpha) / (TOTAL_MASS_KG * v) + GRAVITY_MPS2 * gamma0.sin() / v;
     let a_alpha_q = 1.0 - (qbar * area_m2 * cl_q * chord_m / (2.0 * v)) / (TOTAL_MASS_KG * v);
     let a_alpha_theta = -(GRAVITY_MPS2 * gamma0.sin()) / v;
     let moment_scale = qbar * area_m2 * chord_m / IYY_KG_M2;
@@ -178,7 +183,7 @@ pub fn linearize(speed_mps: f64) -> Linearization {
     let a_matrix = [
         [
             -(2.0 * drag_n / v) / TOTAL_MASS_KG,
-            -(qbar * area_m2 * cd_alpha) / TOTAL_MASS_KG,
+            -(qbar * area_m2 * cd_alpha) / TOTAL_MASS_KG + GRAVITY_MPS2 * gamma0.cos(),
             0.0,
             -GRAVITY_MPS2 * gamma0.cos(),
         ],
@@ -403,11 +408,22 @@ mod tests {
         // simulation shows the same 10-11 s oscillation
         // (results/metrics.md), against 4.5 s measured — a
         // known model discrepancy, reproduced here rather
-        // than hidden.
+        // than hidden. With the gravity terms in the alpha
+        // column included it is damped (lambda about
+        // -0.104 +/- 0.656i, period about 9.6 s), not
+        // slightly unstable as a gravity-free alpha column
+        // suggested.
         assert!(
             (7.0..13.0).contains(&periods[1]),
             "phugoid {} s",
             periods[1]
         );
+        let phugoid = lin
+            .eigenvalues
+            .iter()
+            .filter(|e| e.1 > 1e-9)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("phugoid pair");
+        assert!(phugoid.0 < 0.0, "phugoid damped: {phugoid:?}");
     }
 }

@@ -399,8 +399,14 @@ impl<L: ControlLaw> FlightController for EstimatingController<L> {
             Observation::Sensors(frame) => self.estimator.step(frame, dt_s),
             Observation::Ideal(state) => state.to_estimated(self.alpha_source),
         };
-        self.last_alpha_rad = estimate.alpha_rad;
         if self.until_sample_s <= 1e-9 {
+            // Record alpha_hat only when the law actually
+            // updates: that is the value its guard terms saw,
+            // held between sampled updates like the command.
+            // (Recording the estimator's every-tick value
+            // paired a fresher estimate with the guard
+            // evaluation than the guard ever saw.)
+            self.last_alpha_rad = estimate.alpha_rad;
             // The law sees the sample period as its step, as
             // established (50 Hz updates of a law whose filters
             // are tuned in seconds).

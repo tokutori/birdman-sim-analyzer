@@ -194,7 +194,8 @@ exit, ideal / stage2 / stage3):
   has no flare release (robust flare: lower tail before mean).
   It defaults to the vertical-acceleration fusion estimator
   (`--estimator vertical`; see below). Ideal 348.2 m,
-  stage2 346.5 m, stage3 313.9 m (custom exit; the earlier
+  stage2 345.8 m, stage3 313.9 m (custom exit, current after
+  the 2026-12-12 external-review fixes; the earlier
   363.5 / 349.6 / 315.3 m form is `--tune ap-flare-start=2.0
   --tune ap-guard-threshold=0.130`). Lower-tail retune
   (2026-12-12): decomposing the Monte Carlo worst runs
@@ -254,7 +255,11 @@ exit, ideal / stage2 / stage3):
   the ratchet pulls deeper under gust/bias draws: Monte Carlo
   mean 288.2 m, p10 152.0, stall exceedance 6/60. It is left
   off by default. Monte Carlo
-  (60 runs, stage-3 draws, robust retune above): custom
+  (60 runs, stage-3 draws, robust retune above; figures in
+  this paragraph are the pre-review-fix measurement, kept as
+  history — current after the 2026-12-12 external-review
+  fixes: mean 307.8 m, p50 311.9, p10 175.1, p5 156.2,
+  stall-break exceedance 4/60): custom
   mean 308.6 m, p50 313.9, p10 167.7, p5 120.8, min 87.0,
   stall-break exceedance 1/60 — against the allocated
   law's 285.4 / 285.3 / 129.5 / 107.7 / 79.0 / 1. Ryukai mean 399.6, p10 212.8, p5 157.0 (allocated:
@@ -315,10 +320,13 @@ exit, ideal / stage2 / stage3):
   flies the sf-v5 trim/speed law; the elevator is only a
   high-pass pitch-rate damper (gain 0.6 rad per rad/s, 1.0 s
   corner) plus the alpha-proxy stall guard, with no steady trim
-  to fight the CG channel or pay trim drag. Ideal 365.6 /
-  485.7 m, stage2 327.7 / 461.0 m, stage3 267.9 / 363.3 m;
-  Monte Carlo custom mean 269.1, p10 126.9, p5 107.9,
-  exceedance 3/60. Better than the frequency-split allocation
+  to fight the CG channel or pay trim drag. Ideal 365.7 m,
+  stage2 313.2 m (custom exit, current after the
+  2026-12-12 external-review fixes; the pre-fix measurement
+  was ideal 365.6 / 485.7 m, stage2 327.7 / 461.0 m,
+  stage3 267.9 / 363.3 m, Monte Carlo custom mean 269.1,
+  p10 126.9, p5 107.9, exceedance 3/60 — kept as history);
+  current Monte Carlo custom mean 267.1, p10 148.3. Better than the frequency-split allocation
   under delay (stage2 303.8 m, MC mean 270.5 / p10 137.2) on
   stage2 distance, still behind elevator-only in the tail: the
   delayed CG channel is the weak element in every combined

@@ -2,6 +2,14 @@
 
 ### Real-world constraint layers (actuator / observation / estimator)
 
+> 数値の履歴について: 本節前段（External-review fixes 節より前）の
+> 数値は 2026-12-12 の外部レビュー修正（センサ取付位置、フレア
+> 状態機械、鉛直風推定等）より前の測定であり、履歴として残す。
+> 現行の代表値は README の表と External-review fixes 節が正である。
+> 例えば combined-separated stage2 は前段の 327.7 m ではなく
+> 現行 313.2 m、elevator-autopilot の MC60 は平均 307.8 m・
+> p10 175.1 m・失速超過 4/60 である。
+
 The divisions above fly on true state with zero delay.
 `--realworld <preset>` selects the plant/actuator/sensor/
 environment conditions and pairs them with the realistic-sensors
@@ -194,9 +202,16 @@ messages. Physics is unchanged.
    tail strip relations with assumptions printed. At
    9.25 m/s: CL_alpha +6.136, Cm_alpha -0.765, CL_q +2.271,
    Cm_q -8.071, Cm_alpha_dot -0.960, Cm_delta_e -1.135 /rad.
-   Short period 2.36 s (damping 0.914); phugoid 9.64 s and
-   slightly unstable, consistent with the hands-off
-   simulation's 10.9 s and far from the measured 4.5 s.
+   Short period 2.29 s (damping 0.905); phugoid 9.58 s and
+   damped (lambda -0.104 +/- 0.656i, damping ratio 0.157),
+   consistent with the hands-off simulation's 10.9 s
+   oscillation and far from the measured 4.5 s. (An earlier
+   assembly omitted the gravity terms in the alpha column —
+   d(-g sin gamma)/d alpha = +g cos gamma and
+   d(g cos gamma / V)/d alpha = +g sin gamma / V with
+   gamma = theta - alpha — and reported the phugoid as
+   9.64 s and slightly unstable; that instability was an
+   artifact of the missing terms.)
 6. **Seed sets**: `--seed-set training|validation|test`
    (bases 1000 / 100000 / 200000, disjoint). Tuning used
    training; test is reserved for final representative

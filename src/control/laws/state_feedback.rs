@@ -380,6 +380,9 @@ pub struct AutoController {
     /// Lagged commanded speed (m/s) of the launch speed ramp (see
     /// `Schedule::launch_speed_ramp_tau_s`).
     ramped_commanded_speed_mps: Option<f64>,
+    /// Effective guard threshold at the most recent update
+    /// (altitude-released), for guard evaluation.
+    last_guard_threshold_rad: f64,
 }
 
 impl AutoController {
@@ -398,6 +401,7 @@ impl AutoController {
             filtered_trim_alpha_derivative_rad_s: 0.0,
             flare: crate::control::laws::flare::FlareStateMachine::new(),
             ramped_commanded_speed_mps: None,
+            last_guard_threshold_rad: ALPHA_GUARD_RAD,
         }
     }
 
@@ -536,6 +540,7 @@ impl AutoController {
 
         let speed_error = commanded_speed - sensors.airspeed_mps;
         let guard_threshold = self.alpha_guard_threshold_rad(sensors.altitude_m);
+        self.last_guard_threshold_rad = guard_threshold;
         // Guard alpha from the plan's source. The wrapper
         // always supplies a value for that source (true alpha
         // or the estimator's alpha_hat); the fallback proxy
@@ -825,5 +830,9 @@ impl StateFeedbackRevision {
 impl crate::control::ControlLaw for AutoController {
     fn step(&mut self, input: &EstimatedState, dt_s: f64) -> ActuatorCommand {
         AutoController::step(self, input, dt_s)
+    }
+
+    fn alpha_guard_threshold_rad(&self) -> f64 {
+        self.last_guard_threshold_rad
     }
 }
