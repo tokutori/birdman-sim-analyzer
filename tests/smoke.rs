@@ -543,6 +543,10 @@ fn custom_exit_elevator_only_division_runs() {
         stdout.contains("distance (ground): 372.6 m"),
         "elevator-only distance not reproduced: {stdout}"
     );
+    assert!(
+        stdout.contains("elevator-only, controller elevator-only"),
+        "division label missing from custom-exit log: {stdout}"
+    );
     let csv = std::fs::read_to_string(out_dir.join("sim-elevator-only-custom.csv"))
         .expect("read elevator-only CSV");
     let header: Vec<&str> = csv.lines().next().expect("header").split(',').collect();
@@ -593,4 +597,159 @@ fn custom_exit_combined_division_runs() {
         stdout.contains("distance (ground): 368.9 m"),
         "combined distance not reproduced: {stdout}"
     );
+    assert!(
+        stdout.contains("CG+elevator combined, controller cg-plus-elevator"),
+        "division label missing from custom-exit log: {stdout}"
+    );
+}
+
+#[test]
+fn custom_exit_realworld_ideal_reproduces_elevator_only() {
+    // The ideal-observation real-world preset is a pass-through:
+    // it must reproduce the established elevator-only distance
+    // exactly, proving the constraint layers are inert when off.
+    let out_dir = temp_dir("out-realworld-ideal");
+    let output = binary()
+        .args([
+            "--custom-exit",
+            "--exit-speed",
+            "8.0",
+            "--exit-altitude",
+            "11.0",
+            "--exit-pitch-deg",
+            "-5",
+            "--headwind",
+            "2",
+            "--controller",
+            "elevator-only",
+            "--realworld",
+            "ideal",
+            "--out-dir",
+        ])
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "realworld ideal failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("distance (ground): 372.6 m"),
+        "ideal preset did not reproduce elevator-only: {stdout}"
+    );
+}
+
+#[test]
+fn custom_exit_realworld_stage2_runs() {
+    // Stage 2 (servo + trim drag + observation errors + estimator
+    // + sampling/delay + alpha-free law), deterministic seed 1:
+    // 351.9 m, about 21 m behind the stage-1 baseline (373.3 m),
+    // contact alpha 6.56 deg (margin about 2.0 deg to the stall
+    // break, against about 0.0 deg at stage 1).
+    let out_dir = temp_dir("out-realworld-stage2");
+    let output = binary()
+        .args([
+            "--custom-exit",
+            "--exit-speed",
+            "8.0",
+            "--exit-altitude",
+            "11.0",
+            "--exit-pitch-deg",
+            "-5",
+            "--headwind",
+            "2",
+            "--controller",
+            "elevator-only",
+            "--realworld",
+            "stage2",
+            "--out-dir",
+        ])
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "realworld stage2 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("distance (ground): 351.9 m"),
+        "stage2 distance not reproduced: {stdout}"
+    );
+}
+
+#[test]
+fn monte_carlo_realworld_runs() {
+    // Small Monte Carlo (stage-3 draws) smoke run: statistics and
+    // the per-run CSV are produced.
+    let out_dir = temp_dir("out-monte-carlo");
+    let output = binary()
+        .args([
+            "--custom-exit",
+            "--exit-speed",
+            "8.0",
+            "--exit-altitude",
+            "11.0",
+            "--exit-pitch-deg",
+            "-5",
+            "--headwind",
+            "2",
+            "--controller",
+            "elevator-only",
+            "--monte-carlo",
+            "3",
+            "--out-dir",
+        ])
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "monte carlo failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("monte carlo: 3 runs"),
+        "monte carlo summary missing: {stdout}"
+    );
+    assert!(
+        out_dir.join("monte-carlo-elevator-only.csv").exists(),
+        "monte carlo CSV missing"
+    );
+}
+
+#[test]
+fn cli_rejects_silent_misparses() {
+    // Missing values, unparsable numbers and mode-mismatched options
+    // must error instead of silently falling back to defaults.
+    for args in [
+        vec!["--custom-exit", "--exit-speed"],
+        vec!["--custom-exit", "--exit-speed", "fast"],
+        vec!["--custom-exit", "--headwind", "nan"],
+        vec!["--data-dir"],
+        vec!["--log-file"],
+        vec!["--probe", "--cg-only"],
+        vec!["--monte-carlo", "3"],
+        vec!["--custom-exit", "--hands-off", "--controller", "legacy-pi"],
+        vec!["--custom-exit", "--cg-only"],
+        vec!["--headwind", "2"],
+        // Division controllers outside --custom-exit: the comparison
+        // and log-file modes fly fixed Auto/CgOnly modes whose runner
+        // discards the elevator channel, so these must error instead
+        // of silently flying hands-off under the division label.
+        vec!["--controller", "elevator-only"],
+        vec!["--controller", "cg-plus-elevator", "--cg-only"],
+        vec!["--log-file", "x.csv", "--controller", "elevator-only"],
+    ] {
+        let output = binary().args(&args).output().expect("binary runs");
+        assert!(
+            !output.status.success(),
+            "args {args:?} unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 }

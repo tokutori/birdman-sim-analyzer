@@ -8,6 +8,7 @@ mod chart;
 mod controller;
 mod measured;
 mod metrics;
+mod realworld;
 mod simulate;
 
 use std::error::Error;
@@ -18,10 +19,11 @@ use chart::{ChartSeries, draw_overlay};
 use controller::{ControllerKind, Gains};
 use measured::{load_measured, load_measured_csv};
 use metrics::{FlightMetrics, SeriesPoint, TransientAnalysis, analyze_transient, compute_metrics};
+use realworld::{RealWorldConfig, RwChannel};
 use simulate::{
     ExitState, FlightMode, FlightRun, RYUKAI_EXIT_STATE, run_flight_mode,
     run_flight_mode_from_headwind_controller, run_flight_mode_gains,
-    run_flight_mode_gains_controller,
+    run_flight_mode_gains_controller, run_flight_realworld,
 };
 
 /// Commanded airspeed of the best-glide run (m/s): the rebuilt aircraft's
@@ -41,9 +43,28 @@ fn main() -> ExitCode {
     }
 }
 
+/// Parses one finite numeric option value, erroring on a missing
+/// or unparsable value instead of silently falling back to a
+/// default (a typo must not change the flight being evaluated).
+fn parse_finite(value: Option<&String>, option: &str) -> Result<f64, Box<dyn Error>> {
+    let value = value.ok_or_else(|| format!("{option} needs a value"))?;
+    let parsed: f64 = value
+        .parse()
+        .map_err(|_| format!("{option} needs a numeric value, got: {value}"))?;
+    if !parsed.is_finite() {
+        return Err(format!("{option} needs a finite value, got: {value}").into());
+    }
+    Ok(parsed)
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--probe") {
+        // The probe is a standalone mode; combining it with other
+        // options would silently ignore them.
+        if args.len() != 1 {
+            return Err("--probe takes no other arguments".into());
+        }
         return simulate::probe_signs();
     }
     let mut data_dir: Option<PathBuf> = std::env::var_os("TORICA_DATA_DIR").map(PathBuf::from);
@@ -59,11 +80,17 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut headwind: f64 = 0.0;
     let mut custom_exit = false;
     let mut controller_kind = ControllerKind::default();
+    let mut controller_explicit = false;
+    let mut realworld: Option<RealWorldConfig> = None;
+    let mut monte_carlo: Option<usize> = None;
+    let mut rw_seed: u64 = 1;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--data-dir" => {
-                data_dir = iter.next().map(PathBuf::from);
+                data_dir = Some(PathBuf::from(
+                    iter.next().ok_or("--data-dir needs a value")?,
+                ));
             }
             "--out-dir" => {
                 out_dir = iter
@@ -74,38 +101,132 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--hands-off" => hands_off = true,
             "--cg-only" => cg_only = true,
             "--log-file" => {
-                log_file = iter.next().map(PathBuf::from);
+                log_file = Some(PathBuf::from(
+                    iter.next().ok_or("--log-file needs a value")?,
+                ));
             }
             "--exit-speed" => {
-                exit_speed = iter.next().and_then(|v| v.parse().ok());
+                exit_speed = Some(parse_finite(iter.next(), "--exit-speed")?);
             }
             "--exit-altitude" => {
-                exit_altitude = iter.next().and_then(|v| v.parse().ok());
+                exit_altitude = Some(parse_finite(iter.next(), "--exit-altitude")?);
             }
             "--exit-pitch-deg" => {
-                exit_pitch_deg = iter.next().and_then(|v| v.parse().ok());
+                exit_pitch_deg = Some(parse_finite(iter.next(), "--exit-pitch-deg")?);
             }
             "--target-speed" => {
-                target_speed = iter.next().and_then(|v| v.parse().ok());
+                target_speed = Some(parse_finite(iter.next(), "--target-speed")?);
             }
             "--also-target-speed" => {
-                also_target_speed = iter.next().and_then(|v| v.parse().ok());
+                also_target_speed = Some(parse_finite(iter.next(), "--also-target-speed")?);
             }
             "--headwind" => {
-                headwind = iter
-                    .next()
-                    .and_then(|v| v.parse().ok())
-                    .ok_or("--headwind needs a value in m/s")?;
+                headwind = parse_finite(iter.next(), "--headwind")?;
             }
             "--custom-exit" => custom_exit = true,
             "--controller" => {
                 let value = iter.next().ok_or("--controller needs a value")?;
+                controller_explicit = true;
                 controller_kind = ControllerKind::parse(value).ok_or_else(|| {
                     format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, or cg-plus-elevator)")
                 })?;
             }
+            "--realworld" => {
+                let value = iter.next().ok_or("--realworld needs a value")?;
+                realworld = Some(RealWorldConfig::preset(value).ok_or_else(|| {
+                    format!("unknown realworld preset: {value} (ideal, stage1, stage2, or stage3)")
+                })?);
+            }
+            "--rw-only" => {
+                let value = iter.next().ok_or("--rw-only needs a value")?;
+                let channel = RwChannel::parse(value).ok_or_else(|| {
+                    format!("unknown rw channel: {value} (imu, airspeed, altitude, wind, delay, or alpha-free)")
+                })?;
+                realworld = Some(RealWorldConfig::only_channel(channel));
+            }
+            "--rw-seed" => {
+                rw_seed = iter
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--rw-seed needs an integer value")?;
+            }
+            "--monte-carlo" => {
+                let count: usize = iter
+                    .next()
+                    .ok_or("--monte-carlo needs a run count")?
+                    .parse()
+                    .map_err(|_| "--monte-carlo needs a positive run count")?;
+                if count == 0 {
+                    return Err("--monte-carlo needs a positive run count".into());
+                }
+                monte_carlo = Some(count);
+            }
+            "--rw-gain-scale" => {
+                let scale: f64 = parse_finite(iter.next(), "--rw-gain-scale")?;
+                let mut config = realworld.unwrap_or_else(RealWorldConfig::stage2);
+                config.gain_scale = scale;
+                realworld = Some(config);
+            }
+            "--rw-flare-speed" => {
+                let speed: f64 = parse_finite(iter.next(), "--rw-flare-speed")?;
+                let mut config = realworld.unwrap_or_else(RealWorldConfig::stage2);
+                config.flare_speed_override_mps = speed;
+                realworld = Some(config);
+            }
+            "--rw-no-guard-release" => {
+                let mut config = realworld.unwrap_or_else(RealWorldConfig::stage2);
+                config.alpha_guard_release = false;
+                realworld = Some(config);
+            }
+            "--trim-drag-k" => {
+                let k: f64 = parse_finite(iter.next(), "--trim-drag-k")?;
+                let mut config = realworld.unwrap_or_else(RealWorldConfig::stage1);
+                config.trim_drag_k_tail = k;
+                realworld = Some(config);
+            }
             other => return Err(format!("unknown argument: {other}").into()),
         }
+    }
+    // Cross-option validation: options that only apply to one mode
+    // must not be silently ignored in another.
+    if monte_carlo.is_some() && !custom_exit {
+        return Err("--monte-carlo requires --custom-exit".into());
+    }
+    if realworld.is_some() && !custom_exit {
+        return Err("--realworld/--rw-* require --custom-exit".into());
+    }
+    if headwind != 0.0 && !custom_exit {
+        return Err("--headwind requires --custom-exit".into());
+    }
+    if custom_exit && log_file.is_some() {
+        return Err("--custom-exit and --log-file are mutually exclusive".into());
+    }
+    if custom_exit && hands_off && controller_explicit {
+        return Err("--hands-off and --controller are mutually exclusive".into());
+    }
+    if custom_exit && cg_only {
+        return Err(
+            "--cg-only does not apply to --custom-exit (the controller selects the division)"
+                .into(),
+        );
+    }
+    // The elevator/combined divisions exist only in --custom-exit:
+    // the comparison and log-file modes fly fixed Auto/CgOnly flight
+    // modes, whose runner discards the elevator channel, so accepting
+    // a division controller there would silently fly hands-off under
+    // the division's label. Reject before any data is loaded; the
+    // simulate-side combination check remains as a second guard.
+    if !custom_exit
+        && matches!(
+            controller_kind,
+            ControllerKind::ElevatorOnly | ControllerKind::Combined
+        )
+    {
+        return Err(format!(
+            "--controller {} requires --custom-exit (the comparison and --log-file modes fly the auto/CG-only divisions)",
+            controller_kind.name()
+        )
+        .into());
     }
     if custom_exit {
         return run_custom_exit(CustomExitArgs {
@@ -117,6 +238,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             headwind_mps: headwind,
             controller_kind,
             hands_off,
+            realworld: realworld.map(|mut config| {
+                config.seed = rw_seed;
+                config
+            }),
+            monte_carlo,
         });
     }
     if let Some(log_file) = log_file {
@@ -509,6 +635,8 @@ struct CustomExitArgs<'a> {
     headwind_mps: f64,
     controller_kind: ControllerKind,
     hands_off: bool,
+    realworld: Option<RealWorldConfig>,
+    monte_carlo: Option<usize>,
 }
 
 fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
@@ -521,6 +649,8 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
         headwind_mps,
         controller_kind,
         hands_off,
+        realworld,
+        monte_carlo,
     } = args;
     let exit = ExitState {
         airspeed_mps: exit_speed.unwrap_or(RYUKAI_EXIT_STATE.airspeed_mps),
@@ -537,12 +667,26 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
             _ => FlightMode::CgOnly,
         }
     };
-    let run = run_flight_mode_from_headwind_controller(
+    if let Some(runs) = monte_carlo {
+        return run_monte_carlo(
+            target,
+            mode,
+            exit,
+            headwind_mps,
+            controller_kind,
+            runs,
+            out_dir,
+        );
+    }
+    let gains = Gains::default().with_cruise_speed(target + Gains::CRUISE_OFFSET_MPS);
+    let run = run_flight_realworld(
         target,
         mode,
         exit,
+        gains,
         headwind_mps,
         controller_kind,
+        realworld,
     )?;
     std::fs::create_dir_all(out_dir)?;
     let csv_path = out_dir.join(if hands_off {
@@ -576,21 +720,12 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
     } else {
         f64::NAN
     };
-    // Float: time below 1.5 m CG altitude and its mean sink.
-    let float_samples: Vec<_> = samples
-        .iter()
-        .filter(|sample| sample.altitude_m < 1.5)
-        .collect();
-    let float_duration_s = float_samples.len() as f64 * 0.01;
-    let float_sink_mps = if float_samples.is_empty() {
-        f64::NAN
-    } else {
-        float_samples
-            .iter()
-            .map(|sample| sample.sink_mps)
-            .sum::<f64>()
-            / float_samples.len() as f64
-    };
+    // Float: the metrics definition (contiguous tail segment below
+    // 1.5 m CG altitude), shared with the comparison tables so the
+    // same flight reports the same float everywhere.
+    let metrics = compute_metrics(&sim_points(&run));
+    let float_duration_s = metrics.float_duration_s;
+    let float_sink_mps = metrics.float_sink_mps;
     if hands_off {
         println!(
             "custom exit: airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s (initial ground speed {:.2} m/s), hands-off (pilot and tail fixed at exit trim)",
@@ -601,8 +736,13 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
             exit.airspeed_mps - headwind_mps,
         );
     } else {
+        let division = match controller_kind {
+            ControllerKind::ElevatorOnly => "elevator-only",
+            ControllerKind::Combined => "CG+elevator combined",
+            _ => "CG-only",
+        };
         println!(
-            "custom exit: airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s (initial ground speed {:.2} m/s), CG-only, controller {}",
+            "custom exit: airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s (initial ground speed {:.2} m/s), {division}, controller {}",
             exit.airspeed_mps,
             exit.altitude_m,
             exit.pitch_rad.to_degrees(),
@@ -896,6 +1036,109 @@ fn sim_points(run: &FlightRun) -> Vec<SeriesPoint> {
             distance_m: Some(sample.distance_m),
         })
         .collect()
+}
+
+/// Monte Carlo robustness evaluation: stage-3 real-world config
+/// with per-run draws of sensor biases, aircraft variations and
+/// environment strength (see `RealWorldConfig::monte_carlo_draw`).
+/// Reports mean and lower-percentile distance and the worst
+/// contact-alpha margin; per-run results go to a CSV.
+#[allow(clippy::too_many_arguments)]
+fn run_monte_carlo(
+    target_speed_mps: f64,
+    mode: FlightMode,
+    exit: ExitState,
+    headwind_mps: f64,
+    controller_kind: ControllerKind,
+    runs: usize,
+    out_dir: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
+    // Stall break from the single aircraft constant, not a rounded
+    // copy: 0.1492176 rad = 8.550 deg.
+    let stall_break_deg = aircraft::STALL_ALPHA_RAD.to_degrees();
+    let gains = Gains::default().with_cruise_speed(target_speed_mps + Gains::CRUISE_OFFSET_MPS);
+    let mut distances = Vec::new();
+    let mut contact_alphas = Vec::new();
+    let mut max_alphas = Vec::new();
+    let mut rows =
+        String::from("run,seed,distance_m,flight_time_s,contact_alpha_deg,max_alpha_deg\n");
+    for run_index in 0..runs {
+        let seed = 1000 + run_index as u64;
+        let config = RealWorldConfig::monte_carlo_draw(seed);
+        let run = run_flight_realworld(
+            target_speed_mps,
+            mode,
+            exit,
+            gains,
+            headwind_mps,
+            controller_kind,
+            Some(config),
+        )?;
+        let last = run.samples.last().ok_or("empty flight")?;
+        let max_alpha = run
+            .samples
+            .iter()
+            .map(|sample| sample.alpha_deg)
+            .fold(f64::MIN, f64::max);
+        distances.push(last.distance_m);
+        contact_alphas.push(last.alpha_deg);
+        max_alphas.push(max_alpha);
+        rows.push_str(&format!(
+            "{},{},{:.2},{:.2},{:.3},{:.3}\n",
+            run_index,
+            seed,
+            last.distance_m,
+            run.contact_time_s.unwrap_or(f64::NAN),
+            last.alpha_deg,
+            max_alpha
+        ));
+    }
+    std::fs::create_dir_all(out_dir)?;
+    let csv_path = out_dir.join(format!("monte-carlo-{}.csv", controller_kind.name()));
+    std::fs::write(&csv_path, rows)?;
+
+    let percentile = |values: &[f64], fraction: f64| {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+        let index = ((sorted.len() - 1) as f64 * fraction).round() as usize;
+        sorted[index]
+    };
+    let mean = distances.iter().sum::<f64>() / distances.len() as f64;
+    let std =
+        (distances.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / distances.len() as f64).sqrt();
+    let stall_runs = max_alphas.iter().filter(|a| **a > stall_break_deg).count();
+    println!(
+        "monte carlo: {} runs, controller {}, exit airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s",
+        runs,
+        controller_kind.name(),
+        exit.airspeed_mps,
+        exit.altitude_m,
+        exit.pitch_rad.to_degrees(),
+        headwind_mps
+    );
+    println!(
+        "distance: mean {:.1} m, std {:.1} m, p50 {:.1} m, p10 {:.1} m, p5 {:.1} m, min {:.1} m, max {:.1} m",
+        mean,
+        std,
+        percentile(&distances, 0.50),
+        percentile(&distances, 0.10),
+        percentile(&distances, 0.05),
+        percentile(&distances, 0.0),
+        percentile(&distances, 1.0)
+    );
+    println!(
+        "contact alpha: mean {:.2} deg, max {:.2} deg (stall break {:.2} deg, worst margin {:.2} deg)",
+        contact_alphas.iter().sum::<f64>() / contact_alphas.len() as f64,
+        percentile(&contact_alphas, 1.0),
+        stall_break_deg,
+        stall_break_deg - percentile(&contact_alphas, 1.0)
+    );
+    println!(
+        "runs with max alpha beyond stall break: {} / {}",
+        stall_runs, runs
+    );
+    println!("wrote {}", csv_path.display());
+    Ok(())
 }
 
 fn write_sim_csv(path: &std::path::Path, run: &FlightRun) -> Result<(), Box<dyn Error>> {

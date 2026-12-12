@@ -13,10 +13,16 @@ use birdman_sim_physics::{
     flight_state_from_composite_cg_launch, observe_tail_controller,
 };
 
-use crate::aircraft::{AIR_DENSITY_KG_M3, GRAVITY_MPS2, RewriteAircraft, contact_points};
+use crate::aircraft::{
+    AIR_DENSITY_KG_M3, GRAVITY_MPS2, PILOT_TRAVEL_LIMIT_M, RewriteAircraft, contact_points,
+};
 use crate::controller::{
-    Allocation, AutoController, ControllerKind, Gains, LegacyPiController, Sensors,
+    Allocation, AutoController, Command, ControllerKind, Gains, LegacyPiController, Sensors,
     StateFeedbackRevision, TrimPoint,
+};
+use crate::realworld::{
+    Estimator, GustState, ObservationModel, RealWorldConfig, Rng, ServoModel, ServoParams,
+    TrimDrag, TrueState,
 };
 
 /// Measured platform-exit state (TORICA 2025 flight, log t = 3.7 s):
@@ -219,18 +225,65 @@ pub fn run_flight_mode_gains_controller(
     target_speed_mps: f64,
     mode: FlightMode,
     exit: ExitState,
-    mut gains: Gains,
+    gains: Gains,
     headwind_mps: f64,
     controller_kind: ControllerKind,
 ) -> Result<FlightRun, Box<dyn Error>> {
-    // The state-feedback schedule may raise its cruise speed in a
-    // headwind; the legacy PI variant ignores gains entirely.
-    gains.headwind_mps = headwind_mps;
-    let rewrite = RewriteAircraft::new();
+    run_flight_realworld(
+        target_speed_mps,
+        mode,
+        exit,
+        gains,
+        headwind_mps,
+        controller_kind,
+        None,
+    )
+}
+
+/// As [`run_flight_mode_gains_controller`] with the real-world
+/// constraint layers (actuator, observation, estimator, environment)
+/// of [`crate::realworld`] inserted between the physics model and
+/// the controller. `None` is the established ideal loop, unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn run_flight_realworld(
+    target_speed_mps: f64,
+    mode: FlightMode,
+    exit: ExitState,
+    gains: Gains,
+    headwind_mps: f64,
+    controller_kind: ControllerKind,
+    realworld: Option<RealWorldConfig>,
+) -> Result<FlightRun, Box<dyn Error>> {
+    // FlightMode and ControllerKind must agree on the division:
+    // silently flying a mismatched pair (elevator-only law under
+    // CgOnly mode, whose runner discards the elevator channel, or
+    // a CG law under ElevatorOnly mode) produces a flight that is
+    // neither division while wearing its label.
+    let compatible = matches!(
+        (mode, controller_kind),
+        (FlightMode::HandsOff | FlightMode::HandsOffFromExit, _)
+            | (
+                FlightMode::Auto | FlightMode::CgOnly,
+                ControllerKind::StateFeedback(_) | ControllerKind::LegacyPi
+            )
+            | (FlightMode::ElevatorOnly, ControllerKind::ElevatorOnly)
+            | (FlightMode::Combined, ControllerKind::Combined)
+    );
+    if !compatible {
+        return Err(format!(
+            "flight mode {mode:?} does not match controller {}",
+            controller_kind.name()
+        )
+        .into());
+    }
+    let rewrite = match &realworld {
+        Some(config) => RewriteAircraft::with_variations(&config.variations),
+        None => RewriteAircraft::new(),
+    };
     let aircraft = rewrite.aircraft();
     let surfaces = rewrite.surfaces();
     let model = rewrite.model(&surfaces);
-    let load = HybridAerodynamicLoad::try_new(
+    let mut load = HybridAerodynamicLoad::try_new(
         model,
         AIR_DENSITY_KG_M3,
         WindField::uniform(NedVector::try_new(-headwind_mps, 0.0, 0.0)?),
@@ -256,7 +309,7 @@ pub fn run_flight_mode_gains_controller(
         | FlightMode::Combined => rewrite
             .try_trim_at(exit.airspeed_mps)
             .map(|exit_trim| exit_trim.pilot_position_m())
-            .filter(|position| (-0.4..=0.4).contains(position))
+            .filter(|position| (-PILOT_TRAVEL_LIMIT_M..=PILOT_TRAVEL_LIMIT_M).contains(position))
             .unwrap_or_else(|| trim.pilot_position_m()),
     };
     let mapping =
@@ -311,6 +364,27 @@ pub fn run_flight_mode_gains_controller(
             })
         })
         .collect();
+    // Real-world adjustments apply on top of the revision's
+    // parameter set, never underneath it: revision.apply rebuilds
+    // the schedule and revision-dependent feedback terms, so
+    // tweaks applied before it (gain scaling of the sink damping,
+    // guard-release suppression) would be silently overwritten.
+    let apply_realworld_tweaks = |mut gains: Gains| {
+        if let Some(config) = &realworld {
+            gains.feedback.alpha_free = config.alpha_free;
+            gains.feedback.cg_derivative_m_per_mps2 *= config.gain_scale;
+            gains.feedback.cg_pitch_rate_m_per_rad_s *= config.gain_scale;
+            gains.feedback.sink_damping_m_per_mps *= config.gain_scale;
+            gains.allocation.elevator_equivalent_gain_rad_per_m *= config.gain_scale;
+            if config.flare_speed_override_mps > 0.0 {
+                gains.schedule.flare_speed_mps = config.flare_speed_override_mps;
+            }
+            if !config.alpha_guard_release {
+                gains.feedback.alpha_guard_release_band_m = 0.0;
+            }
+        }
+        gains
+    };
     let mut controller = match mode {
         FlightMode::HandsOff | FlightMode::HandsOffFromExit => None,
         FlightMode::Auto | FlightMode::CgOnly | FlightMode::ElevatorOnly | FlightMode::Combined => {
@@ -319,7 +393,7 @@ pub fn run_flight_mode_gains_controller(
                     ActiveController::StateFeedback(Box::new(AutoController::with_gains(
                         trim_table,
                         0.0,
-                        revision.apply(gains),
+                        apply_realworld_tweaks(revision.apply(gains)),
                     )))
                 }
                 ControllerKind::LegacyPi => ActiveController::LegacyPi(LegacyPiController::new(
@@ -333,18 +407,34 @@ pub fn run_flight_mode_gains_controller(
                 // to the elevator (entirely, or the damping terms).
                 ControllerKind::ElevatorOnly | ControllerKind::Combined => {
                     let mut gains = StateFeedbackRevision::default().apply(gains);
-                    gains.allocation = match controller_kind {
+                    gains.allocation.mode = match controller_kind {
                         ControllerKind::ElevatorOnly => Allocation::ElevatorOnly,
                         _ => Allocation::Combined,
                     };
-                    gains.fixed_pilot_position_m = initial_pilot_position_m;
+                    gains.allocation.fixed_pilot_position_m = initial_pilot_position_m;
                     ActiveController::StateFeedback(Box::new(AutoController::with_gains(
-                        trim_table, 0.0, gains,
+                        trim_table,
+                        0.0,
+                        apply_realworld_tweaks(gains),
                     )))
                 }
             })
         }
     };
+
+    // Real-world constraint layer state (inert when `realworld` is
+    // None): observation model, estimator, servos, gust process,
+    // sampled/delayed command queue.
+    let mut rw_rng = Rng::new(realworld.map_or(1, |config| config.seed));
+    let mut rw_observation = realworld.map(|config| ObservationModel::new(config.observation));
+    let mut rw_estimator = Estimator::new();
+    let mut rw_elevator_servo = ServoModel::new(ServoParams::ELEVATOR);
+    let mut rw_rudder_servo = ServoModel::new(ServoParams::RUDDER);
+    let mut rw_gust = GustState::default();
+    let mut rw_command_queue: Vec<(f64, Command)> = Vec::new();
+    let mut rw_held_command: Option<Command> = None;
+    let mut rw_next_sample_s = 0.0;
+    let mut rw_effective_headwind_mps = headwind_mps;
 
     let max_ticks = (MAX_FLIGHT_SECONDS / PHYSICS_DT_SECONDS) as u64;
     let mut samples = Vec::new();
@@ -357,8 +447,13 @@ pub fn run_flight_mode_gains_controller(
         let cg = telemetry.composite_cg_position_ned_m.components();
         let origin = *origin.get_or_insert([cg[0], cg[1]]);
         let tick = state.tick_index();
-        let (induced_drag_n, profile_drag_n) =
-            polar_drag_breakdown(&rewrite, &surfaces, state, &sensors, headwind_mps);
+        let (induced_drag_n, profile_drag_n) = polar_drag_breakdown(
+            &rewrite,
+            &surfaces,
+            state,
+            &sensors,
+            rw_effective_headwind_mps,
+        );
         samples.push(SimSample {
             t_s: tick as f64 * PHYSICS_DT_SECONDS,
             altitude_m: telemetry.altitude_m,
@@ -382,44 +477,168 @@ pub fn run_flight_mode_gains_controller(
         }
 
         let body = state.flight_state().angular_velocity_body().components();
+        // Environment layer: wind shear (headwind weakening toward
+        // the water) and gusts rebuild the aerodynamic load for
+        // this tick. The shear is a linear gradient field matched
+        // to the shear factor at the CG altitude; gusts shift the
+        // reference wind.
+        if let Some(config) = &realworld
+            && !config.environment.is_calm()
+        {
+            rw_gust.step(&config.environment, PHYSICS_DT_SECONDS, &mut rw_rng);
+            let shear = config.environment.shear_factor(telemetry.altitude_m);
+            rw_effective_headwind_mps = headwind_mps * shear + rw_gust.headwind_mps;
+            let slope = if config.environment.shear_surface_fraction < 1.0 {
+                headwind_mps * (1.0 - config.environment.shear_surface_fraction)
+                    / config.environment.shear_reference_height_m
+            } else {
+                0.0
+            };
+            // Wind NED: north = -(headwind at height), down =
+            // vertical gust. d(wind_north)/d(down) = +slope because
+            // the headwind weakens as height (=-down) decreases.
+            let reference = NedPoint::try_new(0.0, 0.0, -telemetry.altitude_m)?;
+            let wind = WindField::linear_gradient(
+                reference,
+                NedVector::try_new(-rw_effective_headwind_mps, 0.0, rw_gust.vertical_mps)?,
+                [[0.0, 0.0, slope], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            )?;
+            load = HybridAerodynamicLoad::try_new(model, AIR_DENSITY_KG_M3, wind)?;
+        }
         // Per-mode command: Auto uses every channel of the controller;
         // CgOnly keeps only its CG control output and fixes the tail at
         // the trim incidence with a neutral rudder; HandsOff issues no
         // control update at all and holds the trim pilot position.
-        let (pilot_position_m, elevator_rad, rudder_rad) = match &mut controller {
-            Some(controller) => {
+        // With a real-world config the controller instead consumes
+        // the estimated state at the sampled period, its command
+        // passes the lumped delay and the servo layer.
+        let (pilot_position_m, elevator_rad, rudder_rad) = if let Some(config) = &realworld {
+            let truth = TrueState {
+                airspeed_mps: telemetry.airspeed_mps,
+                altitude_m: telemetry.altitude_m,
+                pitch_rad: telemetry.pitch_rad,
+                pitch_rate_rad_s: body[1],
+                sink_mps: sensors.composite_cg_velocity_ned_mps.components()[2],
+                headwind_mps: rw_effective_headwind_mps,
+            };
+            let measurements = rw_observation
+                .as_mut()
+                .expect("observation model exists with a real-world config")
+                .measure(&truth, PHYSICS_DT_SECONDS, &mut rw_rng);
+            let estimate = if config.estimator {
+                rw_estimator.step(&measurements, PHYSICS_DT_SECONDS)
+            } else {
+                crate::realworld::Estimate {
+                    pitch_rate_rad_s: measurements.pitch_rate_rad_s,
+                    pitch_rad: measurements.pitch_rad,
+                    airspeed_mps: measurements.airspeed_mps,
+                    altitude_m: measurements.altitude_m,
+                    sink_mps: truth.sink_mps,
+                    headwind_mps: measurements.headwind_mps,
+                }
+            };
+            let now_s = tick as f64 * PHYSICS_DT_SECONDS;
+            let sample_due = config.sample_period_s <= 0.0 || now_s >= rw_next_sample_s - 1e-9;
+            if let Some(controller) = &mut controller
+                && sample_due
+            {
+                rw_next_sample_s = now_s + config.sample_period_s.max(PHYSICS_DT_SECONDS);
                 let command = controller.step(
                     &Sensors {
-                        airspeed_mps: telemetry.airspeed_mps,
-                        altitude_m: telemetry.altitude_m,
-                        pitch_rad: telemetry.pitch_rad,
+                        airspeed_mps: estimate.airspeed_mps,
+                        altitude_m: estimate.altitude_m,
+                        pitch_rad: estimate.pitch_rad,
+                        // Heading/yaw stay true: the rudder channel
+                        // is not the subject of the constraint
+                        // evaluation.
                         heading_rad: telemetry.heading_rad,
-                        pitch_rate_rad_s: body[1],
+                        pitch_rate_rad_s: estimate.pitch_rate_rad_s,
                         yaw_rate_rad_s: body[2],
-                        alpha_rad: sensors.datum_alpha_rad,
-                        sink_mps: sensors.composite_cg_velocity_ned_mps.components()[2],
+                        alpha_rad: if config.alpha_free {
+                            None
+                        } else {
+                            sensors.datum_alpha_rad
+                        },
+                        sink_mps: estimate.sink_mps,
+                        // The schedule corrects for the estimated
+                        // headwind; without the estimator layer the
+                        // true wind is the estimate, as before.
+                        headwind_mps: if config.estimator {
+                            estimate.headwind_mps
+                        } else {
+                            headwind_mps
+                        },
                     },
-                    PHYSICS_DT_SECONDS,
+                    config.sample_period_s.max(PHYSICS_DT_SECONDS),
                 );
-                match mode {
-                    FlightMode::Auto | FlightMode::ElevatorOnly | FlightMode::Combined => (
-                        command.pilot_position_m,
-                        command.elevator_rad,
-                        command.rudder_rad,
-                    ),
-                    FlightMode::CgOnly | FlightMode::HandsOff | FlightMode::HandsOffFromExit => {
-                        (command.pilot_position_m, TRIM_INCIDENCE_RAD, 0.0)
-                    }
+                rw_command_queue.push((now_s + config.command_delay_s, command));
+            }
+            while rw_command_queue
+                .first()
+                .is_some_and(|(release_s, _)| *release_s <= now_s)
+            {
+                rw_held_command = Some(rw_command_queue.remove(0).1);
+            }
+            let held = rw_held_command.unwrap_or(Command {
+                pilot_position_m: initial_pilot_position_m,
+                elevator_rad: TRIM_INCIDENCE_RAD,
+                rudder_rad: 0.0,
+            });
+            let (elevator_rad, rudder_rad) = if config.servo {
+                (
+                    rw_elevator_servo.step(held.elevator_rad, PHYSICS_DT_SECONDS),
+                    rw_rudder_servo.step(held.rudder_rad, PHYSICS_DT_SECONDS),
+                )
+            } else {
+                (held.elevator_rad, held.rudder_rad)
+            };
+            match mode {
+                FlightMode::Auto | FlightMode::ElevatorOnly | FlightMode::Combined => {
+                    (held.pilot_position_m, elevator_rad, rudder_rad)
+                }
+                FlightMode::CgOnly | FlightMode::HandsOff | FlightMode::HandsOffFromExit => {
+                    (held.pilot_position_m, TRIM_INCIDENCE_RAD, 0.0)
                 }
             }
-            None => (
-                match mode {
-                    FlightMode::HandsOffFromExit => initial_pilot_position_m,
-                    _ => trim.pilot_position_m(),
-                },
-                TRIM_INCIDENCE_RAD,
-                0.0,
-            ),
+        } else {
+            match &mut controller {
+                Some(controller) => {
+                    let command = controller.step(
+                        &Sensors {
+                            airspeed_mps: telemetry.airspeed_mps,
+                            altitude_m: telemetry.altitude_m,
+                            pitch_rad: telemetry.pitch_rad,
+                            heading_rad: telemetry.heading_rad,
+                            pitch_rate_rad_s: body[1],
+                            yaw_rate_rad_s: body[2],
+                            alpha_rad: sensors.datum_alpha_rad,
+                            sink_mps: sensors.composite_cg_velocity_ned_mps.components()[2],
+                            headwind_mps,
+                        },
+                        PHYSICS_DT_SECONDS,
+                    );
+                    match mode {
+                        FlightMode::Auto | FlightMode::ElevatorOnly | FlightMode::Combined => (
+                            command.pilot_position_m,
+                            command.elevator_rad,
+                            command.rudder_rad,
+                        ),
+                        FlightMode::CgOnly
+                        | FlightMode::HandsOff
+                        | FlightMode::HandsOffFromExit => {
+                            (command.pilot_position_m, TRIM_INCIDENCE_RAD, 0.0)
+                        }
+                    }
+                }
+                None => (
+                    match mode {
+                        FlightMode::HandsOffFromExit => initial_pilot_position_m,
+                        _ => trim.pilot_position_m(),
+                    },
+                    TRIM_INCIDENCE_RAD,
+                    0.0,
+                ),
+            }
         };
         let pilot_target = PilotPositionTarget::try_new(&aircraft, pilot_position_m)?;
         let intent = mapping.normalized_target(pilot_target)?;
@@ -433,7 +652,61 @@ pub fn run_flight_mode_gains_controller(
         match advance_tail_flight_tick_with_contact(
             &aircraft, state, config, input, &load, geometry,
         )? {
-            TailFlightTickOutcome::Advanced(next) => state = next,
+            TailFlightTickOutcome::Advanced(next) => {
+                state = next;
+                // Elevator trim drag (actuator layer): the physics
+                // tick accepts no external force, so the extra drag
+                // is applied as a velocity impulse between ticks,
+                // reconstructing the tick state with the datum
+                // velocity reduced along the air-relative velocity.
+                // Reconstruction resets the pilot-stop latch and the
+                // internal controller history (inert in external
+                // mode); `force_trim_drag_machinery` runs the same
+                // reconstruction at zero coefficient as the control.
+                if let Some(rw) = &realworld
+                    && (rw.trim_drag_k_tail > 0.0 || rw.force_trim_drag_machinery)
+                {
+                    let trim_drag = TrimDrag {
+                        k_tail: rw.trim_drag_k_tail,
+                        ..TrimDrag::DEFAULT
+                    };
+                    let flight = state.flight_state();
+                    let [vx, vy, vz] = flight.datum_velocity_ned().components();
+                    let air_velocity = [
+                        vx + rw_effective_headwind_mps,
+                        vy,
+                        vz - rw_gust.vertical_mps,
+                    ];
+                    let airspeed = air_velocity[0]
+                        .hypot(air_velocity[1])
+                        .hypot(air_velocity[2]);
+                    if airspeed > 1.0 {
+                        let q_pa = 0.5 * AIR_DENSITY_KG_M3 * airspeed * airspeed;
+                        let force_n = trim_drag.force_n(q_pa, state.incidence().elevator_rad());
+                        let total_mass_kg = aircraft.airframe_mass_kg() + aircraft.pilot_mass_kg();
+                        let delta_v = force_n / total_mass_kg * PHYSICS_DT_SECONDS;
+                        let reduced = birdman_sim_physics::FlightState::try_new(
+                            flight.datum_position_ned(),
+                            NedVector::try_new(
+                                vx - delta_v * air_velocity[0] / airspeed,
+                                vy - delta_v * air_velocity[1] / airspeed,
+                                vz - delta_v * air_velocity[2] / airspeed,
+                            )?,
+                            flight.attitude_body_to_ned(),
+                            flight.angular_velocity_body(),
+                            flight.pilot_position_m(),
+                            flight.pilot_velocity_mps(),
+                        )?;
+                        state = TailFlightTickState::try_new(
+                            &aircraft,
+                            state.tick_index(),
+                            reduced,
+                            state.incidence(),
+                            PilotPositionTarget::try_new(&aircraft, pilot_position_m)?,
+                        )?;
+                    }
+                }
+            }
             TailFlightTickOutcome::WaterContact(sample) => {
                 let t_contact =
                     (sample.interval_start_tick() as f64 + sample.fraction()) * PHYSICS_DT_SECONDS;
@@ -449,8 +722,13 @@ pub fn run_flight_mode_gains_controller(
                 let sensors = observe_tail_controller(&aircraft, terminal, &load)?;
                 let telemetry = sensors.telemetry;
                 let cg = telemetry.composite_cg_position_ned_m.components();
-                let (induced_drag_n, profile_drag_n) =
-                    polar_drag_breakdown(&rewrite, &surfaces, terminal, &sensors, headwind_mps);
+                let (induced_drag_n, profile_drag_n) = polar_drag_breakdown(
+                    &rewrite,
+                    &surfaces,
+                    terminal,
+                    &sensors,
+                    rw_effective_headwind_mps,
+                );
                 samples.push(SimSample {
                     t_s: t_contact,
                     altitude_m: telemetry.altitude_m,

@@ -36,6 +36,19 @@ pub const TRIM_AIRSPEED_MPS: f64 = 10.6;
 pub const CONFIGURATION_ID: &str = "bpg042-playable-hybrid-rewrite";
 /// Model version of the transcribed document.
 pub const MODEL_VERSION: u32 = 9;
+/// Stall-break angle of attack (rad): the polar knot where lift peaks
+/// (CLMAX 1.7) in [`crate::aircraft_data::POLAR_ROWS`]. This exact knot
+/// value is the single source; rounded copies (0.149218, 0.14922) must
+/// not be reintroduced elsewhere.
+pub const STALL_ALPHA_RAD: f64 = 0.14921760787408836;
+/// Composite-CG altitude at water contact (m): the deepest contact
+/// station underside sits this far below the datum (see
+/// [`contact_points`]), matching the game's contact datum height.
+pub const CONTACT_ALTITUDE_M: f64 = 1.32;
+/// Pilot longitudinal travel limit (m, symmetric): the physical
+/// travel the mass model is built with. Controller command clamps
+/// sit inside this.
+pub const PILOT_TRAVEL_LIMIT_M: f64 = 0.4;
 
 /// Owned storage for the rebuilt aircraft: mass model plus every borrowed
 /// section, strip and polar row the hybrid model references.
@@ -162,17 +175,25 @@ fn build_proxies(
 impl RewriteAircraft {
     /// Builds the mass model and all aerodynamic storage from the document.
     pub fn new() -> Self {
+        Self::with_variations(&crate::realworld::AircraftVariations::default())
+    }
+
+    /// Builds the aircraft with real-world uncertainty variations:
+    /// pilot mass offset, airframe centre-of-mass offset and polar
+    /// reference span scale (ground-effect strength). The default
+    /// variations reproduce the document aircraft exactly.
+    pub fn with_variations(variations: &crate::realworld::AircraftVariations) -> Self {
         let aircraft = AircraftModel::try_new(
             47.0,
             InertiaTensor::diagonal(993.02176, 50.7894, 1028.25364)
                 .expect("document inertia is valid"),
-            57.0,
+            57.0 + variations.pilot_mass_delta_kg,
             0.0,
-            -0.4,
-            0.4,
+            -PILOT_TRAVEL_LIMIT_M,
+            PILOT_TRAVEL_LIMIT_M,
             0.3,
             0.8,
-            [0.0, 0.0, 0.0],
+            [variations.cg_offset_m, 0.0, 0.0],
             [
                 TailActuatorLimits::try_new([-0.2, 0.2], 1.0)
                     .expect("document elevator limits are valid"),
@@ -222,7 +243,7 @@ impl RewriteAircraft {
                     row.alpha_rad,
                     StaticPolarCoefficients::try_new(
                         row.lift,
-                        row.induced_drag,
+                        row.induced_drag * variations.induced_drag_scale,
                         row.profile_drag,
                         row.side_force,
                         row.roll_moment,
@@ -321,10 +342,9 @@ impl RewriteAircraft {
     /// exists at the requested airspeed. The solver brackets the resultant
     /// force residual over the alpha interval; near the stall the resultant
     /// peaks inside the interval and the wide bracket fails, so a second
-    /// attempt caps the interval at the polar's stall knot (alpha
-    /// 0.149218 rad, CLMAX 1.7) and finds the pre-stall root.
+    /// attempt caps the interval at the polar's stall knot
+    /// ([`STALL_ALPHA_RAD`], CLMAX 1.7) and finds the pre-stall root.
     pub fn try_trim_at(&self, airspeed_mps: f64) -> Option<SteadyGlideTrim> {
-        const STALL_ALPHA_RAD: f64 = 0.149218;
         for upper in [0.20, STALL_ALPHA_RAD] {
             let conditions = SteadyGlideConditions::try_new(
                 airspeed_mps,

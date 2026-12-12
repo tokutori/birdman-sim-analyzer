@@ -75,26 +75,11 @@ pub enum Allocation {
     Combined,
 }
 
-/// Controller gains and schedule parameters. Speeds in m/s, angles in rad,
-/// positions in m.
+/// Commanded-speed schedule parameters: what speed to fly at each
+/// altitude and wind, independent of how the feedback tracks it.
+/// Speeds in m/s, altitudes in m.
 #[derive(Clone, Copy, Debug)]
-pub struct Gains {
-    /// CG speed proportional gain: metres of pilot travel per m/s of
-    /// speed error (positive error = too slow = move forward).
-    pub cg_proportional_m_per_mps: f64,
-    /// CG speed-derivative gain: metres per (m/s²) of filtered airspeed
-    /// derivative, applied with negative sign (decelerating = move
-    /// forward). Phase lead against the phugoid.
-    pub cg_derivative_m_per_mps2: f64,
-    /// CG pitch-rate gain: metres per rad/s of pitch rate (nose rising =
-    /// move forward). Phugoid damping.
-    pub cg_pitch_rate_m_per_rad_s: f64,
-    /// CG pitch-attitude gain: metres per rad of pitch error from the
-    /// commanded speed's trim pitch (nose above trim = move forward).
-    pub cg_pitch_m_per_rad: f64,
-    /// CG angle-of-attack guard gain: metres of forward travel per rad of
-    /// datum alpha beyond the guard threshold.
-    pub cg_alpha_guard_m_per_rad: f64,
+pub struct Schedule {
     /// Cruise commanded airspeed (m/s), held until the flare.
     pub cruise_speed_mps: f64,
     /// Commanded airspeed at water contact (m/s); the schedule ramps from
@@ -102,12 +87,11 @@ pub struct Gains {
     pub flare_speed_mps: f64,
     /// CG altitude (m) at which the flare ramp starts.
     pub flare_start_altitude_m: f64,
-    /// Uniform headwind (m/s) the schedule is flown in; set by the
-    /// runner, not tuned. Positive = headwind.
-    pub headwind_mps: f64,
     /// Cruise-speed increase per m/s of headwind (MacCready-style
     /// ground-glide correction): the effective cruise commanded speed
-    /// is `cruise_speed_mps + headwind_cruise_gain * headwind_mps`.
+    /// is `cruise_speed_mps + headwind_cruise_gain * headwind_mps`,
+    /// with the headwind taken from the estimated state
+    /// ([`Sensors::headwind_mps`]), never from the gains.
     pub headwind_cruise_gain: f64,
     /// Flare ramp shape (see [`FlareShape`]).
     pub flare_shape: FlareShape,
@@ -123,14 +107,6 @@ pub struct Gains {
     /// a tailwind). Rejected revision: tailwind deceleration lost
     /// distance, so the current law corrects headwind only.
     pub tailwind_correction: bool,
-    /// Elevator pitch-attitude gain: rad of incidence per rad of pitch error.
-    pub elevator_pitch_gain: f64,
-    /// Elevator pitch-rate damping: rad of incidence per rad/s.
-    pub elevator_rate_gain: f64,
-    /// Rudder heading gain: rad of incidence per rad of heading error.
-    pub rudder_heading_gain: f64,
-    /// Rudder yaw-rate damping: rad of incidence per rad/s.
-    pub rudder_rate_gain: f64,
     /// Exponential-flare sink command coefficient k (1/s): in the
     /// flare band the commanded sink rate is `k * (h - h_floor)`,
     /// so altitude approaches the floor exponentially instead of
@@ -139,28 +115,6 @@ pub struct Gains {
     pub flare_sink_rate_gain_per_s: f64,
     /// Floor altitude (m) of the exponential flare sink command.
     pub flare_floor_altitude_m: f64,
-    /// Sink-rate damping gain: metres of pilot travel per m/s of
-    /// (commanded sink - actual sink) in the flare band. Sinking
-    /// faster than commanded moves the pilot back (nose up);
-    /// floating above the command moves the pilot forward. This is
-    /// the damper against the ground-effect altitude bounce.
-    pub sink_damping_m_per_mps: f64,
-    /// Scale the flare feedback terms by `(V_ref / V)^2` (dynamic
-    /// pressure normalization), keeping the damping ratio roughly
-    /// constant as the flare decelerates.
-    pub dynamic_pressure_normalization: bool,
-    /// Subtract the steady pitch rate required by the decelerating
-    /// trim (`q_ff = d(alpha_trim)/dt`) from the pitch-rate feedback,
-    /// so the feedback only cancels deviations.
-    pub pitch_rate_feedforward: bool,
-    /// Altitude band (m above the contact altitude) over which the
-    /// angle-of-attack guard threshold is released from the guard
-    /// value up to the stall break. 0 keeps the guard fixed.
-    pub alpha_guard_release_band_m: f64,
-    /// Extra speed-derivative gain (m per m/s²) applied just after
-    /// launch, decaying with a 3 s time constant, to suppress the
-    /// launch speed overshoot. 0 disables it.
-    pub launch_derivative_boost_m_per_mps2: f64,
     /// Cruise-speed bonus (m/s) at high altitude, tapering to zero
     /// at the flare start altitude: descend faster where induced
     /// drag is high, decelerate only inside ground effect.
@@ -177,9 +131,96 @@ pub struct Gains {
     /// schedule instead of stepping to it at t = 0, suppressing
     /// the launch speed overshoot. 0 disables the ramp.
     pub launch_speed_ramp_tau_s: f64,
-    /// Channel allocation between CG movement and elevator (see
-    /// [`Allocation`]).
-    pub allocation: Allocation,
+}
+
+impl Schedule {
+    /// Effective cruise commanded speed (m/s) including the headwind
+    /// correction for the estimated headwind.
+    pub fn effective_cruise_speed_mps(&self, headwind_mps: f64) -> f64 {
+        // The correction is capped: beyond about 10.7 m/s the trim
+        // alpha goes negative and the polar's glide ratio collapses
+        // (measured: cruise 11.3 m/s in a 2 m/s headwind loses about
+        // 80 m against cruise 10.7 m/s).
+        const WIND_CRUISE_CAP_MPS: f64 = 10.7;
+        let raw = self.headwind_cruise_gain * headwind_mps;
+        let correction = if self.tailwind_correction {
+            raw.min((WIND_CRUISE_CAP_MPS - self.cruise_speed_mps).max(0.0))
+        } else {
+            raw.clamp(0.0, (WIND_CRUISE_CAP_MPS - self.cruise_speed_mps).max(0.0))
+        };
+        self.cruise_speed_mps + correction
+    }
+}
+
+/// Feedback gains: how deviations from the schedule and trim are
+/// turned into a pilot-position-equivalent command.
+#[derive(Clone, Copy, Debug)]
+pub struct Feedback {
+    /// CG speed proportional gain: metres of pilot travel per m/s of
+    /// speed error (positive error = too slow = move forward).
+    pub cg_proportional_m_per_mps: f64,
+    /// CG speed-derivative gain: metres per (m/s²) of filtered airspeed
+    /// derivative, applied with negative sign (decelerating = move
+    /// forward). Phase lead against the phugoid.
+    pub cg_derivative_m_per_mps2: f64,
+    /// CG pitch-rate gain: metres per rad/s of pitch rate (nose rising =
+    /// move forward). Phugoid damping.
+    pub cg_pitch_rate_m_per_rad_s: f64,
+    /// CG pitch-attitude gain: metres per rad of pitch error from the
+    /// commanded speed's trim pitch (nose above trim = move forward).
+    pub cg_pitch_m_per_rad: f64,
+    /// CG angle-of-attack guard gain: metres of forward travel per rad of
+    /// datum alpha beyond the guard threshold.
+    pub cg_alpha_guard_m_per_rad: f64,
+    /// Elevator pitch-attitude gain: rad of incidence per rad of pitch error.
+    pub elevator_pitch_gain: f64,
+    /// Elevator pitch-rate damping: rad of incidence per rad/s.
+    pub elevator_rate_gain: f64,
+    /// Rudder heading gain: rad of incidence per rad of heading error.
+    pub rudder_heading_gain: f64,
+    /// Rudder yaw-rate damping: rad of incidence per rad/s.
+    pub rudder_rate_gain: f64,
+    /// Sink-rate damping gain: metres of pilot travel per m/s of
+    /// (commanded sink - actual sink) in the flare band. Sinking
+    /// faster than commanded moves the pilot back (nose up);
+    /// floating above the command moves the pilot forward. This is
+    /// the damper against the ground-effect altitude bounce.
+    pub sink_damping_m_per_mps: f64,
+    /// Scale the flare feedback terms by `(V_ref / V)^2` (dynamic
+    /// pressure normalization, `V_ref` the schedule cruise speed),
+    /// keeping the damping ratio roughly constant as the flare
+    /// decelerates.
+    pub dynamic_pressure_normalization: bool,
+    /// Subtract the steady pitch rate required by the decelerating
+    /// trim (`q_ff = d(alpha_trim)/dt`) from the pitch-rate feedback,
+    /// so the feedback only cancels deviations.
+    pub pitch_rate_feedforward: bool,
+    /// Altitude band (m above the contact altitude) over which the
+    /// angle-of-attack guard threshold is released from the guard
+    /// value up to the stall break. 0 keeps the guard fixed.
+    pub alpha_guard_release_band_m: f64,
+    /// Extra speed-derivative gain (m per m/s²) applied just after
+    /// launch, decaying with a 3 s time constant, to suppress the
+    /// launch speed overshoot. 0 disables it.
+    pub launch_derivative_boost_m_per_mps2: f64,
+    /// Alpha-free law for the real-world constraint evaluation: the
+    /// angle of attack is not directly measurable on the real
+    /// aircraft, so the guard terms use the proxy
+    /// `alpha ~= theta - gamma` with the flight-path angle
+    /// `gamma = atan2(-sink, sqrt(V^2 - sink^2))` from the
+    /// estimated pitch, sink rate and airspeed, instead of the
+    /// true datum alpha. Every other term already runs on
+    /// `q, theta, V, h, h_dot` only. False (the default) keeps the
+    /// existing revisions bit-identical.
+    pub alpha_free: bool,
+}
+
+/// Channel allocation parameters: how the law's output is split
+/// between CG movement and elevator (the three control divisions).
+#[derive(Clone, Copy, Debug)]
+pub struct AllocationParams {
+    /// Which division flies (see [`Allocation`]).
+    pub mode: Allocation,
     /// Elevator incidence (rad) per metre of pilot-position-
     /// equivalent deviation, for the elevator-only and combined
     /// allocations. Moment equivalence at cruise: 0.1 m of pilot
@@ -196,59 +237,21 @@ pub struct Gains {
     pub damping_elevator_fraction: f64,
 }
 
+/// Controller parameters, split by role: the commanded-speed
+/// [`Schedule`], the [`Feedback`] gains and the channel
+/// [`AllocationParams`]. Construct per revision with
+/// [`Gains::for_revision`]; [`Gains::default`] is the current
+/// revision, matching [`StateFeedbackRevision::default`].
+#[derive(Clone, Copy, Debug)]
+pub struct Gains {
+    pub schedule: Schedule,
+    pub feedback: Feedback,
+    pub allocation: AllocationParams,
+}
+
 impl Default for Gains {
     fn default() -> Self {
-        Self {
-            // Feedback gains tuned by random search (800 simulated
-            // CG-only flights from the Ryukai exit state, scored on
-            // distance with oscillation penalties), then rounded:
-            // 487 m / 53.7 s with airspeed std-dev below 0.01 m/s in
-            // cruise, against 387 m / 42.0 s and 0.36 m/s for the
-            // previous PI speed hold. The headwind cruise correction
-            // (0.45 m/s per m/s, capped at 10.7 m/s) and the ease-out
-            // flare ramp from 2.0 m were swept afterwards: the wind
-            // correction adds about 5.5 m at 2 m/s headwind and about
-            // 16 m at 4 m/s (both exit states tested), and the
-            // ease-out entry cuts the flare pitch-rate wave from
-            // +1.44/-0.48 to +0.87/-0.03 deg/s while adding about
-            // 0.8 m and lowering the contact alpha to about 8.17 deg
-            // (stall break 8.55 deg). Pre-lowering the commanded speed
-            // in the ground-effect band above the flare was also
-            // swept and lost distance at every setting, so the
-            // schedule holds cruise until the flare.
-            cg_proportional_m_per_mps: 0.045,
-            cg_derivative_m_per_mps2: 0.085,
-            cg_pitch_rate_m_per_rad_s: 0.80,
-            cg_pitch_m_per_rad: 0.07,
-            cg_alpha_guard_m_per_rad: 0.30,
-            cruise_speed_mps: 9.35,
-            flare_speed_mps: 6.95,
-            flare_start_altitude_m: 2.00,
-            headwind_mps: 0.0,
-            headwind_cruise_gain: 0.45,
-            flare_shape: FlareShape::EaseOut,
-            preflare_start_altitude_m: 0.0,
-            preflare_speed_mps: 0.0,
-            tailwind_correction: false,
-            elevator_pitch_gain: 0.6,
-            elevator_rate_gain: 0.3,
-            rudder_heading_gain: 0.6,
-            rudder_rate_gain: 0.4,
-            flare_sink_rate_gain_per_s: 0.0,
-            flare_floor_altitude_m: CONTACT_ALTITUDE_M,
-            sink_damping_m_per_mps: 0.0,
-            dynamic_pressure_normalization: false,
-            pitch_rate_feedforward: false,
-            alpha_guard_release_band_m: 0.0,
-            launch_derivative_boost_m_per_mps2: 0.0,
-            high_altitude_cruise_bonus_mps: 0.0,
-            flare_sink_entry_cap: false,
-            launch_speed_ramp_tau_s: 0.0,
-            allocation: Allocation::CgOnly,
-            elevator_equivalent_gain_rad_per_m: 0.90,
-            damping_elevator_fraction: 0.15,
-            fixed_pilot_position_m: 0.0,
-        }
+        Self::for_revision(StateFeedbackRevision::default())
     }
 }
 
@@ -257,55 +260,130 @@ impl Gains {
     /// commanded-speed runs shift the whole schedule by their target.
     pub const CRUISE_OFFSET_MPS: f64 = 0.10;
 
+    /// The parameter set of one state-feedback revision.
+    ///
+    /// The feedback gains were tuned by random search (800 simulated
+    /// CG-only flights from the Ryukai exit state, scored on distance
+    /// with oscillation penalties), then rounded, and never changed
+    /// afterwards; revisions differ only in the schedule and the
+    /// flare/launch feedback terms. The headwind cruise correction
+    /// (0.45 m/s per m/s, capped at 10.7 m/s) and the ease-out flare
+    /// ramp from 2.0 m were swept after the initial tuning: the wind
+    /// correction adds about 5.5 m at 2 m/s headwind and about 16 m
+    /// at 4 m/s (both exit states tested), and the ease-out entry
+    /// cuts the flare pitch-rate wave from +1.44/-0.48 to
+    /// +0.87/-0.03 deg/s while adding about 0.8 m and lowering the
+    /// contact alpha to about 8.17 deg (stall break 8.55 deg).
+    /// Pre-lowering the commanded speed in the ground-effect band
+    /// above the flare was also swept and lost distance at every
+    /// setting, so the schedule holds cruise until the flare.
+    pub fn for_revision(revision: StateFeedbackRevision) -> Self {
+        // Schedule and revision-dependent feedback terms start from
+        // the sf-v3 set; each revision then overrides its own.
+        let mut gains = Self {
+            schedule: Schedule {
+                cruise_speed_mps: 9.35,
+                flare_speed_mps: 6.95,
+                flare_start_altitude_m: 2.00,
+                headwind_cruise_gain: 0.45,
+                flare_shape: FlareShape::EaseOut,
+                preflare_start_altitude_m: 0.0,
+                preflare_speed_mps: 0.0,
+                tailwind_correction: false,
+                flare_sink_rate_gain_per_s: 0.0,
+                flare_floor_altitude_m: crate::aircraft::CONTACT_ALTITUDE_M,
+                high_altitude_cruise_bonus_mps: 0.0,
+                flare_sink_entry_cap: false,
+                launch_speed_ramp_tau_s: 0.0,
+            },
+            feedback: Feedback {
+                cg_proportional_m_per_mps: 0.045,
+                cg_derivative_m_per_mps2: 0.085,
+                cg_pitch_rate_m_per_rad_s: 0.80,
+                cg_pitch_m_per_rad: 0.07,
+                cg_alpha_guard_m_per_rad: 0.30,
+                elevator_pitch_gain: 0.6,
+                elevator_rate_gain: 0.3,
+                rudder_heading_gain: 0.6,
+                rudder_rate_gain: 0.4,
+                sink_damping_m_per_mps: 0.0,
+                dynamic_pressure_normalization: false,
+                pitch_rate_feedforward: false,
+                alpha_guard_release_band_m: 0.0,
+                launch_derivative_boost_m_per_mps2: 0.0,
+                alpha_free: false,
+            },
+            allocation: AllocationParams {
+                mode: Allocation::CgOnly,
+                elevator_equivalent_gain_rad_per_m: 0.90,
+                fixed_pilot_position_m: 0.0,
+                damping_elevator_fraction: 0.15,
+            },
+        };
+        match revision {
+            StateFeedbackRevision::V1Initial => {
+                gains.schedule.flare_start_altitude_m = 1.85;
+                gains.schedule.flare_shape = FlareShape::Linear;
+                gains.schedule.headwind_cruise_gain = 0.0;
+            }
+            StateFeedbackRevision::V2EaseOutFlare => {
+                gains.schedule.headwind_cruise_gain = 0.0;
+            }
+            StateFeedbackRevision::V3WindSchedule => {}
+            StateFeedbackRevision::V4ExponentialFlare
+            | StateFeedbackRevision::V5TransientSmoothing => {
+                gains.schedule.flare_sink_rate_gain_per_s = 0.35;
+                gains.schedule.flare_floor_altitude_m = 1.28;
+                gains.feedback.sink_damping_m_per_mps = 0.2;
+                gains.feedback.dynamic_pressure_normalization = true;
+                gains.feedback.alpha_guard_release_band_m = 0.2;
+                gains.feedback.launch_derivative_boost_m_per_mps2 = 0.05;
+                if revision == StateFeedbackRevision::V5TransientSmoothing {
+                    gains.schedule.flare_sink_entry_cap = true;
+                    gains.schedule.launch_speed_ramp_tau_s = 0.3;
+                }
+            }
+            StateFeedbackRevision::RejectedSmoothstep => {
+                gains.schedule.flare_shape = FlareShape::Smoothstep;
+            }
+            StateFeedbackRevision::RejectedPreDeceleration => {
+                gains.schedule.preflare_start_altitude_m = 4.0;
+                gains.schedule.preflare_speed_mps = 8.9;
+            }
+            StateFeedbackRevision::RejectedTailwindCorrection => {
+                gains.schedule.tailwind_correction = true;
+            }
+        }
+        gains
+    }
+
     /// The tuned feedback gains with the schedule shifted to a different
     /// cruise speed (flare speed capped at the cruise speed).
     pub fn with_cruise_speed(mut self, cruise_speed_mps: f64) -> Self {
-        self.cruise_speed_mps = cruise_speed_mps;
-        self.flare_speed_mps = self.flare_speed_mps.min(cruise_speed_mps);
+        self.schedule.cruise_speed_mps = cruise_speed_mps;
+        self.schedule.flare_speed_mps = self.schedule.flare_speed_mps.min(cruise_speed_mps);
         self
     }
 
     /// The tuned feedback gains holding one constant speed (no flare):
     /// the trim-speed run, representing the game's built-in controller.
     pub fn constant_speed(speed_mps: f64) -> Self {
-        let mut gains = Self::default().with_cruise_speed(speed_mps);
-        gains.flare_speed_mps = speed_mps;
+        let mut gains =
+            Self::for_revision(StateFeedbackRevision::V3WindSchedule).with_cruise_speed(speed_mps);
+        gains.schedule.flare_speed_mps = speed_mps;
         // One constant speed means no wind correction either.
-        gains.headwind_cruise_gain = 0.0;
-        gains.preflare_start_altitude_m = 0.0;
-        gains.tailwind_correction = false;
-        gains.flare_sink_rate_gain_per_s = 0.0;
-        gains.sink_damping_m_per_mps = 0.0;
-        gains.dynamic_pressure_normalization = false;
-        gains.pitch_rate_feedforward = false;
-        gains.alpha_guard_release_band_m = 0.0;
-        gains.launch_derivative_boost_m_per_mps2 = 0.0;
-        gains.high_altitude_cruise_bonus_mps = 0.0;
-        gains.flare_sink_entry_cap = false;
-        gains.launch_speed_ramp_tau_s = 0.0;
-        gains.allocation = Allocation::CgOnly;
+        gains.schedule.headwind_cruise_gain = 0.0;
+        gains.allocation.mode = Allocation::CgOnly;
         gains
-    }
-
-    /// Effective cruise commanded speed (m/s) including the headwind
-    /// correction.
-    pub fn effective_cruise_speed_mps(&self) -> f64 {
-        // The correction is capped: beyond about 10.7 m/s the trim
-        // alpha goes negative and the polar's glide ratio collapses
-        // (measured: cruise 11.3 m/s in a 2 m/s headwind loses about
-        // 80 m against cruise 10.7 m/s).
-        const WIND_CRUISE_CAP_MPS: f64 = 10.7;
-        let raw = self.headwind_cruise_gain * self.headwind_mps;
-        let correction = if self.tailwind_correction {
-            raw.min((WIND_CRUISE_CAP_MPS - self.cruise_speed_mps).max(0.0))
-        } else {
-            raw.clamp(0.0, (WIND_CRUISE_CAP_MPS - self.cruise_speed_mps).max(0.0))
-        };
-        self.cruise_speed_mps + correction
     }
 }
 
-/// Sensor snapshot consumed by the controller once per physics tick.
+/// Estimated state consumed by the controller once per physics tick:
+/// the output of the observation/estimator layer (true values in the
+/// ideal runs, sensor-model estimates in the real-world runs). The
+/// controller reads nothing else about the world; in particular the
+/// headwind the schedule corrects for is an estimate carried here,
+/// not a gain.
 #[derive(Clone, Copy, Debug)]
 pub struct Sensors {
     /// Air-relative speed at the composite CG (m/s).
@@ -324,6 +402,9 @@ pub struct Sensors {
     pub alpha_rad: Option<f64>,
     /// Composite-CG sink rate (m/s, positive = descending).
     pub sink_mps: f64,
+    /// Estimated uniform headwind (m/s, positive = headwind) the
+    /// cruise schedule corrects for.
+    pub headwind_mps: f64,
 }
 
 /// One tick of controller output.
@@ -338,20 +419,29 @@ pub struct Command {
 }
 
 /// Angle-of-attack guard threshold (rad). The bundled polar stalls at
-/// 0.149 rad; the guard starts unloading at 0.130 rad.
+/// [`crate::aircraft::STALL_ALPHA_RAD`]; the guard starts unloading
+/// at 0.130 rad.
 const ALPHA_GUARD_RAD: f64 = 0.130;
-/// Stall-break angle of attack (rad) of the bundled polar
-/// (CLMAX 1.7 at alpha = 0.14922 rad).
-const ALPHA_STALL_RAD: f64 = 0.14922;
+/// Elevator angle-of-attack guard floor gain (rad of incidence per
+/// rad of alpha beyond the threshold): an independent stall
+/// protection floor on the elevator channel, deliberately much
+/// stronger than the law's allocated guard term (equivalent gain
+/// 0.90 rad/m times CG guard 0.30 m/rad = 0.27 rad/rad). The
+/// asymmetry is measured, not accidental: in the ideal divisions
+/// the floor never binds (removing it leaves elevator-only
+/// 372.6 m and combined 368.9 m unchanged), while under estimator
+/// errors (real-world stage 2) removing it costs about 10 m
+/// (351.9 m to 341.7 m). Unifying the guard into the allocation
+/// would trade that protection for channel symmetry.
+const ELEVATOR_ALPHA_GUARD_FLOOR_GAIN: f64 = 6.0;
 /// Elevator request clamp, inside the ±0.2 rad structural stop (rad).
 const ELEVATOR_LIMIT_RAD: f64 = 0.19;
 /// Rudder request clamp for the heading hold (rad). Deliberately small: the
 /// measured rudder channel stayed near its neutral throughout the flight.
 const RUDDER_LIMIT_RAD: f64 = 0.06;
-/// Composite-CG altitude at water contact (m): the deepest contact point
-/// sits 1.32 m below the datum, so the flare schedule reaches its final
-/// commanded speed there.
-const CONTACT_ALTITUDE_M: f64 = 1.32;
+/// Pilot-position command clamp (m), inside the physical travel
+/// [`crate::aircraft::PILOT_TRAVEL_LIMIT_M`].
+const PILOT_COMMAND_LIMIT_M: f64 = 0.38;
 /// Time constant (s) of the airspeed-derivative low-pass filter.
 const SPEED_DERIVATIVE_TAU_S: f64 = 0.30;
 
@@ -411,32 +501,36 @@ impl AutoController {
         }
     }
 
-    /// Commanded airspeed at the given CG altitude.
-    fn commanded_speed_mps(&self, altitude_m: f64) -> f64 {
-        let cruise = self.gains.effective_cruise_speed_mps();
-        let start = self.gains.flare_start_altitude_m;
-        let scheduled = if altitude_m >= start || start <= CONTACT_ALTITUDE_M {
+    /// Commanded airspeed at the given CG altitude and estimated
+    /// headwind.
+    fn commanded_speed_mps(&self, altitude_m: f64, headwind_mps: f64) -> f64 {
+        let cruise = self.gains.schedule.effective_cruise_speed_mps(headwind_mps);
+        let start = self.gains.schedule.flare_start_altitude_m;
+        let scheduled = if altitude_m >= start || start <= crate::aircraft::CONTACT_ALTITUDE_M {
             // High-altitude cruise bonus tapering to zero at the
             // flare start (full bonus 5 m above it).
             let bonus_fraction = ((altitude_m - start) / 5.0).clamp(0.0, 1.0);
-            cruise + self.gains.high_altitude_cruise_bonus_mps * bonus_fraction
+            cruise + self.gains.schedule.high_altitude_cruise_bonus_mps * bonus_fraction
         } else {
-            let f =
-                ((altitude_m - CONTACT_ALTITUDE_M) / (start - CONTACT_ALTITUDE_M)).clamp(0.0, 1.0);
-            let fraction = match self.gains.flare_shape {
+            let f = ((altitude_m - crate::aircraft::CONTACT_ALTITUDE_M)
+                / (start - crate::aircraft::CONTACT_ALTITUDE_M))
+                .clamp(0.0, 1.0);
+            let fraction = match self.gains.schedule.flare_shape {
                 FlareShape::Linear => f,
                 FlareShape::EaseOut => f * (2.0 - f),
                 FlareShape::Smoothstep => f * f * (3.0 - 2.0 * f),
             };
-            self.gains.flare_speed_mps + fraction * (cruise - self.gains.flare_speed_mps)
+            self.gains.schedule.flare_speed_mps
+                + fraction * (cruise - self.gains.schedule.flare_speed_mps)
         };
         // Rejected pre-flare reduction: cap the commanded speed on a
         // linear ramp from the cruise speed at the pre-flare start
         // altitude down to the pre-flare speed at the flare start.
-        let preflare_start = self.gains.preflare_start_altitude_m;
+        let preflare_start = self.gains.schedule.preflare_start_altitude_m;
         if preflare_start > start && altitude_m < preflare_start {
             let f = ((altitude_m - start) / (preflare_start - start)).clamp(0.0, 1.0);
-            let cap = self.gains.preflare_speed_mps + f * (cruise - self.gains.preflare_speed_mps);
+            let cap = self.gains.schedule.preflare_speed_mps
+                + f * (cruise - self.gains.schedule.preflare_speed_mps);
             return scheduled.min(cap);
         }
         scheduled
@@ -472,12 +566,13 @@ impl AutoController {
     /// altitude: released toward the stall break inside the release
     /// band above the contact altitude, when configured.
     fn alpha_guard_threshold_rad(&self, altitude_m: f64) -> f64 {
-        let band = self.gains.alpha_guard_release_band_m;
+        let band = self.gains.feedback.alpha_guard_release_band_m;
         if band <= 0.0 {
             return ALPHA_GUARD_RAD;
         }
-        let fraction = ((CONTACT_ALTITUDE_M + band - altitude_m) / band).clamp(0.0, 1.0);
-        ALPHA_GUARD_RAD + fraction * (ALPHA_STALL_RAD - ALPHA_GUARD_RAD)
+        let fraction =
+            ((crate::aircraft::CONTACT_ALTITUDE_M + band - altitude_m) / band).clamp(0.0, 1.0);
+        ALPHA_GUARD_RAD + fraction * (crate::aircraft::STALL_ALPHA_RAD - ALPHA_GUARD_RAD)
     }
 
     /// Advances the controller by one physics tick (`dt_s` seconds).
@@ -492,20 +587,20 @@ impl AutoController {
         self.previous_airspeed_mps = Some(sensors.airspeed_mps);
 
         self.elapsed_s += dt_s;
-        let scheduled_speed = self.commanded_speed_mps(sensors.altitude_m);
+        let scheduled_speed = self.commanded_speed_mps(sensors.altitude_m, sensors.headwind_mps);
         // Launch speed ramp: during the cruise phase the commanded
         // speed lags the schedule with a first-order filter starting
         // at the launch airspeed, so the speed error (and the trim
         // feedforward) build up gradually instead of stepping at
         // t = 0 and overshooting the cruise speed. The flare
         // schedule itself is followed directly.
-        let commanded_speed = if self.gains.launch_speed_ramp_tau_s > 0.0
-            && sensors.altitude_m >= self.gains.flare_start_altitude_m
+        let commanded_speed = if self.gains.schedule.launch_speed_ramp_tau_s > 0.0
+            && sensors.altitude_m >= self.gains.schedule.flare_start_altitude_m
         {
             let ramped = self
                 .ramped_commanded_speed_mps
                 .get_or_insert(sensors.airspeed_mps);
-            let alpha = dt_s / (self.gains.launch_speed_ramp_tau_s + dt_s);
+            let alpha = dt_s / (self.gains.schedule.launch_speed_ramp_tau_s + dt_s);
             *ramped += alpha * (scheduled_speed - *ramped);
             *ramped
         } else {
@@ -524,7 +619,7 @@ impl AutoController {
                 alpha * (raw - self.filtered_trim_alpha_derivative_rad_s);
         }
         self.previous_trim_alpha_rad = Some(trim_alpha_rad);
-        let pitch_rate_feedforward_rad_s = if self.gains.pitch_rate_feedforward {
+        let pitch_rate_feedforward_rad_s = if self.gains.feedback.pitch_rate_feedforward {
             self.filtered_trim_alpha_derivative_rad_s
         } else {
             0.0
@@ -532,9 +627,21 @@ impl AutoController {
 
         let speed_error = commanded_speed - sensors.airspeed_mps;
         let guard_threshold = self.alpha_guard_threshold_rad(sensors.altitude_m);
-        let alpha_guard = match sensors.alpha_rad {
+        // Guard alpha: the true datum alpha, or in the alpha-free
+        // law the proxy theta - gamma from pitch, sink and airspeed
+        // (the only quantities the real estimator provides).
+        let guard_alpha_rad = if self.gains.feedback.alpha_free {
+            let horizontal = (sensors.airspeed_mps * sensors.airspeed_mps
+                - sensors.sink_mps * sensors.sink_mps)
+                .max(0.0)
+                .sqrt();
+            Some(sensors.pitch_rad - (-sensors.sink_mps).atan2(horizontal.max(1.0)))
+        } else {
+            sensors.alpha_rad
+        };
+        let alpha_guard = match guard_alpha_rad {
             Some(alpha) if alpha > guard_threshold => {
-                self.gains.cg_alpha_guard_m_per_rad * (alpha - guard_threshold)
+                self.gains.feedback.cg_alpha_guard_m_per_rad * (alpha - guard_threshold)
             }
             _ => 0.0,
         };
@@ -542,31 +649,36 @@ impl AutoController {
         // Flare band: at and below the flare start altitude (with a
         // small lead-in so the sink command connects continuously
         // to the cruise sink rate).
-        let in_flare = sensors.altitude_m < self.gains.flare_start_altitude_m + 0.5;
+        let in_flare = sensors.altitude_m < self.gains.schedule.flare_start_altitude_m + 0.5;
         // Exponential flare: commanded sink proportional to the
         // height above the floor; the sink damping term is the
         // damper against the ground-effect altitude bounce.
-        let sink_term_m = if in_flare && self.gains.sink_damping_m_per_mps != 0.0 {
-            let mut sink_command_mps = (self.gains.flare_sink_rate_gain_per_s
-                * (sensors.altitude_m - self.gains.flare_floor_altitude_m))
+        let sink_term_m = if in_flare && self.gains.feedback.sink_damping_m_per_mps != 0.0 {
+            let mut sink_command_mps = (self.gains.schedule.flare_sink_rate_gain_per_s
+                * (sensors.altitude_m - self.gains.schedule.flare_floor_altitude_m))
                 .clamp(0.0, 0.35);
-            if self.gains.flare_sink_entry_cap {
+            if self.gains.schedule.flare_sink_entry_cap {
                 // Never command a deeper sink than the cruise sink
                 // rate at band entry: the exponential command at
                 // the entry altitude is deeper than cruise, and
                 // closing that gap steps the pilot forward into a
                 // dive (speed overshoot and nose-down pitch rate
                 // just before the flare).
-                let entry_sink_mps = *self.flare_entry_sink_mps.get_or_insert(sensors.sink_mps);
+                // The captured entry sink is floored at zero: entry
+                // while climbing (gust, bounce, low-altitude launch)
+                // must not latch a zero-or-negative sink command.
+                let entry_sink_mps = *self
+                    .flare_entry_sink_mps
+                    .get_or_insert(sensors.sink_mps.max(0.0));
                 sink_command_mps = sink_command_mps.min(entry_sink_mps);
             }
-            self.gains.sink_damping_m_per_mps * (sink_command_mps - sensors.sink_mps)
+            self.gains.feedback.sink_damping_m_per_mps * (sink_command_mps - sensors.sink_mps)
         } else {
             0.0
         };
         // Dynamic-pressure normalization of the flare feedback.
-        let pressure_scale = if in_flare && self.gains.dynamic_pressure_normalization {
-            (9.35 / sensors.airspeed_mps.max(1.0))
+        let pressure_scale = if in_flare && self.gains.feedback.dynamic_pressure_normalization {
+            (self.gains.schedule.cruise_speed_mps / sensors.airspeed_mps.max(1.0))
                 .powi(2)
                 .clamp(0.7, 1.8)
         } else {
@@ -574,8 +686,9 @@ impl AutoController {
         };
         // Launch overshoot suppression: extra derivative gain just
         // after launch, decaying away so cruise/flare are untouched.
-        let derivative_gain = self.gains.cg_derivative_m_per_mps2
-            + self.gains.launch_derivative_boost_m_per_mps2 * (-self.elapsed_s / 3.0).exp();
+        let derivative_gain = self.gains.feedback.cg_derivative_m_per_mps2
+            + self.gains.feedback.launch_derivative_boost_m_per_mps2
+                * (-self.elapsed_s / 3.0).exp();
 
         // State feedback in pilot-position-equivalent metres.
         // Forward travel raises the trim speed, so: too slow,
@@ -584,29 +697,30 @@ impl AutoController {
         // proportional speed term is the low-frequency part; the
         // derivative, pitch-rate, pitch-attitude and sink terms
         // are the high-frequency part.
-        let proportional_m = pressure_scale * self.gains.cg_proportional_m_per_mps * speed_error;
+        let proportional_m =
+            pressure_scale * self.gains.feedback.cg_proportional_m_per_mps * speed_error;
         let damping_m = pressure_scale
             * (-derivative_gain * self.filtered_speed_derivative_mps2
-                + self.gains.cg_pitch_rate_m_per_rad_s
+                + self.gains.feedback.cg_pitch_rate_m_per_rad_s
                     * (sensors.pitch_rate_rad_s - pitch_rate_feedforward_rad_s)
-                + self.gains.cg_pitch_m_per_rad * (sensors.pitch_rad - trim_pitch_rad)
+                + self.gains.feedback.cg_pitch_m_per_rad * (sensors.pitch_rad - trim_pitch_rad)
                 + sink_term_m);
         // Channel allocation between CG movement and elevator.
         // Positive elevator incidence pitches the nose down, the
         // same sense as forward pilot travel, so the equivalent
         // deviation maps with a positive gain.
-        let equivalent_gain = self.gains.elevator_equivalent_gain_rad_per_m;
-        let (pilot_position_m, allocated_elevator_rad) = match self.gains.allocation {
+        let equivalent_gain = self.gains.allocation.elevator_equivalent_gain_rad_per_m;
+        let (pilot_position_m, allocated_elevator_rad) = match self.gains.allocation.mode {
             Allocation::CgOnly => (
                 (trim_pilot_position_m + proportional_m + damping_m + alpha_guard)
-                    .clamp(-0.38, 0.38),
+                    .clamp(-PILOT_COMMAND_LIMIT_M, PILOT_COMMAND_LIMIT_M),
                 None,
             ),
             Allocation::ElevatorOnly => (
-                self.gains.fixed_pilot_position_m,
+                self.gains.allocation.fixed_pilot_position_m,
                 Some(
                     equivalent_gain
-                        * (trim_pilot_position_m - self.gains.fixed_pilot_position_m
+                        * (trim_pilot_position_m - self.gains.allocation.fixed_pilot_position_m
                             + proportional_m
                             + damping_m
                             + alpha_guard),
@@ -615,10 +729,10 @@ impl AutoController {
             Allocation::Combined => (
                 (trim_pilot_position_m
                     + proportional_m
-                    + (1.0 - self.gains.damping_elevator_fraction) * damping_m
+                    + (1.0 - self.gains.allocation.damping_elevator_fraction) * damping_m
                     + alpha_guard)
-                    .clamp(-0.38, 0.38),
-                Some(equivalent_gain * self.gains.damping_elevator_fraction * damping_m),
+                    .clamp(-PILOT_COMMAND_LIMIT_M, PILOT_COMMAND_LIMIT_M),
+                Some(equivalent_gain * self.gains.allocation.damping_elevator_fraction * damping_m),
             ),
         };
 
@@ -630,16 +744,24 @@ impl AutoController {
         // damping on q).
         let mut elevator_rad = allocated_elevator_rad
             .unwrap_or(
-                self.gains.elevator_pitch_gain * (sensors.pitch_rad - trim_pitch_rad)
-                    + self.gains.elevator_rate_gain * sensors.pitch_rate_rad_s,
+                self.gains.feedback.elevator_pitch_gain * (sensors.pitch_rad - trim_pitch_rad)
+                    + self.gains.feedback.elevator_rate_gain * sensors.pitch_rate_rad_s,
             )
             .clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD);
-        // Angle-of-attack guard: beyond the guard threshold, drive the
-        // elevator toward nose-down in proportion to the exceedance.
-        if let Some(alpha) = sensors.alpha_rad
+        // Angle-of-attack guard floor: beyond the guard threshold,
+        // drive the elevator toward nose-down in proportion to the
+        // exceedance. This is a floor on the elevator channel in
+        // every division, on top of the law's own guard term (which
+        // the allocation may route to the CG): in the ideal runs it
+        // never binds, but under estimator errors (real-world
+        // stage 2) removing it costs about 10 m, so it is kept as
+        // independent stall protection, not double counting. In
+        // CG-only flight the runner fixes the tail, so only the
+        // law's CG guard term acts there.
+        if let Some(alpha) = guard_alpha_rad
             && alpha > guard_threshold
         {
-            let unload = 6.0 * (alpha - guard_threshold);
+            let unload = ELEVATOR_ALPHA_GUARD_FLOOR_GAIN * (alpha - guard_threshold);
             elevator_rad = elevator_rad.max(unload.min(ELEVATOR_LIMIT_RAD));
         }
 
@@ -648,8 +770,8 @@ impl AutoController {
         // (heading decreases), so the proportional term is negative on the
         // (target - current) error and the rate term damps positive r.
         let heading_error = wrap_pi(self.launch_heading_rad - sensors.heading_rad);
-        let rudder_rad = (-self.gains.rudder_heading_gain * heading_error
-            + self.gains.rudder_rate_gain * sensors.yaw_rate_rad_s)
+        let rudder_rad = (-self.gains.feedback.rudder_heading_gain * heading_error
+            + self.gains.feedback.rudder_rate_gain * sensors.yaw_rate_rad_s)
             .clamp(-RUDDER_LIMIT_RAD, RUDDER_LIMIT_RAD);
 
         Command {
@@ -682,7 +804,7 @@ pub enum StateFeedbackRevision {
     /// V2 plus the headwind cruise correction
     /// (+0.45 m/s per m/s of headwind, capped at 10.7 m/s).
     V3WindSchedule,
-    /// Current law: V3 plus the exponential-flare sink command
+    /// V3 plus the exponential-flare sink command
     /// (k = 0.35 /s toward a 1.28 m floor) with sink-rate damping
     /// (0.2 m per m/s), dynamic-pressure normalization of the flare
     /// feedback, angle-of-attack guard release over the last
@@ -765,64 +887,22 @@ impl StateFeedbackRevision {
         }
     }
 
-    /// The schedule parameters of this revision applied on top of
-    /// `gains` (feedback gains and cruise speed are the caller's).
-    pub fn apply(self, mut gains: Gains) -> Gains {
-        // Every revision before V4 (and the rejected alternatives,
-        // defined as V3 plus the rejected element) flies without
-        // the V4 flare/launch terms, whatever the caller passed;
-        // the V5 transient terms are likewise V5-only.
-        if !matches!(self, Self::V4ExponentialFlare | Self::V5TransientSmoothing) {
-            gains.flare_sink_rate_gain_per_s = 0.0;
-            gains.sink_damping_m_per_mps = 0.0;
-            gains.dynamic_pressure_normalization = false;
-            gains.pitch_rate_feedforward = false;
-            gains.alpha_guard_release_band_m = 0.0;
-            gains.launch_derivative_boost_m_per_mps2 = 0.0;
-            gains.high_altitude_cruise_bonus_mps = 0.0;
-        }
-        if self != Self::V5TransientSmoothing {
-            gains.flare_sink_entry_cap = false;
-            gains.launch_speed_ramp_tau_s = 0.0;
-        }
-        match self {
-            Self::V1Initial => {
-                gains.flare_start_altitude_m = 1.85;
-                gains.flare_shape = FlareShape::Linear;
-                gains.headwind_cruise_gain = 0.0;
-            }
-            Self::V2EaseOutFlare => {
-                gains.flare_start_altitude_m = 2.00;
-                gains.flare_shape = FlareShape::EaseOut;
-                gains.headwind_cruise_gain = 0.0;
-            }
-            Self::V3WindSchedule => {}
-            Self::V4ExponentialFlare | Self::V5TransientSmoothing => {
-                gains.flare_sink_rate_gain_per_s = 0.35;
-                gains.flare_floor_altitude_m = 1.28;
-                gains.sink_damping_m_per_mps = 0.2;
-                gains.dynamic_pressure_normalization = true;
-                gains.pitch_rate_feedforward = false;
-                gains.alpha_guard_release_band_m = 0.2;
-                gains.launch_derivative_boost_m_per_mps2 = 0.05;
-                gains.high_altitude_cruise_bonus_mps = 0.0;
-                if self == Self::V5TransientSmoothing {
-                    gains.flare_sink_entry_cap = true;
-                    gains.launch_speed_ramp_tau_s = 0.3;
-                }
-            }
-            Self::RejectedSmoothstep => {
-                gains.flare_shape = FlareShape::Smoothstep;
-            }
-            Self::RejectedPreDeceleration => {
-                gains.preflare_start_altitude_m = 4.0;
-                gains.preflare_speed_mps = 8.9;
-            }
-            Self::RejectedTailwindCorrection => {
-                gains.tailwind_correction = true;
-            }
-        }
-        gains
+    /// This revision's parameter set ([`Gains::for_revision`]) with
+    /// the caller's cruise and flare speeds kept: commanded-speed
+    /// runs shift the schedule by their target, and the real-world
+    /// evaluation may override the flare speed. Every other
+    /// schedule and revision-dependent feedback term comes from the
+    /// revision alone, whatever the caller passed, so a revision
+    /// means the same law at every call site. Caller adjustments
+    /// that must survive (real-world gain scaling, guard-release
+    /// suppression, alpha-free) are applied after this, by the
+    /// runner.
+    pub fn apply(self, gains: Gains) -> Gains {
+        let mut revision_gains = Gains::for_revision(self);
+        revision_gains.schedule.cruise_speed_mps = gains.schedule.cruise_speed_mps;
+        revision_gains.schedule.flare_speed_mps = gains.schedule.flare_speed_mps;
+        revision_gains.allocation = gains.allocation;
+        revision_gains
     }
 }
 
@@ -886,7 +966,7 @@ impl ControllerKind {
 /// angle-of-attack guard) and rudder heading hold as the current law.
 /// Gains and clamps are the original values: CG proportional
 /// 0.045 m per m/s, CG integral 0.004 m per (m/s·s) with the integral
-/// clamped to ±12 m, pilot position clamped to ±0.38 m.
+/// clamped to ±12 m, pilot position clamped to ±0.38 m ([`PILOT_COMMAND_LIMIT_M`]).
 pub struct LegacyPiController {
     target_speed_mps: f64,
     trim_pilot_position_m: f64,
@@ -935,7 +1015,7 @@ impl LegacyPiController {
         let pilot_position_m = (self.trim_pilot_position_m
             + Self::CG_PROPORTIONAL_M_PER_MPS * speed_error
             + Self::CG_INTEGRAL_M_PER_MPS_S * self.speed_error_integral)
-            .clamp(-0.38, 0.38);
+            .clamp(-PILOT_COMMAND_LIMIT_M, PILOT_COMMAND_LIMIT_M);
 
         // Elevator attitude hold with rate damping (same law and signs
         // as the current controller).
@@ -946,7 +1026,7 @@ impl LegacyPiController {
         if let Some(alpha) = sensors.alpha_rad
             && alpha > ALPHA_GUARD_RAD
         {
-            let unload = 6.0 * (alpha - ALPHA_GUARD_RAD);
+            let unload = ELEVATOR_ALPHA_GUARD_FLOOR_GAIN * (alpha - ALPHA_GUARD_RAD);
             elevator_rad = elevator_rad.max(unload.min(ELEVATOR_LIMIT_RAD));
         }
 
