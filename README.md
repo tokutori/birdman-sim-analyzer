@@ -24,11 +24,21 @@
 （CG-only）、昇降舵のみ（elevator-only）、併用、無制御を比べた。
 
 - 理想観測（真の状態が遅れなく分かる条件）では部門差は数 m である。
-  操舵のみ 373.9 m、体重移動のみ 369.1 m、併用 365.6 m。
+  操舵のみ 373.9 m、体重移動のみ 369.1 m、併用 365.7 m。
 - センサ誤差・遅延・突風・機体個体差を入れると、応答の速い昇降舵が
   平均・下位テール（悪い側の結果）ともに最も強い。実機向けに設計した
   `elevator-autopilot` はモンテカルロ（誤差を抽選して繰り返す評価）
-  60 回で平均 308.6 m、p10（下位10%点）167.7 m である。
+  60 回（training seed 集合）で平均 307.8 m、p10（下位10%点）
+  175.1 m である。チューニングに使っていない test seed 集合でも
+  順位は変わらず、平均 343.7 m、p10 221.1 m であった（seed 集合間の
+  絶対値差は抽選の偏りであり、比較は同一集合内で行う）。
+- センサ単独損失の帰属（制御周期・推定器・制御則を固定した
+  比較）では高度センサが支配的で −22.6 m、60 ms 遅延が −16.7 m
+  である。人間 CG 操縦へ昇降舵ピッチレートダンパ
+  （`δe = Kq·q`）を足す評価では、Kq = 0.2 s のみが実機条件で
+  有効であり（stage2 248.9 → 277.8 m）、Kq = 0.1 s はサーボ
+  バックラッシュの不感帯に埋もれ、high-pass 形式は逆効果
+  であった。詳細は docs を参照する。
 - 人力の体重移動は、巡航では「小さく遅い移動を早く始める」ことで
   振動を抑えられる。低高度からの急な引き起こし（フレア）は
   バルーニング（浮き上がって失速に近づく現象）を起こしやすく、
@@ -45,17 +55,20 @@
 custom exit（対気速度 8.0 m/s、重心高度 11.0 m、ピッチ −5°、
 向かい風 2 m/s）での飛距離である。stage2 はセンサ誤差・推定・
 60 ms 遅延を含む条件、MC60 は突風と機体・センサ誤差の
-モンテカルロ 60 回である。算出時点は physics rev `296bff4a`
+モンテカルロ 60 回（training seed 集合）である。2026-12-12 の
+外部レビュー修正（センサ取付位置、フレア状態機械、鉛直風推定、
+迎角推定誤差の記録等）後の数値であり、変更理由と新旧は
+docs/realworld-model.md に記録する。算出時点は physics rev `296bff4a`
 （crate 0.2.0、`PHYSICS_MODEL_VERSION` 11）である。
 
 | 部門・代表制御則 | 理想 [m] | stage2 [m] | MC60 平均 / p10 [m] |
 |---|---:|---:|---:|
 | 無制御 hands-off | 294.2 | 294.2 | — |
-| 体重移動のみ sf-v5 | 369.1 | 275.7 | 252.1 / 137.8 |
-| 体重移動のみ・人間制約 cg-human-tuned | 297.2 | 251.6 | — |
-| 昇降舵のみ・理想上限 elevator-ideal-tuned | 373.9 | 217.7 | — |
-| 昇降舵のみ・実機 elevator-autopilot | 348.2 | 346.5 | 308.6 / 167.7 |
-| 併用 combined-separated | 365.6 | 327.7 | 269.1 / 126.9 |
+| 体重移動のみ sf-v5 | 369.1 | 278.4 | 247.2 / 129.5 |
+| 体重移動のみ・人間制約 cg-human-tuned | 296.7 | 248.9 | 239.7 / 115.8 |
+| 昇降舵のみ・理想上限 elevator-ideal-tuned | 373.9 | 210.6 | — |
+| 昇降舵のみ・実機 elevator-autopilot | 348.2 | 345.8 | 307.8 / 175.1 |
+| 併用 combined-separated | 365.7 | 313.2 | 268.7 / 148.3 |
 
 チューニング履歴や細かい掃引結果は README に追記せず、
 [docs/controllers.md](docs/controllers.md) と
@@ -92,6 +105,7 @@ cargo run --release -- --custom-exit --exit-speed 8.0 \
 cargo run --release -- --custom-exit --exit-speed 8.0 \
   --exit-altitude 11.0 --exit-pitch-deg -5 --headwind 2 \
   --controller elevator-autopilot --monte-carlo 60
+cargo run --release -- --linearize      # 線形化・安定微係数・固有値
 cargo test                              # スモーク試験
 ```
 
@@ -109,7 +123,10 @@ CLI は直交する3軸で指定する。
 追わない。結果を読むときは crate version（公開 API）と
 `PHYSICS_MODEL_VERSION`（物理方程式と積分の意味）の両方が必要
 である。比較結果には analyzer commit、physics rev、実測入力
-ハッシュ、CLI 引数、乱数 seed を記録する。
+ハッシュ、CLI 引数、乱数 seed を記録する。モンテカルロの
+seed は `--seed-set training|validation|test` で区分し、
+チューニングは training、最終評価は test を使う。失速超過
+割合には Wilson 95% 信頼区間を併記する。
 
 `results/metrics.md` は自動生成物である。再生成は
 `cargo run --release -- --hands-off --cg-only` の後に実測ログ

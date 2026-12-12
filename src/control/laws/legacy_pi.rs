@@ -2,8 +2,8 @@
 //! comparison. Pure Rust, like the rest of the control layer.
 
 use crate::control::{
-    ALPHA_GUARD_RAD, ActuatorCommand, ELEVATOR_ALPHA_GUARD_FLOOR_GAIN, ELEVATOR_LIMIT_RAD,
-    EstimatedState, PILOT_COMMAND_LIMIT_M, RUDDER_LIMIT_RAD, wrap_pi,
+    ALPHA_GUARD_RAD, ActuatorCommand, AlphaSource, ELEVATOR_ALPHA_GUARD_FLOOR_GAIN,
+    ELEVATOR_LIMIT_RAD, EstimatedState, PILOT_COMMAND_LIMIT_M, RUDDER_LIMIT_RAD, wrap_pi,
 };
 
 /// The previous automatic controller, preserved as a selectable variant:
@@ -69,7 +69,11 @@ impl LegacyPiController {
             * (sensors.pitch_rad - self.trim_pitch_rad)
             + Self::ELEVATOR_RATE_GAIN * sensors.pitch_rate_rad_s)
             .clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD);
-        if let Some(alpha) = sensors.alpha_rad
+        // Preserved as designed: this law's guard reads direct
+        // alpha only. Under estimated alpha it stays silent by
+        // explicit source check, not by a missing field.
+        if sensors.alpha_source == AlphaSource::Direct
+            && let Some(alpha) = sensors.alpha_rad
             && alpha > ALPHA_GUARD_RAD
         {
             let unload = ELEVATOR_ALPHA_GUARD_FLOOR_GAIN * (alpha - ALPHA_GUARD_RAD);

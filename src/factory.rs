@@ -13,6 +13,7 @@ use crate::aircraft::{CONTACT_ALTITUDE_M, PILOT_TRAVEL_LIMIT_M, RewriteAircraft,
 use crate::control::estimator::{DirectController, EstimatingController, EstimatorKind};
 use crate::control::laws::autopilot::{AutopilotParams, ElevatorAutopilot};
 use crate::control::laws::human::{HumanCgController, HumanParams};
+use crate::control::laws::human_damper::{DamperParams, HumanCgDamperController};
 use crate::control::laws::legacy_pi::LegacyPiController;
 use crate::control::laws::separated::{CombinedSeparatedController, SeparatedParams};
 use crate::control::laws::state_feedback::{AutoController, Gains, StateFeedbackRevision};
@@ -22,8 +23,9 @@ use crate::control::laws::{
 use crate::control::{
     AirframeLimits, ControlLaw, FlightController, NominalAircraftInfo, TrimPoint,
 };
-use crate::division::{ActuatorMask, ObservationSpec};
+use crate::division::{ActuatorMask, ObservationPlan, ObservationSpec};
 use crate::sim::ExitState;
+use crate::sim::sensor::SensorInstallation;
 
 /// Which control law flies. Names are the `--controller` values;
 /// every law may fly under any division mask (the mask, not the
@@ -68,6 +70,12 @@ pub enum ControllerKind {
     /// high-pass pitch-rate damper plus stall guard, no steady
     /// elevator trim.
     CombinedSeparated,
+    /// Human-constrained CG law (tuned) plus an automatic
+    /// elevator pitch-rate damper `delta_e = Kq * q`
+    /// (`--tune damper-kq`, `--tune damper-hp-tau` for the
+    /// high-pass form). Home mask combined: CG by the pilot,
+    /// elevator by the damper.
+    CgHumanDamper,
     /// No demand on any channel (the uncontrolled division).
     NoOp,
 }
@@ -89,6 +97,7 @@ impl ControllerKind {
             "cg-human" => Some(Self::CgHuman),
             "cg-human-tuned" => Some(Self::CgHumanTuned),
             "combined-separated" => Some(Self::CombinedSeparated),
+            "cg-human-damper" => Some(Self::CgHumanDamper),
             "hands-off" | "noop" => Some(Self::NoOp),
             _ => StateFeedbackRevision::parse(value).map(Self::StateFeedback),
         }
@@ -106,6 +115,7 @@ impl ControllerKind {
             Self::CgHuman => "cg-human",
             Self::CgHumanTuned => "cg-human-tuned",
             Self::CombinedSeparated => "combined-separated",
+            Self::CgHumanDamper => "cg-human-damper",
             Self::NoOp => "hands-off",
         }
     }
@@ -121,7 +131,9 @@ impl ControllerKind {
             Self::ElevatorOnly | Self::ElevatorAutopilot | Self::ElevatorIdealTuned => {
                 ActuatorMask::ELEVATOR_ONLY
             }
-            Self::Combined | Self::CombinedSeparated => ActuatorMask::COMBINED,
+            Self::Combined | Self::CombinedSeparated | Self::CgHumanDamper => {
+                ActuatorMask::COMBINED
+            }
             Self::NoOp => ActuatorMask::UNCONTROLLED,
         }
     }
@@ -152,11 +164,6 @@ pub struct ControllerOptions {
     /// Sampled law-update period (s); `None` updates every tick.
     /// The realistic preset is 0.02 s (50 Hz).
     pub sample_period_s: Option<f64>,
-    /// Alpha-free form: guard terms use the theta-gamma proxy
-    /// instead of true alpha. Implied by realistic sensors (no
-    /// alpha field exists there); set explicitly for the
-    /// alpha-free single channel under ideal observation.
-    pub alpha_free: bool,
     /// Scale on the state-feedback damping gains and elevator
     /// equivalent gain (delay-robustness retune).
     pub gain_scale: f64,
@@ -172,7 +179,6 @@ impl Default for ControllerOptions {
         Self {
             estimator_kind: None,
             sample_period_s: None,
-            alpha_free: false,
             gain_scale: 1.0,
             flare_speed_override_mps: None,
             alpha_guard_release: true,
@@ -182,12 +188,13 @@ impl Default for ControllerOptions {
 
 impl ControllerOptions {
     /// The established realistic-sensors preset: 50 Hz sampled
-    /// update and the alpha-free law form. Estimator choice
-    /// stays with the law's default unless overridden.
+    /// update. (Alpha estimation is not an option here: the
+    /// observation plan forces it under realistic sensors.)
+    /// Estimator choice stays with the law's default unless
+    /// overridden.
     pub fn realistic() -> Self {
         Self {
             sample_period_s: Some(0.02),
-            alpha_free: true,
             ..Self::default()
         }
     }
@@ -242,6 +249,8 @@ pub const TUNE_KEYS: &[&str] = &[
     "human-alpha-guard-scale",
     "sep-kq",
     "sep-hp-tau",
+    "damper-kq",
+    "damper-hp-tau",
 ];
 
 /// Nominal aircraft knowledge for one scenario, assembled from
@@ -294,7 +303,10 @@ pub struct BuildSpec<'a> {
     /// schedule cruising at target plus the cruise offset.
     pub constant_speed_mps: Option<f64>,
     pub exit: ExitState,
-    pub observation: ObservationSpec,
+    pub observation: ObservationPlan,
+    /// Known sensor mounting points, for the estimator's
+    /// datum-referral compensation.
+    pub installation: SensorInstallation,
     pub options: ControllerOptions,
     pub tune: &'a [(String, f64)],
 }
@@ -310,7 +322,7 @@ pub fn build_controller(spec: &BuildSpec<'_>) -> Box<dyn FlightController> {
         .iter()
         .find(|(key, _)| key == "est-beta")
         .map_or(0.012, |(_, value)| *value);
-    match spec.observation {
+    match spec.observation.spec() {
         ObservationSpec::RealisticSensors => Box::new(EstimatingController::with_fusion_beta(
             law,
             spec.options
@@ -318,9 +330,13 @@ pub fn build_controller(spec: &BuildSpec<'_>) -> Box<dyn FlightController> {
                 .unwrap_or_else(|| spec.kind.default_estimator()),
             spec.options.sample_period_s.unwrap_or(0.02),
             fusion_beta,
+            spec.observation.alpha_source(),
+            spec.installation.pitot_frd_m,
+            spec.installation.imu_frd_m,
         )),
         ObservationSpec::Ideal => match spec.options.sample_period_s {
-            // Sampled law under true state (the delay channel).
+            // Sampled law under true state (the delay and
+            // alpha-source comparison channels).
             Some(period) => Box::new(EstimatingController::with_fusion_beta(
                 law,
                 spec.options
@@ -328,8 +344,11 @@ pub fn build_controller(spec: &BuildSpec<'_>) -> Box<dyn FlightController> {
                     .unwrap_or_else(|| spec.kind.default_estimator()),
                 period,
                 fusion_beta,
+                spec.observation.alpha_source(),
+                spec.installation.pitot_frd_m,
+                spec.installation.imu_frd_m,
             )),
-            None => Box::new(DirectController::new(law)),
+            None => Box::new(DirectController::new(law, spec.observation.alpha_source())),
         },
     }
 }
@@ -349,7 +368,7 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
                     .with_cruise_speed(spec.target_speed_mps + Gains::CRUISE_OFFSET_MPS),
             ),
         };
-        gains.feedback.alpha_free = options.alpha_free;
+        gains.feedback.alpha_source = spec.observation.alpha_source();
         gains.feedback.cg_derivative_m_per_mps2 *= options.gain_scale;
         gains.feedback.cg_pitch_rate_m_per_rad_s *= options.gain_scale;
         gains.feedback.sink_damping_m_per_mps *= options.gain_scale;
@@ -439,8 +458,8 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
                 .with_limits(info.limits),
             )
         }
-        ControllerKind::CgHuman | ControllerKind::CgHumanTuned => {
-            let tuned = spec.kind == ControllerKind::CgHumanTuned;
+        ControllerKind::CgHuman | ControllerKind::CgHumanTuned | ControllerKind::CgHumanDamper => {
+            let tuned = spec.kind != ControllerKind::CgHuman;
             let mut params = HumanParams::default();
             if tuned {
                 params.deadband_m = 0.01;
@@ -480,11 +499,20 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
             gains.feedback.cg_pitch_m_per_rad *= gain_scale;
             gains.feedback.sink_damping_m_per_mps *= gain_scale;
             gains.feedback.cg_alpha_guard_m_per_rad *= alpha_guard_scale;
-            Box::new(HumanCgController::new(
+            let human = HumanCgController::new(
                 AutoController::with_gains(info.trim_table.clone(), info.launch_heading_rad, gains)
                     .with_limits(info.limits),
                 params,
-            ))
+            );
+            if spec.kind == ControllerKind::CgHumanDamper {
+                let mut damper_params = DamperParams::default();
+                for (key, value) in spec.tune {
+                    damper_params.apply_tune(key, *value);
+                }
+                Box::new(HumanCgDamperController::new(human, damper_params))
+            } else {
+                Box::new(human)
+            }
         }
         ControllerKind::CombinedSeparated => {
             let mut params = SeparatedParams::default();

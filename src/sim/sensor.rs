@@ -4,6 +4,21 @@
 //! no sink-rate or angle-of-attack field, so truth cannot leak
 //! to the controller through it. The ideal parameters return
 //! the true values unchanged.
+//!
+//! Every sensor sits at a fixed airframe point
+//! ([`SensorInstallation`], body FRD relative to the datum):
+//! the pitot reads the airspeed at its nose-boom point — not
+//! at the composite CG, which moves with the pilot — the IMU
+//! accelerometer reads the specific force at its mounting
+//! point including tangential (`omega_dot x r`) and
+//! centripetal (`omega x (omega x r)`) terms, the rangefinder
+//! measures from its underside point, and the GNSS antenna
+//! ground velocity is taken at its point. The rangefinder
+//! altitude in the frame is referred back to the datum with
+//! the known installation geometry and the measured pitch, as
+//! a calibrated installation would; the residual is the
+//! pitch-measurement and roll geometry error, not the full
+//! slant error of an uncompensated sensor.
 
 use crate::control::SensorFrame;
 use crate::sim::environment::Rng;
@@ -42,8 +57,10 @@ pub struct ObservationParams {
     pub altitude_spike_m: f64,
     /// Per-tick probability of an altitude dropout (held value).
     pub altitude_dropout_prob: f64,
-    /// Slant-range error: the sensor measures `h / cos(theta)`
-    /// along the body axis and the estimator does not correct it.
+    /// Slant-range measurement: the sensor measures along the
+    /// body down axis from its mounting point; datum referral
+    /// uses the measured pitch, leaving the roll-geometry
+    /// residual. False is a slant-corrected (vertical) sensor.
     pub slant_error: bool,
     /// GNSS ground-speed delay (s) in the headwind estimate.
     pub gnss_delay_s: f64,
@@ -117,20 +134,128 @@ impl PartialEq for ObservationParams {
     }
 }
 
+/// Fixed mounting points of the sensor set, body FRD metres
+/// relative to the structural datum. Representative positions
+/// on the bundled aircraft: pitot on a nose boom ahead of the
+/// cockpit, IMU on the main beam at the wing root,
+/// rangefinder on the cockpit underside, GNSS antenna on top
+/// of the beam aft of the wing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SensorInstallation {
+    pub pitot_frd_m: [f64; 3],
+    pub imu_frd_m: [f64; 3],
+    pub rangefinder_frd_m: [f64; 3],
+    pub gnss_frd_m: [f64; 3],
+}
+
+impl Default for SensorInstallation {
+    fn default() -> Self {
+        Self {
+            pitot_frd_m: [1.40, 0.0, 0.85],
+            imu_frd_m: [0.10, 0.0, 0.70],
+            rangefinder_frd_m: [0.30, 0.0, 1.28],
+            gnss_frd_m: [-0.30, 0.0, 0.55],
+        }
+    }
+}
+
+/// Body-to-NED rotation matrix from a unit quaternion
+/// (w, x, y, z), row-major: `ned[i] = sum_j R[i][j] body[j]`.
+pub fn body_to_ned_matrix(quaternion_wxyz: [f64; 4]) -> [[f64; 3]; 3] {
+    let [w, x, y, z] = quaternion_wxyz;
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - w * z),
+            2.0 * (x * z + w * y),
+        ],
+        [
+            2.0 * (x * y + w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - w * x),
+        ],
+        [
+            2.0 * (x * z - w * y),
+            2.0 * (y * z + w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+pub fn rotate(matrix: &[[f64; 3]; 3], vector: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| {
+        matrix[i][0] * vector[0] + matrix[i][1] * vector[1] + matrix[i][2] * vector[2]
+    })
+}
+
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Ground velocity (NED) of a fixed airframe point:
+/// datum velocity plus the rotational velocity `omega x r`.
+pub fn point_velocity_ned(
+    datum_velocity_ned: [f64; 3],
+    body_to_ned: &[[f64; 3]; 3],
+    angular_velocity_body: [f64; 3],
+    point_frd_m: [f64; 3],
+) -> [f64; 3] {
+    let rotational_ned = rotate(body_to_ned, cross(angular_velocity_body, point_frd_m));
+    std::array::from_fn(|i| datum_velocity_ned[i] + rotational_ned[i])
+}
+
+/// Altitude (m above the water plane) of a fixed airframe
+/// point, from the datum altitude.
+pub fn point_altitude_m(
+    datum_altitude_m: f64,
+    body_to_ned: &[[f64; 3]; 3],
+    point_frd_m: [f64; 3],
+) -> f64 {
+    datum_altitude_m - rotate(body_to_ned, point_frd_m)[2]
+}
+
+/// Specific force (body FRD) at a fixed point, from the
+/// composite-CG specific force: the point's acceleration
+/// differs by the tangential and centripetal terms about the
+/// CG, `omega_dot x dr + omega x (omega x dr)` with
+/// `dr = r_point - r_cg`.
+pub fn specific_force_at_point(
+    cg_specific_force_body: [f64; 3],
+    angular_velocity_body: [f64; 3],
+    angular_acceleration_body: [f64; 3],
+    point_frd_m: [f64; 3],
+    cg_frd_m: [f64; 3],
+) -> [f64; 3] {
+    let dr = std::array::from_fn(|i| point_frd_m[i] - cg_frd_m[i]);
+    let tangential = cross(angular_acceleration_body, dr);
+    let centripetal = cross(angular_velocity_body, cross(angular_velocity_body, dr));
+    std::array::from_fn(|i| cg_specific_force_body[i] + tangential[i] + centripetal[i])
+}
+
 /// True state handed to the observation model each tick.
 #[derive(Clone, Copy, Debug)]
 pub struct TrueState {
+    /// Airspeed magnitude at the pitot point (m/s).
     pub airspeed_mps: f64,
+    /// Altitude of the rangefinder point above water (m).
     pub altitude_m: f64,
+    /// Slant range from the rangefinder point to the water
+    /// plane along the body down axis (m).
+    pub slant_range_m: f64,
     pub pitch_rad: f64,
     pub pitch_rate_rad_s: f64,
-    /// True headwind at the CG (m/s, positive = headwind).
+    /// Headwind input (m/s, positive = headwind): pitot-point
+    /// airspeed minus GNSS-antenna ground velocity north.
     pub headwind_mps: f64,
-    /// True vertical specific force (m/s², down positive): the
-    /// non-gravitational force per unit mass along NED down, what
-    /// an IMU accelerometer aligned to the vertical reads. In a
-    /// steady glide it is about -g (lift balances gravity); the
-    /// CG's downward acceleration is `g + specific_force_down`.
+    /// True vertical specific force at the IMU point (m/s²,
+    /// down positive), including tangential/centripetal
+    /// mounting terms. In a steady glide it is about -g (lift
+    /// balances gravity); the downward acceleration is
+    /// `g + specific_force_down`.
     pub specific_force_down_mps2: f64,
     /// True heading (rad), reported exactly in the frame.
     pub heading_rad: f64,
@@ -141,6 +266,7 @@ pub struct TrueState {
 /// Stateful observation model (lags, dropout hold, GNSS delay line).
 pub struct ObservationModel {
     params: ObservationParams,
+    installation: SensorInstallation,
     lagged_airspeed_mps: Option<f64>,
     held_altitude_m: Option<f64>,
     /// Delay line of (true headwind) samples for the GNSS channel.
@@ -156,15 +282,26 @@ pub struct ObservationModel {
 }
 
 impl ObservationModel {
-    pub fn new(params: ObservationParams, seed: u64) -> Self {
+    pub fn new(params: ObservationParams, seed: u64, installation: SensorInstallation) -> Self {
         Self {
             params,
+            installation,
             lagged_airspeed_mps: None,
             held_altitude_m: None,
             wind_delay_line: Vec::new(),
             wind_estimate_mps: None,
             accel_rng: Rng::new(seed ^ 0x0ACC_E1E5),
         }
+    }
+
+    /// Rangefinder altitude referred to the datum with the
+    /// known installation geometry and a pitch value (the
+    /// measured pitch in the error path, the true pitch in
+    /// the ideal path): vertical drop from the sensor point
+    /// plus the point's datum offset rotated by pitch.
+    fn datum_referred_altitude_m(&self, vertical_drop_m: f64, pitch_rad: f64) -> f64 {
+        let [rx, _ry, rz] = self.installation.rangefinder_frd_m;
+        vertical_drop_m - rx * pitch_rad.sin() + rz * pitch_rad.cos()
     }
 
     pub fn measure(&mut self, truth: &TrueState, dt_s: f64, rng: &mut Rng) -> SensorFrame {
@@ -174,7 +311,7 @@ impl ObservationModel {
                 pitch_rate_rad_s: truth.pitch_rate_rad_s,
                 pitch_rad: truth.pitch_rad,
                 airspeed_mps: truth.airspeed_mps,
-                altitude_m: truth.altitude_m,
+                altitude_m: self.datum_referred_altitude_m(truth.altitude_m, truth.pitch_rad),
                 headwind_mps: truth.headwind_mps,
                 specific_force_down_mps2: truth.specific_force_down_mps2,
                 heading_rad: truth.heading_rad,
@@ -194,25 +331,46 @@ impl ObservationModel {
         }
         let airspeed = *lagged + p.airspeed_bias_mps + p.airspeed_noise_mps * rng.gaussian();
 
-        // Rangefinder: slant range along the body axis, bias, noise
-        // (doubled in the flare band), spikes and dropout hold.
-        let slant = if p.slant_error {
-            truth.altitude_m / truth.pitch_rad.cos().max(0.5)
+        // Rangefinder at its underside point: slant range
+        // along the body down axis (or the vertical drop for
+        // a slant-corrected sensor), bias, noise (doubled in
+        // the flare band), spikes and dropout hold, then
+        // referral to the datum with the known installation
+        // geometry and the measured pitch. The slant residual
+        // after referral is the roll/pitch-measurement
+        // geometry error, not the raw h/cos(theta) error.
+        let range = if p.slant_error {
+            truth.slant_range_m
         } else {
             truth.altitude_m
         };
-        let noise_scale = if truth.altitude_m < 2.5 { 2.0 } else { 1.0 };
-        let mut altitude =
-            slant + p.altitude_bias_m + noise_scale * p.altitude_noise_m * rng.gaussian();
+        // Noise doubling is a datum-altitude band (flare
+        // band), not a sensor-point band: the point sits
+        // about 1.28 m below the datum, so keying on the
+        // point altitude would double the noise from 3.8 m.
+        let datum_altitude_approx_m = truth.altitude_m + self.installation.rangefinder_frd_m[2];
+        let noise_scale = if datum_altitude_approx_m < 2.5 {
+            2.0
+        } else {
+            1.0
+        };
+        let mut measured_range =
+            range + p.altitude_bias_m + noise_scale * p.altitude_noise_m * rng.gaussian();
         if rng.uniform() < p.altitude_spike_prob {
-            altitude += p.altitude_spike_m * rng.gaussian();
+            measured_range += p.altitude_spike_m * rng.gaussian();
         }
         if rng.uniform() < p.altitude_dropout_prob
             && let Some(held) = self.held_altitude_m
         {
-            altitude = held;
+            measured_range = held;
         }
-        self.held_altitude_m = Some(altitude);
+        self.held_altitude_m = Some(measured_range);
+        let vertical_drop = if p.slant_error {
+            measured_range * pitch.cos()
+        } else {
+            measured_range
+        };
+        let altitude = self.datum_referred_altitude_m(vertical_drop, pitch);
 
         // Headwind: true wind through the GNSS delay line, then the
         // estimate lag; starts from the pre-launch measurement.
@@ -245,5 +403,61 @@ impl ObservationModel {
             heading_rad: truth.heading_rad,
             yaw_rate_rad_s: truth.yaw_rate_rad_s,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pitot_point_velocity_includes_rotation_not_cg_motion() {
+        // Pitch rate q about the datum: a point 1.4 m ahead
+        // gains downward velocity q*x; the datum velocity is
+        // unchanged by pilot (CG) motion by construction.
+        let rotation = body_to_ned_matrix([1.0, 0.0, 0.0, 0.0]);
+        let velocity = point_velocity_ned(
+            [8.0, 0.0, 0.25],
+            &rotation,
+            [0.0, 0.1, 0.0],
+            [1.4, 0.0, 0.85],
+        );
+        // omega x r = (q*z, 0, -q*x) = (0.085, 0, -0.14).
+        assert!((velocity[0] - 8.085).abs() < 1e-12);
+        assert!((velocity[2] - 0.11).abs() < 1e-12);
+    }
+
+    #[test]
+    fn imu_specific_force_includes_tangential_and_centripetal_terms() {
+        // IMU 0.7 m below the CG, pitch acceleration 0.2 rad/s^2:
+        // tangential term alpha x dr = (0.2*0.7, 0, 0) forward.
+        // Pitch rate 0.3 rad/s: centripetal omega x (omega x dr)
+        // = (0, 0, -0.09*0.7) upward (negative down).
+        let force = specific_force_at_point(
+            [0.0, 0.0, -9.81],
+            [0.0, 0.3, 0.0],
+            [0.0, 0.2, 0.0],
+            [0.0, 0.0, 0.7],
+            [0.0, 0.0, 0.0],
+        );
+        assert!((force[0] - 0.14).abs() < 1e-12, "fx {}", force[0]);
+        assert!(
+            (force[2] - (-9.81 - 0.063)).abs() < 1e-12,
+            "fz {}",
+            force[2]
+        );
+    }
+
+    #[test]
+    fn point_altitude_uses_fixed_offset() {
+        let rotation = body_to_ned_matrix([1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            point_altitude_m(
+                11.0,
+                &rotation,
+                SensorInstallation::default().rangefinder_frd_m
+            ),
+            11.0 - 1.28
+        );
     }
 }

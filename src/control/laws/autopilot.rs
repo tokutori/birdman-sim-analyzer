@@ -211,9 +211,10 @@ pub struct ElevatorAutopilot {
     pitch_command_rad: Option<f64>,
     /// Lagged commanded speed of the launch ramp (m/s).
     ramped_commanded_speed_mps: Option<f64>,
-    /// Sink rate captured at flare-band entry, capping the
-    /// exponential sink command (entry-step removal, as sf-v5).
-    flare_entry_sink_mps: Option<f64>,
+    /// Flare phase machine (entry-step removal, as sf-v5):
+    /// representative entry sink, no zero latch on a climbing
+    /// entry, recapture on re-entry.
+    flare: crate::control::laws::flare::FlareStateMachine,
     /// Low-bandwidth trim integral state (rad incidence).
     trim_integral_rad: f64,
     /// Previous elevator command, for the slew limit.
@@ -251,7 +252,7 @@ impl ElevatorAutopilot {
             fixed_pilot_position_m,
             pitch_command_rad: None,
             ramped_commanded_speed_mps: None,
-            flare_entry_sink_mps: None,
+            flare: crate::control::laws::flare::FlareStateMachine::new(),
             trim_integral_rad: 0.0,
             previous_elevator_rad: 0.0,
             previous_airspeed_mps: None,
@@ -287,6 +288,10 @@ impl ElevatorAutopilot {
 }
 
 impl ControlLaw for ElevatorAutopilot {
+    fn alpha_guard_threshold_rad(&self) -> f64 {
+        self.params.alpha_guard_threshold_rad
+    }
+
     fn step(&mut self, input: &EstimatedState, dt_s: f64) -> ActuatorCommand {
         // Monotone flare reference (optional): low-pass the
         // altitude (0.3 s, so rangefinder negative spikes do not
@@ -347,18 +352,24 @@ impl ControlLaw for ElevatorAutopilot {
         // Outer loop: speed (and flare sink) errors to a pitch
         // command. Too slow pitches down; sinking faster than
         // the exponential flare command pitches up.
-        let in_flare = input.altitude_m < self.params.flare_start_altitude_m + 0.5;
+        self.flare.update(
+            input.altitude_m,
+            input.sink_mps,
+            self.params.flare_start_altitude_m,
+            self.limits.contact_altitude_m,
+            dt_s,
+        );
+        let in_flare = self.flare.in_flare();
         let mut pitch_command_raw = trim_pitch_rad
             - self.params.speed_pitch_gain_rad_per_mps * speed_error
             + self.params.speed_derivative_pitch_gain_rad_per_mps2 * self.airspeed_rate_mps2;
         if in_flare {
             let mut sink_command_mps = (self.params.flare_sink_rate_gain_per_s
                 * (input.altitude_m - self.params.flare_floor_altitude_m))
-                .clamp(0.0, 0.35);
-            let entry_sink_mps = *self
-                .flare_entry_sink_mps
-                .get_or_insert(input.sink_mps.max(0.0));
-            sink_command_mps = sink_command_mps.min(entry_sink_mps);
+                .clamp(0.0, crate::control::laws::flare::SINK_COMMAND_MAX_MPS);
+            if let Some(cap_mps) = self.flare.entry_sink_cap_mps() {
+                sink_command_mps = sink_command_mps.min(cap_mps);
+            }
             // Ramp the sink term in over the 0.5 m above the flare
             // start altitude instead of switching it on at the
             // band edge: a step in the pitch command at entry,

@@ -27,6 +27,28 @@
 pub mod estimator;
 pub mod laws;
 
+/// How the angle of attack fed to a law's guard terms is
+/// obtained. This is part of the observation contract, not a
+/// law-internal switch: a law must never silently lose its
+/// alpha limit because the observation stopped supplying alpha
+/// while the law still expected a direct value (the former
+/// `--rw-only` sensor-channel defect, where `alpha_free` stayed
+/// false under realistic sensors and the guard compared
+/// against `None`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AlphaSource {
+    /// True datum angle of attack. Only constructible with
+    /// ideal observation (see [`ObservationPlan::try_new`]).
+    #[default]
+    Direct,
+    /// Estimated from the trajectory: pitch minus flight-path
+    /// angle, with the estimator's vertical-wind correction
+    /// where one runs. The only source realistic sensors can
+    /// supply, and selectable under ideal observation to price
+    /// the estimation alone.
+    EstimatedFromTrajectory,
+}
+
 /// Estimated state consumed by a control law once per update: the
 /// output of the controller's own estimation (true values under
 /// ideal observation, sensor-fusion estimates otherwise). The law
@@ -48,8 +70,20 @@ pub struct EstimatedState {
     pub pitch_rate_rad_s: f64,
     /// Body yaw rate r (rad/s).
     pub yaw_rate_rad_s: f64,
-    /// Datum angle of attack (rad), when measured/known.
+    /// Datum angle of attack (rad) from the plan's
+    /// [`AlphaSource`]: the true value under
+    /// [`AlphaSource::Direct`], the trajectory estimate
+    /// `alpha_hat` under
+    /// [`AlphaSource::EstimatedFromTrajectory`]. Always
+    /// present in a state a wrapper hands a law, so a guard
+    /// term can never silently compare against `None` and
+    /// vanish; `None` is reserved for hand-built states in
+    /// tests that model no alpha information at all.
     pub alpha_rad: Option<f64>,
+    /// Which source `alpha_rad` came from. Laws whose guard
+    /// was designed around one source (the preserved legacy
+    /// PI: direct only) check this instead of assuming.
+    pub alpha_source: AlphaSource,
     /// Composite-CG sink rate (m/s, positive = descending),
     /// estimated where it is not directly known.
     pub sink_mps: f64,
@@ -74,7 +108,21 @@ pub struct IdealState {
 }
 
 impl IdealState {
-    pub fn to_estimated(self) -> EstimatedState {
+    /// Converts to the estimated state a law consumes,
+    /// applying the plan's alpha source: direct keeps the
+    /// true alpha, estimated replaces it with the trajectory
+    /// proxy computed from the true pitch/sink/airspeed (the
+    /// true alpha field is then never read by the law).
+    pub fn to_estimated(self, alpha_source: AlphaSource) -> EstimatedState {
+        let alpha_rad = match alpha_source {
+            AlphaSource::Direct => self.alpha_rad,
+            AlphaSource::EstimatedFromTrajectory => Some(alpha_proxy_from(
+                self.pitch_rad,
+                self.sink_mps,
+                self.airspeed_mps,
+                0.0,
+            )),
+        };
         EstimatedState {
             airspeed_mps: self.airspeed_mps,
             altitude_m: self.altitude_m,
@@ -82,7 +130,8 @@ impl IdealState {
             heading_rad: self.heading_rad,
             pitch_rate_rad_s: self.pitch_rate_rad_s,
             yaw_rate_rad_s: self.yaw_rate_rad_s,
-            alpha_rad: self.alpha_rad,
+            alpha_rad,
+            alpha_source,
             sink_mps: self.sink_mps,
             headwind_mps: self.headwind_mps,
         }
@@ -169,6 +218,22 @@ impl ActuatorCommand {
 /// division mask.
 pub trait FlightController {
     fn step(&mut self, observation: &Observation, dt_s: f64) -> Option<ActuatorCommand>;
+
+    /// The alpha value the law's guard terms most recently
+    /// saw (rad), for evaluation only: the runner records
+    /// `e_alpha = alpha_true - alpha_hat` and guard
+    /// intervention/missed time from it. The runner never
+    /// feeds it back into control. `None` before the first
+    /// update, or for a controller with no alpha guard.
+    fn alpha_estimate_rad(&self) -> Option<f64> {
+        None
+    }
+
+    /// Guard threshold (rad) the alpha estimate is compared
+    /// against, for the same evaluation record.
+    fn alpha_guard_threshold_rad(&self) -> f64 {
+        ALPHA_GUARD_RAD
+    }
 }
 
 /// A control law: estimated state in, channel demand out. Pure
@@ -177,11 +242,21 @@ pub trait FlightController {
 /// realistic observation unchanged.
 pub trait ControlLaw {
     fn step(&mut self, state: &EstimatedState, dt_s: f64) -> ActuatorCommand;
+
+    /// This law's alpha guard threshold (rad), reported for
+    /// evaluation of guard intervention/missed time.
+    fn alpha_guard_threshold_rad(&self) -> f64 {
+        ALPHA_GUARD_RAD
+    }
 }
 
 impl ControlLaw for Box<dyn ControlLaw> {
     fn step(&mut self, state: &EstimatedState, dt_s: f64) -> ActuatorCommand {
         (**self).step(state, dt_s)
+    }
+
+    fn alpha_guard_threshold_rad(&self) -> f64 {
+        (**self).alpha_guard_threshold_rad()
     }
 }
 
@@ -212,7 +287,7 @@ pub struct NominalAircraftInfo {
 /// Angle-of-attack guard threshold (rad). The bundled polar stalls at
 /// the bundled polar stall break (see [`AirframeLimits::stall_alpha_rad`]); the guard starts unloading
 /// at 0.130 rad.
-pub(crate) const ALPHA_GUARD_RAD: f64 = 0.130;
+pub const ALPHA_GUARD_RAD: f64 = 0.130;
 /// Elevator angle-of-attack guard floor gain (rad of incidence per
 /// rad of alpha beyond the threshold): an independent stall
 /// protection floor on the elevator channel, deliberately much
@@ -316,14 +391,36 @@ pub fn rudder_heading_hold(input: &EstimatedState, launch_heading_rad: f64) -> f
     (-0.6 * heading_error + 0.4 * input.yaw_rate_rad_s).clamp(-RUDDER_LIMIT_RAD, RUDDER_LIMIT_RAD)
 }
 
-/// Alpha proxy from estimated pitch, sink and airspeed
-/// (`alpha ~= theta - gamma`): the only angle-of-attack estimate
-/// the real aircraft's sensor set supports.
-pub fn alpha_proxy_rad(input: &EstimatedState) -> f64 {
-    let horizontal = (input.airspeed_mps * input.airspeed_mps - input.sink_mps * input.sink_mps)
+/// Alpha proxy from pitch, sink rate, airspeed and the
+/// estimated vertical wind (`alpha ~= theta - gamma_air`).
+/// The flight-path angle must be the air-relative one: the
+/// ground sink rate includes the vertical wind (down
+/// positive), so the air-relative sink is
+/// `sink_mps - vertical_wind_down_mps`. Ignoring the vertical
+/// wind biases alpha_hat by about `w_down / V` in gusts,
+/// which is exactly when the guard matters.
+pub fn alpha_proxy_from(
+    pitch_rad: f64,
+    sink_mps: f64,
+    airspeed_mps: f64,
+    vertical_wind_down_mps: f64,
+) -> f64 {
+    let air_sink_mps = sink_mps - vertical_wind_down_mps;
+    let horizontal = (airspeed_mps * airspeed_mps - air_sink_mps * air_sink_mps)
         .max(0.0)
         .sqrt();
-    input.pitch_rad - (-input.sink_mps).atan2(horizontal.max(1.0))
+    pitch_rad - (-air_sink_mps).atan2(horizontal.max(1.0))
+}
+
+/// Alpha proxy from an estimated state, preferring the
+/// alpha the observation plan already supplied (direct or
+/// the estimator's vertical-wind-corrected `alpha_hat`) and
+/// falling back to the uncorrected trajectory proxy only for
+/// hand-built states carrying no alpha.
+pub fn alpha_proxy_rad(input: &EstimatedState) -> f64 {
+    input.alpha_rad.unwrap_or_else(|| {
+        alpha_proxy_from(input.pitch_rad, input.sink_mps, input.airspeed_mps, 0.0)
+    })
 }
 
 /// Independent elevator stall-protection floor: beyond the guard

@@ -22,7 +22,7 @@
 
 use crate::sim::actuator::TrimDrag;
 use crate::sim::environment::{EnvironmentParams, Rng};
-use crate::sim::sensor::ObservationParams;
+use crate::sim::sensor::{ObservationParams, SensorInstallation};
 
 /// Aircraft uncertainty variations, applied in the analyzer's
 /// aircraft construction.
@@ -42,10 +42,20 @@ pub struct AircraftVariations {
     /// more often than the as-built aircraft beats the design
     /// polar — so the error draw centres this at 1.05, not 1.0.
     pub profile_drag_scale: f64,
-    /// Lift column scale (CL uncertainty, the stall-margin proxy:
-    /// sigma 0.03 is the CL equivalent of a 0.3-0.5 deg stall-angle
-    /// spread at this polar's lift slope).
+    /// Lift column scale below the stall break (lift-slope /
+    /// CL uncertainty). The stall knot and beyond are scaled
+    /// by `clmax_scale` instead, so slope and maximum lift
+    /// vary independently.
     pub lift_scale: f64,
+    /// Maximum-lift scale: lift at the stall knot and beyond.
+    /// Separate from `lift_scale` — formerly one scale moved
+    /// the whole polar, confounding slope, CLmax and stall
+    /// margin in a single draw.
+    pub clmax_scale: f64,
+    /// Stall-break alpha offset (rad): shifts the stall knot
+    /// and every post-stall row in alpha, independently of
+    /// the lift magnitudes.
+    pub stall_alpha_offset_rad: f64,
     /// Horizontal-tail rigging offset (rad): the physical surface
     /// angle minus the servo zero. Applied plant-side to every
     /// elevator incidence; the controller's trim table is nominal,
@@ -62,33 +72,57 @@ impl Default for AircraftVariations {
             induced_drag_scale: 1.0,
             profile_drag_scale: 1.0,
             lift_scale: 1.0,
+            clmax_scale: 1.0,
+            stall_alpha_offset_rad: 0.0,
             tail_incidence_offset_rad: 0.0,
         }
     }
 }
 
-/// One error channel for the one-at-a-time sensitivity analysis.
-/// `AlphaFree` is a controller preset, not a plant channel; it
-/// stays in this enum because `--rw-only alpha-free` names it,
-/// but the factory applies it to the controller, not here.
+/// One error channel for the one-at-a-time sensitivity
+/// analysis, plus the two comparison bases the channels are
+/// priced against. The comparison fixes everything except the
+/// named channel — control period (50 Hz), estimator, control
+/// law, alpha source, plant — so a channel's loss is that
+/// channel's alone:
+///
+/// - Sensor channels and `Delay` are priced against
+///   `Nominal`: stage-1 plant, realistic sensors with every
+///   error parameter at its nominal (zero) value, the law's
+///   estimator at 50 Hz, alpha estimated from trajectory.
+///   (The former form priced them against stage 1 under ideal
+///   observation at 100 Hz with direct alpha — and, through
+///   a wiring defect, with no alpha guard at all — so the
+///   published channel losses mixed in sampling, estimation
+///   and guard loss.)
+/// - `AlphaFree` (estimated alpha) is priced against
+///   `AlphaDirect`: both under ideal observation of every
+///   other quantity at the same 50 Hz sampled update, so
+///   only the alpha source differs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RwChannel {
+    /// Comparison base for the sensor/delay channels.
+    Nominal,
     Imu,
     Airspeed,
     Altitude,
     Wind,
     Delay,
+    /// Comparison base for `AlphaFree`.
+    AlphaDirect,
     AlphaFree,
 }
 
 impl RwChannel {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "nominal" | "base" => Some(Self::Nominal),
             "imu" => Some(Self::Imu),
             "airspeed" => Some(Self::Airspeed),
             "altitude" => Some(Self::Altitude),
             "wind" => Some(Self::Wind),
             "delay" => Some(Self::Delay),
+            "alpha-direct" => Some(Self::AlphaDirect),
             "alpha-free" => Some(Self::AlphaFree),
             _ => None,
         }
@@ -108,6 +142,10 @@ pub struct RealWorldConfig {
     /// Sensor error parameters (ideal when all zero). Only read
     /// when the division's observation spec is realistic sensors.
     pub observation: ObservationParams,
+    /// Fixed sensor mounting points (pitot/IMU/rangefinder/
+    /// GNSS). Part of the plant conditions: where the sensors
+    /// physically sit, not how the controller uses them.
+    pub installation: SensorInstallation,
     /// Lumped command delay (s): sensing, computation,
     /// communication. An interface property, applied by the
     /// runner's delay queue to whatever command the controller
@@ -131,6 +169,7 @@ impl RealWorldConfig {
             trim_drag_k_tail: 0.0,
             force_trim_drag_machinery: false,
             observation: ObservationParams::default(),
+            installation: SensorInstallation::default(),
             command_delay_s: 0.0,
             environment: EnvironmentParams {
                 shear_surface_fraction: 1.0,
@@ -155,7 +194,7 @@ impl RealWorldConfig {
     /// Stage 2: stage 1 plus sensor errors and 60 ms lumped
     /// command delay. The factory pairs it with the
     /// realistic-sensors observation spec and the controller's
-    /// estimator/sampled-update preset (50 Hz, alpha-free).
+    /// estimator/sampled-update preset (50 Hz, alpha estimated from trajectory).
     pub fn stage2() -> Self {
         Self {
             observation: ObservationParams::REAL,
@@ -190,11 +229,22 @@ impl RealWorldConfig {
         let mut config = Self::stage1();
         let real = ObservationParams::REAL;
         match channel {
+            RwChannel::Nominal => {
+                // Stage-1 plant, nominal (zero-error) sensors:
+                // the fixed comparison base.
+            }
             RwChannel::Imu => {
+                // The whole IMU: gyro, attitude and the
+                // accelerometer the vertical-fusion estimator
+                // integrates. (The accelerometer formerly stayed
+                // ideal in this channel, understating it for
+                // laws using vertical fusion.)
                 config.observation.gyro_bias_rad_s = real.gyro_bias_rad_s;
                 config.observation.gyro_noise_rad_s = real.gyro_noise_rad_s;
                 config.observation.theta_bias_rad = real.theta_bias_rad;
                 config.observation.theta_noise_rad = real.theta_noise_rad;
+                config.observation.accel_bias_mps2 = real.accel_bias_mps2;
+                config.observation.accel_noise_mps2 = real.accel_noise_mps2;
             }
             RwChannel::Airspeed => {
                 config.observation.airspeed_bias_mps = real.airspeed_bias_mps;
@@ -216,16 +266,16 @@ impl RealWorldConfig {
                 config.observation.wind_initial_error_mps = real.wind_initial_error_mps;
             }
             RwChannel::Delay => {
-                // The 50 Hz sampled update paired with this
-                // channel is controller configuration; the
-                // factory applies it (see main).
+                // Only the lumped delay differs from the
+                // nominal base; period, estimator, law and
+                // alpha source are the base's.
                 config.command_delay_s = 0.06;
             }
-            RwChannel::AlphaFree => {
-                // Pure controller preset (alpha proxy instead of
-                // true alpha under ideal observation); the plant
-                // config is stage 1 unchanged and the factory
-                // applies the preset.
+            RwChannel::AlphaDirect | RwChannel::AlphaFree => {
+                // Alpha-source comparison under ideal
+                // observation; the plant config is stage 1
+                // unchanged and the scenario pairs the alpha
+                // source (see main).
             }
         }
         config
@@ -244,7 +294,10 @@ impl RealWorldConfig {
         self.observation.theta_bias_rad = 0.0;
         self.observation.airspeed_bias_mps = 0.0;
         self.observation.wind_initial_error_mps = 0.0;
-        self.backlash_scale = 1.0;
+        self.observation.accel_bias_mps2 = 0.0;
+        // backlash_scale is a scenario condition (nominal 1.0,
+        // or 0 for the no-play comparison), not an error item
+        // to reset here; the draw scales it lognormally.
         self
     }
 
@@ -327,8 +380,19 @@ pub const ERROR_ITEMS: &[ErrorItem] = &[
     },
     ErrorItem {
         name: "lift_scale",
-        sigma_label: "3% CL",
+        sigma_label: "3% CL (pre-stall)",
         apply: |c, _, z| c.variations.lift_scale = 1.0 + 0.03 * z,
+    },
+    ErrorItem {
+        name: "clmax_scale",
+        sigma_label: "3% CLmax",
+        apply: |c, _, z| c.variations.clmax_scale = 1.0 + 0.03 * z,
+    },
+    ErrorItem {
+        // 0.5 deg stall-break spread, independent of CLmax.
+        name: "stall_alpha",
+        sigma_label: "0.5 deg",
+        apply: |c, _, z| c.variations.stall_alpha_offset_rad = 0.008_727 * z,
     },
     ErrorItem {
         name: "altitude_bias",
@@ -388,6 +452,10 @@ pub const ERROR_ITEMS: &[ErrorItem] = &[
                 c.observation.airspeed_noise_mps = base.observation.airspeed_noise_mps * scale;
                 c.observation.altitude_noise_m = base.observation.altitude_noise_m * scale;
                 c.observation.wind_noise_mps = base.observation.wind_noise_mps * scale;
+                // The IMU accelerometer noise scales with the
+                // rest of the IMU (formerly exempt, so the
+                // vertical-fusion path saw unscaled noise).
+                c.observation.accel_noise_mps2 = base.observation.accel_noise_mps2 * scale;
             }
         },
     },
@@ -405,7 +473,12 @@ pub const ERROR_ITEMS: &[ErrorItem] = &[
         // Backlash cannot be negative: lognormal scale.
         name: "backlash",
         sigma_label: "x exp(0.35 z)",
-        apply: |c, _, z| c.backlash_scale = (0.35 * z).exp(),
+        // A base with no play (--backlash-scale 0) stays
+        // play-free in the draws, so the with/without-play
+        // Monte Carlo comparison is not re-randomized away.
+        apply: |c, base, z| {
+            c.backlash_scale = base.backlash_scale * (0.35 * z).exp();
+        },
     },
     ErrorItem {
         name: "gust_scale",
@@ -415,6 +488,15 @@ pub const ERROR_ITEMS: &[ErrorItem] = &[
             c.environment.gust_sigma_mps = base.environment.gust_sigma_mps * scale;
             c.environment.vertical_gust_sigma_mps =
                 base.environment.vertical_gust_sigma_mps * scale;
+        },
+    },
+    ErrorItem {
+        name: "accel_bias",
+        sigma_label: "0.03 m/s2",
+        apply: |c, base, z| {
+            if observation_active(base) {
+                c.observation.accel_bias_mps2 = 0.03 * z;
+            }
         },
     },
     ErrorItem {
@@ -428,6 +510,69 @@ pub const ERROR_ITEMS: &[ErrorItem] = &[
         },
     },
 ];
+
+/// Disjoint Monte Carlo seed sets. Controller tuning and
+/// sweep decisions were made on the training set (the
+/// historical seed base 1000); validation is for model/
+/// estimator choices after tuning; test is touched only for
+/// final representative-law evaluation, so its numbers are
+/// not selection-biased. The bases are far apart and run
+/// seeds are `base + run_index`, so sets of up to 10,000 runs
+/// cannot overlap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SeedSet {
+    #[default]
+    Training,
+    Validation,
+    Test,
+}
+
+impl SeedSet {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "training" => Some(Self::Training),
+            "validation" => Some(Self::Validation),
+            "test" => Some(Self::Test),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Training => "training",
+            Self::Validation => "validation",
+            Self::Test => "test",
+        }
+    }
+
+    pub const fn seed_base(self) -> u64 {
+        match self {
+            Self::Training => 1_000,
+            Self::Validation => 100_000,
+            Self::Test => 200_000,
+        }
+    }
+}
+
+/// Wilson score interval (95%) for a binomial proportion
+/// `successes / total`: the interval reported alongside
+/// stall-break exceedance counts, whose small numerators
+/// make the plain proportion misleading.
+pub fn wilson_interval_95(successes: usize, total: usize) -> (f64, f64) {
+    if total == 0 {
+        return (0.0, 1.0);
+    }
+    let z = 1.959_963_984_540_054;
+    let n = total as f64;
+    let p = successes as f64 / n;
+    let denominator = 1.0 + z * z / n;
+    let centre = (p + z * z / (2.0 * n)) / denominator;
+    let half_width = z * ((p * (1.0 - p) + z * z / (4.0 * n)) / n).sqrt() / denominator;
+    (
+        (centre - half_width).clamp(0.0, 1.0),
+        (centre + half_width).clamp(0.0, 1.0),
+    )
+}
 
 /// Inverse standard-normal CDF (Acklam's rational approximation,
 /// |error| < 1.2e-9 in z), for Latin-hypercube strata.
@@ -513,4 +658,35 @@ pub fn error_draws(runs: usize, seed: u64, latin_hypercube: bool) -> Vec<Vec<f64
     (0..runs)
         .map(|run| columns.iter().map(|column| column[run]).collect())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_sets_are_disjoint() {
+        let bases = [
+            SeedSet::Training.seed_base(),
+            SeedSet::Validation.seed_base(),
+            SeedSet::Test.seed_base(),
+        ];
+        for pair in bases.windows(2) {
+            assert!(pair[1] - pair[0] >= 10_000);
+        }
+        assert_eq!(SeedSet::parse("test"), Some(SeedSet::Test));
+        assert_eq!(SeedSet::parse("holdout"), None);
+    }
+
+    #[test]
+    fn wilson_interval_bounds_small_counts() {
+        // 1/60: proportion 1.7%, interval roughly [0.3%, 8.9%].
+        let (low, high) = wilson_interval_95(1, 60);
+        assert!(low > 0.0 && low < 0.01, "low {low}");
+        assert!(high > 0.07 && high < 0.11, "high {high}");
+        // 0/60 still admits up to about 6%.
+        let (low, high) = wilson_interval_95(0, 60);
+        assert_eq!(low, 0.0);
+        assert!(high > 0.04 && high < 0.08, "high {high}");
+    }
 }

@@ -1,0 +1,413 @@
+//! Longitudinal linearization and stability-derivative
+//! extraction at a trim point.
+//!
+//! `CL_alpha`, `Cm_alpha` (and `CD_alpha`) come from central
+//! numerical differentiation of the whole-aircraft static
+//! polar at the trim alpha. The rate derivatives the static
+//! polar cannot contain — `CL_q`, `Cm_q`, `Cm_alpha_dot`,
+//! `Cm_delta_e` — are extracted from the tail geometry by the
+//! standard strip relations (tail lift slope from its aspect
+//! ratio, downwash gradient from the wing lift slope), with
+//! every assumption stated in the output. Sign conventions:
+//! alpha/q positive nose-up, elevator incidence positive
+//! nose-down (the physics tick's convention), derivatives per
+//! radian, rate derivatives per nondimensional rate
+//! `q_hat = q c / (2 V)`, `alpha_dot_hat = alpha_dot c / (2 V)`.
+//!
+//! The 4-state longitudinal model `[u, alpha, q, theta]` is
+//! assembled from those derivatives and its eigenvalues
+//! (short-period and phugoid modes) are computed from the
+//! characteristic polynomial (Faddeev–LeVerrier) by
+//! Durand–Kerner iteration. This is an analysis output only;
+//! nothing here feeds control.
+
+use crate::aircraft::data::POLAR_ROWS;
+use crate::aircraft::{AIR_DENSITY_KG_M3, GRAVITY_MPS2, RewriteAircraft};
+
+/// Tail geometry (bundled aircraft document): horizontal tail
+/// area/span and its quarter-chord station aft of the datum.
+const TAIL_AREA_M2: f64 = 1.813;
+const TAIL_SPAN_M: f64 = 3.36;
+const TAIL_ARM_M: f64 = 2.9;
+/// Tail efficiency (document tail aerodynamics).
+const TAIL_EFFICIENCY: f64 = 0.7;
+/// Total mass (airframe 47 kg + pilot 57 kg) and pitch
+/// inertia about the datum (document values).
+const TOTAL_MASS_KG: f64 = 104.0;
+const IYY_KG_M2: f64 = 50.7894;
+
+/// Interpolated polar coefficients at one alpha:
+/// (CL, CD total, Cm).
+fn polar_coefficients(alpha_rad: f64) -> (f64, f64, f64) {
+    let rows = POLAR_ROWS;
+    if alpha_rad <= rows[0].alpha_rad {
+        let row = &rows[0];
+        return (
+            row.lift,
+            row.induced_drag + row.profile_drag,
+            row.pitch_moment,
+        );
+    }
+    for pair in rows.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if alpha_rad <= b.alpha_rad {
+            let f = (alpha_rad - a.alpha_rad) / (b.alpha_rad - a.alpha_rad);
+            let lerp = |x: f64, y: f64| x + f * (y - x);
+            return (
+                lerp(a.lift, b.lift),
+                lerp(
+                    a.induced_drag + a.profile_drag,
+                    b.induced_drag + b.profile_drag,
+                ),
+                lerp(a.pitch_moment, b.pitch_moment),
+            );
+        }
+    }
+    let row = &rows[rows.len() - 1];
+    (
+        row.lift,
+        row.induced_drag + row.profile_drag,
+        row.pitch_moment,
+    )
+}
+
+/// Stability derivatives and longitudinal modes at one trim.
+#[derive(Clone, Copy, Debug)]
+pub struct Linearization {
+    pub speed_mps: f64,
+    pub trim_alpha_rad: f64,
+    pub trim_pitch_rad: f64,
+    pub cl: f64,
+    pub cd: f64,
+    pub cl_alpha: f64,
+    pub cd_alpha: f64,
+    pub cm_alpha: f64,
+    pub cl_q: f64,
+    pub cm_q: f64,
+    pub cm_alpha_dot: f64,
+    pub cm_delta_e: f64,
+    /// State matrix for [u (m/s), alpha (rad), q (rad/s),
+    /// theta (rad)].
+    pub a_matrix: [[f64; 4]; 4],
+    /// Eigenvalues as (real, imag) pairs, sorted by period
+    /// (fastest oscillation first; real modes last).
+    pub eigenvalues: [(f64, f64); 4],
+}
+
+impl Linearization {
+    /// Oscillation period (s) of a complex eigenvalue pair.
+    pub fn period_s(eigenvalue: (f64, f64)) -> Option<f64> {
+        (eigenvalue.1.abs() > 1e-9).then(|| std::f64::consts::TAU / eigenvalue.1.abs())
+    }
+
+    /// Damping ratio of a complex eigenvalue.
+    pub fn damping_ratio(eigenvalue: (f64, f64)) -> f64 {
+        let magnitude = eigenvalue.0.hypot(eigenvalue.1);
+        if magnitude > 0.0 {
+            -eigenvalue.0 / magnitude
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Linearizes the longitudinal dynamics at the steady-glide
+/// trim for `speed_mps`.
+pub fn linearize(speed_mps: f64) -> Linearization {
+    let aircraft = RewriteAircraft::new();
+    let trim = aircraft.trim_at(speed_mps);
+    let alpha0 = trim.alpha_rad();
+    let theta0 = trim.theta_rad();
+    let reference = aircraft.polar().reference();
+    let area_m2 = reference.area_square_meters();
+    let span_m = reference.span_meters();
+    let chord_m = reference.chord_meters();
+
+    // Static derivatives by central numerical differentiation
+    // of the polar (h small against the knot spacing, large
+    // against interpolation round-off).
+    let h = 0.005;
+    let (cl_plus, cd_plus, cm_plus) = polar_coefficients(alpha0 + h);
+    let (cl_minus, cd_minus, cm_minus) = polar_coefficients(alpha0 - h);
+    let (cl, cd, cm) = polar_coefficients(alpha0);
+    let cl_alpha = (cl_plus - cl_minus) / (2.0 * h);
+    let cd_alpha = (cd_plus - cd_minus) / (2.0 * h);
+    let cm_alpha = (cm_plus - cm_minus) / (2.0 * h);
+
+    // Tail rate/control derivatives from strip relations.
+    // Tail lift slope (finite wing, efficiency applied):
+    let tail_ar = TAIL_SPAN_M * TAIL_SPAN_M / TAIL_AREA_M2;
+    let tail_lift_slope = TAIL_EFFICIENCY * 2.0 * std::f64::consts::PI * tail_ar / (tail_ar + 2.0);
+    let area_ratio = TAIL_AREA_M2 / area_m2;
+    let arm_ratio = TAIL_ARM_M / chord_m;
+    // Pitch rate q raises tail alpha by q*l_t/V; in
+    // nondimensional q_hat = q c/(2V) that is 2*l_t/c * q_hat.
+    let cl_q = 2.0 * tail_lift_slope * area_ratio * arm_ratio;
+    let cm_q = -2.0 * tail_lift_slope * area_ratio * arm_ratio * arm_ratio;
+    // Downwash lag: d(epsilon)/d(alpha) from the wing lift
+    // slope, epsilon_dot delay l_t/V.
+    let wing_ar = span_m * span_m / area_m2;
+    let downwash_gradient = 2.0 * cl_alpha / (std::f64::consts::PI * wing_ar);
+    let cm_alpha_dot =
+        -2.0 * tail_lift_slope * area_ratio * arm_ratio * arm_ratio * downwash_gradient;
+    // Whole-tail incidence: positive incidence pitches nose
+    // down, so the moment derivative is negative with the
+    // tail lift slope as the incidence effectiveness.
+    let cm_delta_e = -tail_lift_slope * area_ratio * arm_ratio;
+
+    // Dimensional state matrix. Equations (gamma = theta -
+    // alpha, trim lift = weight):
+    //   V_dot     = (-D - m g sin gamma) / m
+    //   alpha_dot = q - (L - m g cos gamma) / (m V)
+    //   q_dot     = qbar S c (Cm_alpha alpha + Cm_q q_hat
+    //               + Cm_alpha_dot alpha_dot_hat + Cm_u u) / Iyy
+    //   theta_dot = q
+    let v = speed_mps;
+    let qbar = 0.5 * AIR_DENSITY_KG_M3 * v * v;
+    let gamma0 = theta0 - alpha0;
+    let lift_n = qbar * area_m2 * cl;
+    let drag_n = qbar * area_m2 * cd;
+    // alpha_dot row first (q_dot substitutes it for the
+    // Cm_alpha_dot term).
+    let a_alpha_u = -(2.0 * lift_n / v) / (TOTAL_MASS_KG * v);
+    let a_alpha_alpha = -(qbar * area_m2 * cl_alpha) / (TOTAL_MASS_KG * v);
+    let a_alpha_q = 1.0 - (qbar * area_m2 * cl_q * chord_m / (2.0 * v)) / (TOTAL_MASS_KG * v);
+    let a_alpha_theta = -(GRAVITY_MPS2 * gamma0.sin()) / v;
+    let moment_scale = qbar * area_m2 * chord_m / IYY_KG_M2;
+    let cm_alpha_dot_dim = cm_alpha_dot * chord_m / (2.0 * v);
+    let a_matrix = [
+        [
+            -(2.0 * drag_n / v) / TOTAL_MASS_KG,
+            -(qbar * area_m2 * cd_alpha) / TOTAL_MASS_KG,
+            0.0,
+            -GRAVITY_MPS2 * gamma0.cos(),
+        ],
+        [a_alpha_u, a_alpha_alpha, a_alpha_q, a_alpha_theta],
+        [
+            moment_scale * (2.0 * cm / v + cm_alpha_dot_dim * a_alpha_u),
+            moment_scale * (cm_alpha + cm_alpha_dot_dim * a_alpha_alpha),
+            moment_scale * (cm_q * chord_m / (2.0 * v) + cm_alpha_dot_dim * a_alpha_q),
+            moment_scale * cm_alpha_dot_dim * a_alpha_theta,
+        ],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    let mut eigenvalues = eigenvalues_4x4(&a_matrix);
+    // Fastest oscillation first, real modes last.
+    eigenvalues.sort_by(|a, b| {
+        b.1.abs()
+            .total_cmp(&a.1.abs())
+            .then_with(|| b.0.total_cmp(&a.0))
+    });
+    Linearization {
+        speed_mps,
+        trim_alpha_rad: alpha0,
+        trim_pitch_rad: theta0,
+        cl,
+        cd,
+        cl_alpha,
+        cd_alpha,
+        cm_alpha,
+        cl_q,
+        cm_q,
+        cm_alpha_dot,
+        cm_delta_e,
+        a_matrix,
+        eigenvalues,
+    }
+}
+
+/// Eigenvalues of a real 4x4 matrix via its characteristic
+/// polynomial (Faddeev–LeVerrier) and Durand–Kerner roots.
+fn eigenvalues_4x4(a: &[[f64; 4]; 4]) -> [(f64, f64); 4] {
+    // Characteristic polynomial x^4 + c1 x^3 + c2 x^2 + c3 x + c4.
+    let trace = |m: &[[f64; 4]; 4]| m[0][0] + m[1][1] + m[2][2] + m[3][3];
+    let multiply = |x: &[[f64; 4]; 4], y: &[[f64; 4]; 4]| -> [[f64; 4]; 4] {
+        std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|k| x[i][k] * y[k][j]).sum()))
+    };
+    let identity = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 }));
+    let mut coefficients = [0.0; 4];
+    let mut mk = identity;
+    for k in 1..=4 {
+        mk = multiply(a, &mk);
+        coefficients[k - 1] = -trace(&mk) / k as f64;
+        for (i, row) in mk.iter_mut().enumerate() {
+            row[i] += coefficients[k - 1];
+        }
+    }
+    polynomial_roots(&coefficients)
+}
+
+/// Roots of x^4 + c1 x^3 + c2 x^2 + c3 x + c4 by
+/// Durand–Kerner iteration in complex arithmetic.
+fn polynomial_roots(c: &[f64; 4]) -> [(f64, f64); 4] {
+    type Complex = (f64, f64);
+    let add = |a: Complex, b: Complex| (a.0 + b.0, a.1 + b.1);
+    let sub = |a: Complex, b: Complex| (a.0 - b.0, a.1 - b.1);
+    let mul = |a: Complex, b: Complex| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+    let div = |a: Complex, b: Complex| {
+        let denominator = b.0 * b.0 + b.1 * b.1;
+        (
+            (a.0 * b.0 + a.1 * b.1) / denominator,
+            (a.1 * b.0 - a.0 * b.1) / denominator,
+        )
+    };
+    let evaluate = |z: Complex| {
+        let mut result = (1.0, 0.0);
+        for &coefficient in c {
+            result = add(mul(result, z), (coefficient, 0.0));
+        }
+        result
+    };
+    // Distinct starting points on a spiral, scaled to the
+    // coefficient magnitude (Cauchy bound).
+    let radius = 1.0 + c.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    let mut roots: [Complex; 4] = std::array::from_fn(|i| {
+        let angle = 0.7 + i as f64 * std::f64::consts::TAU / 4.0;
+        (radius * angle.cos() * 0.5, radius * angle.sin() * 0.5)
+    });
+    for _ in 0..500 {
+        let mut max_step = 0.0_f64;
+        for i in 0..4 {
+            let mut denominator = (1.0, 0.0);
+            for j in 0..4 {
+                if j != i {
+                    denominator = mul(denominator, sub(roots[i], roots[j]));
+                }
+            }
+            if denominator.0.hypot(denominator.1) < 1e-300 {
+                continue;
+            }
+            let step = div(evaluate(roots[i]), denominator);
+            roots[i] = sub(roots[i], step);
+            max_step = max_step.max(step.0.hypot(step.1));
+        }
+        if max_step < 1e-13 {
+            break;
+        }
+    }
+    roots
+}
+
+/// Human-readable linearization report.
+pub fn report(speed_mps: f64) -> String {
+    let lin = linearize(speed_mps);
+    let mut text = format!(
+        "linearization at trim speed {:.2} m/s: alpha {:.3} deg, pitch {:.3} deg, CL {:.4}, CD {:.5}\n\
+         stability derivatives (per rad; rate derivatives per q_hat = q c/(2V)):\n  \
+         CL_alpha {:+.4}  CD_alpha {:+.4}  Cm_alpha {:+.4}\n  \
+         CL_q {:+.4}  Cm_q {:+.4}  Cm_alpha_dot {:+.4}  Cm_delta_e {:+.4}\n\
+         (CL_alpha/Cm_alpha/CD_alpha: central difference of the static polar, h = 0.005 rad;\n  \
+         CL_q/Cm_q/Cm_alpha_dot/Cm_delta_e: tail strip relations, tail slope with efficiency 0.7,\n  \
+         downwash gradient from wing lift slope; delta_e positive nose-down)\n\
+         A matrix [u, alpha, q, theta]:\n  [{:+.4} {:+.4} {:+.4} {:+.4}]\n           [{:+.4} {:+.4} {:+.4} {:+.4}]\n  [{:+.4} {:+.4} {:+.4} {:+.4}]\n           [{:+.4} {:+.4} {:+.4} {:+.4}]\n\
+         longitudinal modes [u, alpha, q, theta]:\n",
+        lin.speed_mps,
+        lin.trim_alpha_rad.to_degrees(),
+        lin.trim_pitch_rad.to_degrees(),
+        lin.cl,
+        lin.cd,
+        lin.cl_alpha,
+        lin.cd_alpha,
+        lin.cm_alpha,
+        lin.cl_q,
+        lin.cm_q,
+        lin.cm_alpha_dot,
+        lin.cm_delta_e,
+        lin.a_matrix[0][0],
+        lin.a_matrix[0][1],
+        lin.a_matrix[0][2],
+        lin.a_matrix[0][3],
+        lin.a_matrix[1][0],
+        lin.a_matrix[1][1],
+        lin.a_matrix[1][2],
+        lin.a_matrix[1][3],
+        lin.a_matrix[2][0],
+        lin.a_matrix[2][1],
+        lin.a_matrix[2][2],
+        lin.a_matrix[2][3],
+        lin.a_matrix[3][0],
+        lin.a_matrix[3][1],
+        lin.a_matrix[3][2],
+        lin.a_matrix[3][3],
+    );
+    let mut named = 0;
+    for eigenvalue in lin.eigenvalues {
+        if eigenvalue.1 > 1e-9 {
+            named += 1;
+            let name = if named == 1 {
+                "short-period"
+            } else {
+                "phugoid (long-period)"
+            };
+            text.push_str(&format!(
+                "  {name}: lambda {:+.4} {:+.4}i 1/s, period {:.2} s, damping ratio {:.3}\n",
+                eigenvalue.0,
+                eigenvalue.1,
+                Linearization::period_s(eigenvalue).unwrap_or(f64::NAN),
+                Linearization::damping_ratio(eigenvalue),
+            ));
+        } else if eigenvalue.1.abs() <= 1e-9 {
+            text.push_str(&format!(
+                "  real mode: lambda {:+.4} 1/s (time constant {:.2} s)\n",
+                eigenvalue.0,
+                if eigenvalue.0 != 0.0 {
+                    -1.0 / eigenvalue.0
+                } else {
+                    f64::INFINITY
+                },
+            ));
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eigenvalues_of_diagonal_matrix() {
+        let a = [
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -2.0, 0.0, 0.0],
+            [0.0, 0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.0, -0.25],
+        ];
+        let mut roots: Vec<f64> = eigenvalues_4x4(&a).iter().map(|r| r.0).collect();
+        roots.sort_by(f64::total_cmp);
+        for (root, expected) in roots.iter().zip([-2.0, -1.0, -0.25, 0.5]) {
+            assert!((root - expected).abs() < 1e-8, "{root} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn trim_derivatives_have_physical_signs() {
+        let lin = linearize(9.25);
+        assert!(lin.cl_alpha > 4.0 && lin.cl_alpha < 8.0, "{}", lin.cl_alpha);
+        assert!(lin.cm_alpha < 0.0, "statically stable: {}", lin.cm_alpha);
+        assert!(lin.cm_q < 0.0 && lin.cl_q > 0.0);
+        assert!(lin.cm_alpha_dot < 0.0);
+        assert!(lin.cm_delta_e < 0.0, "positive incidence nose-down");
+        // Two oscillatory modes: short period faster than
+        // phugoid, phugoid period of order sqrt(2) pi V / g.
+        let periods: Vec<f64> = lin
+            .eigenvalues
+            .iter()
+            .filter(|e| e.1 > 1e-9)
+            .filter_map(|e| Linearization::period_s(*e))
+            .collect();
+        assert_eq!(periods.len(), 2, "eigenvalues {:?}", lin.eigenvalues);
+        assert!(periods[0] < periods[1]);
+        // The model's phugoid is far slower than the classic
+        // sqrt(2) pi V / g estimate (4.2 s): the hands-off
+        // simulation shows the same 10-11 s oscillation
+        // (results/metrics.md), against 4.5 s measured — a
+        // known model discrepancy, reproduced here rather
+        // than hidden.
+        assert!(
+            (7.0..13.0).contains(&periods[1]),
+            "phugoid {} s",
+            periods[1]
+        );
+    }
+}

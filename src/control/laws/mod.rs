@@ -4,7 +4,9 @@
 //! lives in a division-named folder.
 
 pub mod autopilot;
+pub mod flare;
 pub mod human;
+pub mod human_damper;
 pub mod legacy_pi;
 pub mod separated;
 pub mod state_feedback;

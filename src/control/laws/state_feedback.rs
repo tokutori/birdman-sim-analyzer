@@ -4,7 +4,7 @@
 //! reads come through [`AirframeLimits`].
 
 use crate::control::{
-    ALPHA_GUARD_RAD, ActuatorCommand, AirframeLimits, ELEVATOR_ALPHA_GUARD_FLOOR_GAIN,
+    ALPHA_GUARD_RAD, ActuatorCommand, AirframeLimits, AlphaSource, ELEVATOR_ALPHA_GUARD_FLOOR_GAIN,
     ELEVATOR_LIMIT_RAD, EstimatedState, PILOT_COMMAND_LIMIT_M, RUDDER_LIMIT_RAD,
     SPEED_DERIVATIVE_TAU_S, TrimPoint, wrap_pi,
 };
@@ -181,16 +181,12 @@ pub struct Feedback {
     /// launch, decaying with a 3 s time constant, to suppress the
     /// launch speed overshoot. 0 disables it.
     pub launch_derivative_boost_m_per_mps2: f64,
-    /// Alpha-free law for the real-world constraint evaluation: the
-    /// angle of attack is not directly measurable on the real
-    /// aircraft, so the guard terms use the proxy
-    /// `alpha ~= theta - gamma` with the flight-path angle
-    /// `gamma = atan2(-sink, sqrt(V^2 - sink^2))` from the
-    /// estimated pitch, sink rate and airspeed, instead of the
-    /// true datum alpha. Every other term already runs on
-    /// `q, theta, V, h, h_dot` only. False (the default) keeps the
-    /// existing revisions bit-identical.
-    pub alpha_free: bool,
+    /// Alpha source the guard terms read (see
+    /// [`AlphaSource`]). Set from the observation plan by the
+    /// factory, never independently: realistic sensors force
+    /// [`AlphaSource::EstimatedFromTrajectory`], so the guard
+    /// cannot silently vanish for lack of a direct value.
+    pub alpha_source: AlphaSource,
 }
 
 /// Channel allocation parameters: how the law's output is split
@@ -290,7 +286,7 @@ impl Gains {
                 pitch_rate_feedforward: false,
                 alpha_guard_release_band_m: 0.0,
                 launch_derivative_boost_m_per_mps2: 0.0,
-                alpha_free: false,
+                alpha_source: AlphaSource::Direct,
             },
             allocation: AllocationParams {
                 mode: Allocation::Cg,
@@ -377,10 +373,10 @@ pub struct AutoController {
     /// Filtered trim-alpha derivative (rad/s): the steady pitch
     /// rate the decelerating flare requires.
     filtered_trim_alpha_derivative_rad_s: f64,
-    /// Sink rate (m/s) captured when the flare band was entered,
-    /// capping the exponential-flare sink command (see
+    /// Flare phase machine: representative entry sink and
+    /// re-entry handling for the sink-command cap (see
     /// `Schedule::flare_sink_entry_cap`).
-    flare_entry_sink_mps: Option<f64>,
+    flare: crate::control::laws::flare::FlareStateMachine,
     /// Lagged commanded speed (m/s) of the launch speed ramp (see
     /// `Schedule::launch_speed_ramp_tau_s`).
     ramped_commanded_speed_mps: Option<f64>,
@@ -400,7 +396,7 @@ impl AutoController {
             elapsed_s: 0.0,
             previous_trim_alpha_rad: None,
             filtered_trim_alpha_derivative_rad_s: 0.0,
-            flare_entry_sink_mps: None,
+            flare: crate::control::laws::flare::FlareStateMachine::new(),
             ramped_commanded_speed_mps: None,
         }
     }
@@ -540,18 +536,21 @@ impl AutoController {
 
         let speed_error = commanded_speed - sensors.airspeed_mps;
         let guard_threshold = self.alpha_guard_threshold_rad(sensors.altitude_m);
-        // Guard alpha: the true datum alpha, or in the alpha-free
-        // law the proxy theta - gamma from pitch, sink and airspeed
-        // (the only quantities the real estimator provides).
-        let guard_alpha_rad = if self.gains.feedback.alpha_free {
-            let horizontal = (sensors.airspeed_mps * sensors.airspeed_mps
-                - sensors.sink_mps * sensors.sink_mps)
-                .max(0.0)
-                .sqrt();
-            Some(sensors.pitch_rad - (-sensors.sink_mps).atan2(horizontal.max(1.0)))
-        } else {
-            sensors.alpha_rad
-        };
+        // Guard alpha from the plan's source. The wrapper
+        // always supplies a value for that source (true alpha
+        // or the estimator's alpha_hat); the fallback proxy
+        // covers hand-built states only.
+        let guard_alpha_rad = Some(match self.gains.feedback.alpha_source {
+            AlphaSource::Direct => sensors.alpha_rad.unwrap_or_else(|| {
+                crate::control::alpha_proxy_from(
+                    sensors.pitch_rad,
+                    sensors.sink_mps,
+                    sensors.airspeed_mps,
+                    0.0,
+                )
+            }),
+            AlphaSource::EstimatedFromTrajectory => crate::control::alpha_proxy_rad(sensors),
+        });
         let alpha_guard = match guard_alpha_rad {
             Some(alpha) if alpha > guard_threshold => {
                 self.gains.feedback.cg_alpha_guard_m_per_rad * (alpha - guard_threshold)
@@ -559,31 +558,35 @@ impl AutoController {
             _ => 0.0,
         };
 
-        // Flare band: at and below the flare start altitude (with a
-        // small lead-in so the sink command connects continuously
-        // to the cruise sink rate).
-        let in_flare = sensors.altitude_m < self.gains.schedule.flare_start_altitude_m + 0.5;
+        // Flare phase (Cruise/FlareEntry/Flare/Contact): the
+        // entry sink cap comes from the representative sink
+        // over the preceding cruise interval, is never latched
+        // at zero by a climbing entry, and is recaptured on
+        // re-entry after a balloon-up.
+        self.flare.update(
+            sensors.altitude_m,
+            sensors.sink_mps,
+            self.gains.schedule.flare_start_altitude_m,
+            self.limits.contact_altitude_m,
+            dt_s,
+        );
+        let in_flare = self.flare.in_flare();
         // Exponential flare: commanded sink proportional to the
         // height above the floor; the sink damping term is the
         // damper against the ground-effect altitude bounce.
         let sink_term_m = if in_flare && self.gains.feedback.sink_damping_m_per_mps != 0.0 {
             let mut sink_command_mps = (self.gains.schedule.flare_sink_rate_gain_per_s
                 * (sensors.altitude_m - self.gains.schedule.flare_floor_altitude_m))
-                .clamp(0.0, 0.35);
-            if self.gains.schedule.flare_sink_entry_cap {
-                // Never command a deeper sink than the cruise sink
-                // rate at band entry: the exponential command at
-                // the entry altitude is deeper than cruise, and
-                // closing that gap steps the pilot forward into a
-                // dive (speed overshoot and nose-down pitch rate
-                // just before the flare).
-                // The captured entry sink is floored at zero: entry
-                // while climbing (gust, bounce, low-altitude launch)
-                // must not latch a zero-or-negative sink command.
-                let entry_sink_mps = *self
-                    .flare_entry_sink_mps
-                    .get_or_insert(sensors.sink_mps.max(0.0));
-                sink_command_mps = sink_command_mps.min(entry_sink_mps);
+                .clamp(0.0, crate::control::laws::flare::SINK_COMMAND_MAX_MPS);
+            if self.gains.schedule.flare_sink_entry_cap
+                && let Some(cap_mps) = self.flare.entry_sink_cap_mps()
+            {
+                // Never command a deeper sink than the
+                // representative cruise sink before entry: the
+                // exponential command at the entry altitude is
+                // deeper than cruise, and closing that gap steps
+                // the pilot forward into a dive.
+                sink_command_mps = sink_command_mps.min(cap_mps);
             }
             self.gains.feedback.sink_damping_m_per_mps * (sink_command_mps - sensors.sink_mps)
         } else {

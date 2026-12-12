@@ -294,7 +294,7 @@ fn custom_exit_with_headwind_runs() {
     let mut lines = csv.lines();
     let header = lines.next().expect("header");
     assert!(
-        header.ends_with("pilot_velocity_mps,track_length_m,projected_distance_m"),
+        header.ends_with("pilot_velocity_mps,track_length_m,projected_distance_m,alpha_hat_deg,e_alpha_deg"),
         "header: {header}"
     );
     // First sample: the exit state itself (airspeed 8.0, altitude 11.0,
@@ -601,7 +601,7 @@ fn custom_exit_combined_division_runs() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("distance: displacement 368.9 m"),
+        stdout.contains("distance: displacement 369.0 m"),
         "combined distance not reproduced: {stdout}"
     );
     assert!(
@@ -650,15 +650,13 @@ fn custom_exit_realworld_ideal_reproduces_elevator_only() {
 
 #[test]
 fn custom_exit_realworld_stage2_runs() {
-    // Stage 2 (servo + trim drag + observation errors + estimator
-    // + sampling/delay + alpha-free law), deterministic seed 1:
-    // 352.2 m, about 21 m behind the stage-1 baseline (373.3 m),
-    // contact alpha 6.51 deg (margin about 2.0 deg to the stall
-    // break, against about 0.0 deg at stage 1). The distance moved
-    // from 351.9 m when the command-delay queue switched from a
-    // floating-point time comparison (which held some commands
-    // 70 ms) to exact integer-tick release at the configured
-    // 60 ms.
+    // Stage 2 (servo + trim drag + fixed-point sensor
+    // installation + observation errors + estimator with
+    // vertical-wind alpha correction + sampling/delay),
+    // deterministic seed 1: 344.4 m, about 29 m behind the
+    // stage-1 baseline (373.3 m). (352.2 m before the
+    // external-review fixes: fixed sensor points and the
+    // flare state machine moved it; see docs/realworld-model.md.)
     let out_dir = temp_dir("out-realworld-stage2");
     let output = binary()
         .args([
@@ -687,7 +685,7 @@ fn custom_exit_realworld_stage2_runs() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("distance: displacement 352.2 m"),
+        stdout.contains("distance: displacement 344.4 m"),
         "stage2 distance not reproduced: {stdout}"
     );
 }
@@ -860,10 +858,10 @@ fn error_sensitivity_runs() {
 fn custom_exit_new_controller_family_runs() {
     // The 2026-12-12 controller family, custom exit condition:
     // cascade elevator autopilot (ideal 348.2 m; stage2 with its
-    // default vertical-fusion estimator 346.5 m, with a far
+    // default vertical-fusion estimator 345.8 m, with a far
     // better Monte Carlo tail than the allocated law), ideal-tuned ceiling baseline (373.9 m), human-
-    // constrained CG (276.2 m) and fully separated combined
-    // (365.6 m).
+    // constrained CG (276.3 m) and fully separated combined
+    // (365.7 m; guard reads direct alpha under ideal observation).
     for (controller, extra, expected) in [
         (
             "elevator-autopilot",
@@ -873,19 +871,19 @@ fn custom_exit_new_controller_family_runs() {
         (
             "elevator-autopilot",
             vec!["--realworld", "stage2"],
-            "distance: displacement 346.5 m",
+            "distance: displacement 345.8 m",
         ),
         (
             "elevator-ideal-tuned",
             vec![],
             "distance: displacement 373.9 m",
         ),
-        ("cg-human", vec![], "distance: displacement 276.2 m"),
-        ("cg-human-tuned", vec![], "distance: displacement 297.2 m"),
+        ("cg-human", vec![], "distance: displacement 276.3 m"),
+        ("cg-human-tuned", vec![], "distance: displacement 296.7 m"),
         (
             "combined-separated",
             vec![],
-            "distance: displacement 365.6 m",
+            "distance: displacement 365.7 m",
         ),
     ] {
         let out_dir = temp_dir(&format!("out-{controller}-{}", extra.len()));

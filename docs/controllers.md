@@ -403,3 +403,58 @@ law for that mask, a controller without a division flies its
 home mask.
 
 - `../results/` — generated outputs of the current comparison.
+
+### Human CG + elevator pitch-rate damper (2026-12-12)
+
+Three configurations, custom exit (8.0 m/s, 11.0 m, -5 deg,
+headwind 2 m/s). A: cg-human-tuned, elevator neutral fixed
+(CG-only mask). B: human CG + `delta_e = Kq * q`, Kq = 0.1 /
+0.2 s. C: human CG + high-pass q (tau 1 s) + P, same gains.
+The damper reads estimated q directly (no pilot delay) and
+replaces the inner elevator demand. Servo backlash half-width
+is 0.5 deg: from neutral the surface does not move until
+|delta_e| exceeds it, i.e. |q| above 4.98 deg/s at Kq = 0.1
+and 2.49 deg/s at Kq = 0.2. `--backlash-scale 0` is the
+no-play comparison.
+
+| config | ideal [m] | stage1 play / no-play [m] | stage2 play / no-play [m] | MC60 mean / p10 play [m] | MC60 mean / p10 no-play [m] | MC stall exceedance play / no-play |
+|---|---:|---:|---:|---:|---:|---:|
+| A human only | 296.7 | 296.7 / 296.7 | 248.9 / 248.9 | 239.7 / 115.8 | 239.7 / 115.8 | 5/60 / 5/60 |
+| B Kq=0.1 | 278.8 | 297.0 / 276.1 | 248.9 / 278.6 | 241.0 / 116.8 | 247.2 / 123.5 | 4/60 / 2/60 |
+| B Kq=0.2 | 285.3 | 259.0 / 289.3 | 277.8 / 287.2 | 246.3 / 120.3 | 247.8 / 122.5 | 2/60 / 4/60 |
+| C Kq=0.1 hp1s | 267.9 | 296.7 / 225.7 | 248.9 / 265.8 | 240.4 / 116.8 | 236.1 / 117.8 | 6/60 / 6/60 |
+| C Kq=0.2 hp1s | 239.7 | 251.5 / 274.4 | 248.1 / 234.7 | 243.1 / 120.4 | 226.0 / 118.8 | 6/60 / 10/60 |
+
+MC60 is the training seed set, stage-3 draws; stall
+exceedance Wilson 95% intervals are in the run output (e.g.
+B Kq=0.2 play 2/60 = 3.3% [0.9%, 11.4%]).
+
+Findings:
+
+- At Kq = 0.1 the damper is mostly inside the backlash
+  deadband: stage2 is bit-identical to A (q stays under
+  3.9 deg/s, delta_e under 0.39 deg), and stage1 play
+  (297.0 m) is better than no-play (276.1 m) precisely
+  because the play disables a damper that hurts this law.
+  Any real installation at this gain needs the play taken
+  out or the gain raised past the deadband.
+- B Kq = 0.2 is the only form that helps where it matters:
+  stage2 248.9 -> 277.8 m with play (287.2 m no-play), MC60
+  mean +6.6 m and p10 +4.5 m over A, stall exceedance
+  5/60 -> 2/60. In ideal observation it still costs
+  296.7 -> 285.3 m.
+- The high-pass form (C) is worse than raw q at both gains
+  in ideal, stage2 no-play and MC60 no-play, and raises
+  stall exceedance. The 1 s high-pass phase at the
+  oscillation frequency does not separate "intentional"
+  from "oscillatory" pitch rate for this aircraft/law pair.
+- Flare interference is real for the raw form: ideal
+  max alpha falls 5.91 -> 4.70 deg (B Kq=0.2) and contact
+  alpha 3.14 -> 2.62 deg, time below 2.5 m 12.8 -> 11.6 s —
+  the damper opposes the intentional pull-up peaks even
+  though its mean flare deflection is near zero. Cruise
+  q RMS falls 1.31 -> 0.83 deg/s (ideal) and 1.45 -> 1.13
+  (stage2), which is the benefit being bought. In stage2
+  the same interference nets positive because A's flare
+  collapses (contact alpha 1.05 deg, 6.2 s below 2.5 m)
+  while B Kq=0.2 keeps 2.28 deg and 9.6 s.

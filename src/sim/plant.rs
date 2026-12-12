@@ -36,7 +36,7 @@ pub fn polar_drag_breakdown(
     surfaces: &[HybridSurface<'_>; 3],
     state: TailFlightTickState,
     sensors: &TailControllerSensors,
-    headwind_mps: f64,
+    wind_ned_mps: [f64; 3],
 ) -> (f64, f64) {
     let Some(alpha) = sensors.datum_alpha_rad else {
         return (f64::NAN, f64::NAN);
@@ -52,10 +52,12 @@ pub fn polar_drag_breakdown(
     ) else {
         return (f64::NAN, f64::NAN);
     };
-    // Datum air-relative speed: ground velocity less the uniform wind
-    // (-headwind, 0, 0) in NED.
+    // Datum air-relative speed: ground velocity less the
+    // wind vector (shear/gust field at the CG) in NED.
     let [vx, vy, vz] = flight_state.datum_velocity_ned().components();
-    let datum_speed_mps = (vx + headwind_mps).hypot(vy).hypot(vz);
+    let datum_speed_mps = (vx - wind_ned_mps[0])
+        .hypot(vy - wind_ned_mps[1])
+        .hypot(vz - wind_ned_mps[2]);
     let dynamic_pressure_area = 0.5
         * AIR_DENSITY_KG_M3
         * datum_speed_mps

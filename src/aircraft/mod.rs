@@ -241,10 +241,27 @@ impl RewriteAircraft {
         let rows = POLAR_ROWS
             .iter()
             .map(|row| {
+                // Stall break and CLmax are separate
+                // parameters: pre-stall lift scales with
+                // `lift_scale`, the stall knot and post-stall
+                // lift with `clmax_scale`, and the knot/post-
+                // stall alphas shift by
+                // `stall_alpha_offset_rad`.
+                let at_or_beyond_stall = row.alpha_rad >= STALL_ALPHA_RAD - 1e-12;
+                let alpha_rad = if at_or_beyond_stall {
+                    row.alpha_rad + variations.stall_alpha_offset_rad
+                } else {
+                    row.alpha_rad
+                };
+                let lift_scale = if at_or_beyond_stall {
+                    variations.clmax_scale
+                } else {
+                    variations.lift_scale
+                };
                 StaticPolarRow::try_new(
-                    row.alpha_rad,
+                    alpha_rad,
                     StaticPolarCoefficients::try_new(
-                        row.lift * variations.lift_scale,
+                        row.lift * lift_scale,
                         row.induced_drag * variations.induced_drag_scale,
                         row.profile_drag * variations.profile_drag_scale,
                         row.side_force,

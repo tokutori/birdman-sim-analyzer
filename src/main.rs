@@ -20,11 +20,13 @@ use analysis::metrics::{
     analyze_transient, compute_metrics,
 };
 use control::estimator::EstimatorKind;
-use division::{ActuatorMask, Division, ObservationSpec};
+use division::{ActuatorMask, Division, ObservationPlan};
 use factory::{
     BuildSpec, ControllerKind, ControllerOptions, TUNE_KEYS, build_controller, nominal_info,
 };
-use sim::realworld::{ERROR_ITEMS, RealWorldConfig, RwChannel, error_draws};
+use sim::realworld::{
+    ERROR_ITEMS, RealWorldConfig, RwChannel, SeedSet, error_draws, wilson_interval_95,
+};
 use sim::{ExitState, FlightRun, FlightTermination, RYUKAI_EXIT_STATE, RunSpec, run_flight};
 
 /// One scenario selection from the command line: plant
@@ -35,7 +37,7 @@ use sim::{ExitState, FlightRun, FlightTermination, RYUKAI_EXIT_STATE, RunSpec, r
 #[derive(Clone, Copy)]
 struct Scenario {
     conditions: Option<RealWorldConfig>,
-    observation: ObservationSpec,
+    observation: ObservationPlan,
     options: ControllerOptions,
 }
 
@@ -43,7 +45,7 @@ impl Scenario {
     fn none() -> Self {
         Self {
             conditions: None,
-            observation: ObservationSpec::Ideal,
+            observation: ObservationPlan::ideal_direct(),
             options: ControllerOptions::default(),
         }
     }
@@ -54,9 +56,9 @@ impl Scenario {
         Some(Self {
             conditions: Some(conditions),
             observation: if realistic {
-                ObservationSpec::RealisticSensors
+                ObservationPlan::realistic_sensors()
             } else {
-                ObservationSpec::Ideal
+                ObservationPlan::ideal_direct()
             },
             options: if realistic {
                 ControllerOptions::realistic()
@@ -77,30 +79,38 @@ impl Scenario {
     fn only_channel(channel: RwChannel) -> Self {
         let conditions = Some(RealWorldConfig::only_channel(channel));
         match channel {
-            // Sensor channels: realistic observation, estimator
-            // on, law updated every tick (as established for the
-            // single-channel diagnostics).
-            RwChannel::Imu | RwChannel::Airspeed | RwChannel::Altitude | RwChannel::Wind => Self {
+            // Sensor/delay channels and their nominal base:
+            // identical control period (50 Hz), estimator (the
+            // law's preset), control law and alpha source
+            // (estimated from trajectory, forced by the plan);
+            // only the named channel's error parameters — or,
+            // for delay, the lumped command delay — differ.
+            RwChannel::Nominal
+            | RwChannel::Imu
+            | RwChannel::Airspeed
+            | RwChannel::Altitude
+            | RwChannel::Wind
+            | RwChannel::Delay => Self {
                 conditions,
-                observation: ObservationSpec::RealisticSensors,
-                options: ControllerOptions::default(),
+                observation: ObservationPlan::realistic_sensors(),
+                options: ControllerOptions::realistic(),
             },
-            // Delay channel: true state, 50 Hz sampled law.
-            RwChannel::Delay => Self {
+            // Alpha-source pair: ideal observation of every
+            // other quantity at the same 50 Hz sampled update;
+            // only the alpha source differs.
+            RwChannel::AlphaDirect => Self {
                 conditions,
-                observation: ObservationSpec::Ideal,
+                observation: ObservationPlan::ideal_direct(),
                 options: ControllerOptions {
                     sample_period_s: Some(0.02),
                     ..ControllerOptions::default()
                 },
             },
-            // Alpha-free is a controller preset under ideal
-            // observation; the plant stays stage 1.
             RwChannel::AlphaFree => Self {
                 conditions,
-                observation: ObservationSpec::Ideal,
+                observation: ObservationPlan::ideal_estimated_alpha(),
                 options: ControllerOptions {
-                    alpha_free: true,
+                    sample_period_s: Some(0.02),
                     ..ControllerOptions::default()
                 },
             },
@@ -120,13 +130,14 @@ fn fly_ideal(
     fixed_pilot_position_m: Option<f64>,
 ) -> Result<FlightRun, Box<dyn Error>> {
     run_flight(RunSpec {
-        division: Division::new(mask, ObservationSpec::Ideal),
+        division: Division::new(mask, ObservationPlan::ideal_direct()),
         controller: build_controller(&BuildSpec {
             kind,
             target_speed_mps,
             constant_speed_mps,
             exit,
-            observation: ObservationSpec::Ideal,
+            observation: ObservationPlan::ideal_direct(),
+            installation: Default::default(),
             options: ControllerOptions::default(),
             tune: &[],
         }),
@@ -235,6 +246,28 @@ fn parse_finite(value: Option<&String>, option: &str) -> Result<f64, Box<dyn Err
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--linearize") {
+        // Standalone analysis mode; only --target-speed may
+        // accompany it.
+        let mut speed = BEST_GLIDE_SPEED_MPS;
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--linearize" => {}
+                "--target-speed" => {
+                    speed = parse_finite(iter.next(), "--target-speed")?;
+                }
+                other => {
+                    return Err(
+                        format!("--linearize takes only --target-speed, got: {other}").into(),
+                    );
+                }
+            }
+        }
+        print!("{}", analysis::linearization::report(speed));
+        println!("{}", provenance(None, None));
+        return Ok(());
+    }
     if args.iter().any(|arg| arg == "--probe") {
         // The probe is a standalone mode; combining it with other
         // options would silently ignore them.
@@ -266,6 +299,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut error_sensitivity = false;
     let mut rw_seed: u64 = 1;
     let mut rw_seed_explicit = false;
+    let mut seed_set: Option<SeedSet> = None;
     let mut tune: Vec<(String, f64)> = Vec::new();
     let mut estimator_kind: Option<EstimatorKind> = None;
     let mut iter = args.iter();
@@ -312,7 +346,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let value = iter.next().ok_or("--controller needs a value")?;
                 controller_explicit = true;
                 controller_kind = ControllerKind::parse(value).ok_or_else(|| {
-                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, cg-plus-elevator, elevator-autopilot, elevator-ideal-tuned, cg-human, cg-human-tuned, or combined-separated)")
+                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, cg-plus-elevator, elevator-autopilot, elevator-ideal-tuned, cg-human, cg-human-tuned, combined-separated, or cg-human-damper)")
                 })?;
             }
             "--division" => {
@@ -340,7 +374,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--rw-only" => {
                 let value = iter.next().ok_or("--rw-only needs a value")?;
                 let channel = RwChannel::parse(value).ok_or_else(|| {
-                    format!("unknown rw channel: {value} (imu, airspeed, altitude, wind, delay, or alpha-free)")
+                    format!("unknown rw channel: {value} (nominal, imu, airspeed, altitude, wind, delay, alpha-direct, or alpha-free)")
                 })?;
                 scenario = Scenario::only_channel(channel);
             }
@@ -357,6 +391,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .and_then(|v| v.parse().ok())
                     .ok_or("--rw-seed needs an integer value")?;
                 rw_seed_explicit = true;
+            }
+            "--seed-set" => {
+                let value = iter.next().ok_or("--seed-set needs a value")?;
+                seed_set = Some(SeedSet::parse(value).ok_or_else(|| {
+                    format!("unknown seed set: {value} (training, validation, or test)")
+                })?);
             }
             "--tune" => {
                 let value = iter.next().ok_or("--tune needs key=value")?;
@@ -423,6 +463,20 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 scenario.options.alpha_guard_release = false;
             }
+            "--backlash-scale" => {
+                // Servo linkage backlash scale (1.0 = nominal
+                // 0.5 deg half-width, 0 = no play). Without an
+                // explicit scenario it selects stage1 (servo
+                // layer under ideal observation), so the play
+                // can be priced with and without sensor errors.
+                let scale: f64 = parse_finite(iter.next(), "--backlash-scale")?;
+                if scenario.conditions.is_none() {
+                    scenario = Scenario::preset("stage1").expect("stage1 preset exists");
+                }
+                if let Some(conditions) = &mut scenario.conditions {
+                    conditions.backlash_scale = scale;
+                }
+            }
             "--trim-drag-k" => {
                 let k: f64 = parse_finite(iter.next(), "--trim-drag-k")?;
                 if scenario.conditions.is_none() {
@@ -442,6 +496,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     if !mc_save_runs.is_empty() && monte_carlo.is_none() {
         return Err("--mc-save-runs requires --monte-carlo".into());
+    }
+    if seed_set.is_some() && monte_carlo.is_none() {
+        return Err("--seed-set requires --monte-carlo".into());
+    }
+    if seed_set.is_some() && rw_seed_explicit {
+        return Err(
+            "--seed-set and --rw-seed are mutually exclusive (the set defines the seed base)"
+                .into(),
+        );
     }
     if monte_carlo_lhs && monte_carlo.is_none() {
         return Err("--monte-carlo-lhs requires --monte-carlo".into());
@@ -490,6 +553,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 | ControllerKind::ElevatorAutopilot
                 | ControllerKind::ElevatorIdealTuned
                 | ControllerKind::CombinedSeparated
+                | ControllerKind::CgHumanDamper
         )
     {
         return Err(format!(
@@ -563,9 +627,21 @@ fn run() -> Result<(), Box<dyn Error>> {
             monte_carlo_lhs,
             mc_save_runs,
             error_sensitivity,
-            // Monte Carlo run seeds start here: the explicit
-            // --rw-seed when given, else the historical 1000.
-            mc_seed_base: if rw_seed_explicit { rw_seed } else { 1000 },
+            // Monte Carlo run seeds start here: the seed
+            // set's base when named, else the explicit
+            // --rw-seed, else the training base (historical
+            // 1000).
+            mc_seed_base: seed_set.map_or_else(
+                || {
+                    if rw_seed_explicit {
+                        rw_seed
+                    } else {
+                        SeedSet::Training.seed_base()
+                    }
+                },
+                SeedSet::seed_base,
+            ),
+            seed_set: seed_set.unwrap_or_default(),
             tune,
         });
     }
@@ -1012,6 +1088,7 @@ struct CustomExitArgs<'a> {
     mc_save_runs: Vec<usize>,
     error_sensitivity: bool,
     mc_seed_base: u64,
+    seed_set: SeedSet,
     tune: Vec<(String, f64)>,
     estimator_kind: Option<EstimatorKind>,
 }
@@ -1033,6 +1110,7 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
         mc_save_runs,
         error_sensitivity,
         mc_seed_base,
+        seed_set,
         tune,
         estimator_kind,
     } = args;
@@ -1046,7 +1124,7 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
         if scenario.conditions.is_none() && monte_carlo.is_none() && !error_sensitivity {
             scenario = Scenario::stage2();
         }
-        scenario.observation = ObservationSpec::RealisticSensors;
+        scenario.observation = ObservationPlan::realistic_sensors();
         scenario.options.estimator_kind = Some(kind);
     }
     let exit = ExitState {
@@ -1079,6 +1157,7 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
             &mc_save_runs,
             base,
             mc_seed_base,
+            seed_set,
             out_dir,
             &tune,
         );
@@ -1110,6 +1189,9 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
             constant_speed_mps: None,
             exit,
             observation: scenario.observation,
+            installation: scenario
+                .conditions
+                .map_or_else(Default::default, |conditions| conditions.installation),
             options: scenario.options,
             tune: &tune,
         }),
@@ -1204,6 +1286,17 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
     println!(
         "contact state: airspeed {:.2} m/s, alpha {:.2} deg, drag {:.1} N",
         last.airspeed_mps, last.alpha_deg, last.drag_n
+    );
+    let alpha_eval = run.alpha_evaluation;
+    println!(
+        "alpha evaluation ({} samples): e_alpha mean {:+.3} deg, rms {:.3} deg, max |e| {:.3} deg; guard intervention {:.2} s, missed {:.2} s, false {:.2} s",
+        alpha_eval.samples,
+        alpha_eval.mean_e_alpha_deg,
+        alpha_eval.rms_e_alpha_deg,
+        alpha_eval.max_abs_e_alpha_deg,
+        alpha_eval.guard_intervention_s,
+        alpha_eval.guard_missed_s,
+        alpha_eval.guard_false_s
     );
     println!("wrote {}", csv_path.display());
     Ok(())
@@ -1464,6 +1557,7 @@ fn run_monte_carlo(
     save_runs: &[usize],
     base: Scenario,
     seed_base: u64,
+    seed_set: SeedSet,
     out_dir: &std::path::Path,
     tune: &[(String, f64)],
 ) -> Result<(), Box<dyn Error>> {
@@ -1475,6 +1569,9 @@ fn run_monte_carlo(
     let mut distances = Vec::new();
     let mut contact_alphas = Vec::new();
     let mut max_alphas = Vec::new();
+    let mut e_alpha_rms = Vec::new();
+    let mut guard_missed = Vec::new();
+    let mut stall_exceeded = Vec::new();
     let mut non_finite_runs = 0_usize;
     let mut time_limit_runs = 0_usize;
     let mut rows = String::from(
@@ -1495,6 +1592,7 @@ fn run_monte_carlo(
                 constant_speed_mps: None,
                 exit,
                 observation: base.observation,
+                installation: base_conditions.installation,
                 options: base.options,
                 tune,
             }),
@@ -1532,6 +1630,14 @@ fn run_monte_carlo(
                 distances.push(last.distance_m);
                 contact_alphas.push(last.alpha_deg);
                 max_alphas.push(max_alpha);
+                e_alpha_rms.push(run.alpha_evaluation.rms_e_alpha_deg);
+                guard_missed.push(run.alpha_evaluation.guard_missed_s);
+                // Exceedance against this draw's own (varied)
+                // stall break, not the nominal one.
+                stall_exceeded.push(
+                    max_alpha
+                        > stall_break_deg + config.variations.stall_alpha_offset_rad.to_degrees(),
+                );
             }
             McInclusion::TimeLimitCensored => time_limit_runs += 1,
             McInclusion::NumericalFailure => non_finite_runs += 1,
@@ -1571,9 +1677,9 @@ fn run_monte_carlo(
     let mean = distances.iter().sum::<f64>() / distances.len() as f64;
     let std =
         (distances.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / distances.len() as f64).sqrt();
-    let stall_runs = max_alphas.iter().filter(|a| **a > stall_break_deg).count();
+    let stall_runs = stall_exceeded.iter().filter(|exceeded| **exceeded).count();
     println!(
-        "monte carlo: {} runs{}, division {}, controller {}, estimator {}, exit airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s, base gain_scale {:.2}, flare_speed_override {:.2} m/s, guard_release {}, trim_drag_k {:.2}, seed_base {}",
+        "monte carlo: {} runs{}, division {}, controller {}, estimator {}, exit airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s, base gain_scale {:.2}, flare_speed_override {:.2} m/s, guard_release {}, trim_drag_k {:.2}, seed_set {}, seed_base {}",
         runs,
         if latin_hypercube {
             " (latin hypercube)"
@@ -1593,6 +1699,7 @@ fn run_monte_carlo(
         base.options.flare_speed_override_mps.unwrap_or(0.0),
         base.options.alpha_guard_release,
         base_conditions.trim_drag_k_tail,
+        seed_set.name(),
         seed_base
     );
     println!(
@@ -1612,10 +1719,21 @@ fn run_monte_carlo(
         stall_break_deg,
         stall_break_deg - percentile(&contact_alphas, 1.0)
     );
+    let (wilson_low, wilson_high) = wilson_interval_95(stall_runs, distances.len());
     println!(
-        "runs with max alpha beyond stall break: {} / {} water-contact runs",
+        "runs with max alpha beyond stall break: {} / {} water-contact runs ({:.1}%, Wilson 95% CI [{:.1}%, {:.1}%])",
         stall_runs,
-        distances.len()
+        distances.len(),
+        100.0 * stall_runs as f64 / distances.len() as f64,
+        100.0 * wilson_low,
+        100.0 * wilson_high
+    );
+    println!(
+        "alpha evaluation: e_alpha rms mean {:.3} deg (max run {:.3} deg); guard missed mean {:.2} s, max {:.2} s",
+        e_alpha_rms.iter().sum::<f64>() / e_alpha_rms.len() as f64,
+        percentile(&e_alpha_rms, 1.0),
+        guard_missed.iter().sum::<f64>() / guard_missed.len() as f64,
+        percentile(&guard_missed, 1.0)
     );
     if time_limit_runs > 0 {
         println!(
@@ -1660,6 +1778,7 @@ fn run_error_sensitivity(
                     constant_speed_mps: None,
                     exit,
                     observation: base.observation,
+                    installation: base_conditions.installation,
                     options: base.options,
                     tune,
                 }),
@@ -1678,7 +1797,7 @@ fn run_error_sensitivity(
             Ok((
                 last.distance_m,
                 last.alpha_deg,
-                stall_break_deg - max_alpha,
+                stall_break_deg + config.variations.stall_alpha_offset_rad.to_degrees() - max_alpha,
                 run.termination,
             ))
         };
@@ -1748,11 +1867,11 @@ fn run_error_sensitivity(
 
 fn write_sim_csv(path: &std::path::Path, run: &FlightRun) -> Result<(), Box<dyn Error>> {
     let mut text = String::from(
-        "t_s,altitude_m,airspeed_mps,pitch_deg,sink_mps,distance_m,pilot_position_m,elevator_deg,rudder_deg,alpha_deg,drag_n,induced_drag_n,profile_drag_n,pitch_rate_deg_s,pilot_velocity_mps,track_length_m,projected_distance_m\n",
+        "t_s,altitude_m,airspeed_mps,pitch_deg,sink_mps,distance_m,pilot_position_m,elevator_deg,rudder_deg,alpha_deg,drag_n,induced_drag_n,profile_drag_n,pitch_rate_deg_s,pilot_velocity_mps,track_length_m,projected_distance_m,alpha_hat_deg,e_alpha_deg\n",
     );
     for sample in &run.samples {
         text.push_str(&format!(
-            "{:.2},{:.3},{:.3},{:.2},{:.3},{:.1},{:.4},{:.2},{:.2},{:.3},{:.2},{:.2},{:.2},{:.4},{:.4},{:.1},{:.1}\n",
+            "{:.2},{:.3},{:.3},{:.2},{:.3},{:.1},{:.4},{:.2},{:.2},{:.3},{:.2},{:.2},{:.2},{:.4},{:.4},{:.1},{:.1},{:.3},{:.3}\n",
             sample.t_s,
             sample.altitude_m,
             sample.airspeed_mps,
@@ -1770,6 +1889,8 @@ fn write_sim_csv(path: &std::path::Path, run: &FlightRun) -> Result<(), Box<dyn 
             sample.pilot_velocity_mps,
             sample.track_length_m,
             sample.projected_distance_m,
+            sample.alpha_hat_deg,
+            sample.e_alpha_deg,
         ));
     }
     std::fs::write(path, text)?;

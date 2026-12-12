@@ -129,3 +129,85 @@ seed-sensitive while their grouping at the top is the robust
 conclusion. Manufacturing/calibration priority: profile drag
 (surface finish), loop delay, rangefinder bias, lift/stall
 margin, CG placement, tail rigging, pitot zero.
+
+### External-review fixes (2026-12-12)
+
+Seven review findings were fixed in stages; existing control
+laws are preserved (no retune), and every representative
+number that moved is recorded with its reason in the commit
+messages. Physics is unchanged.
+
+1. **Single-channel sensitivity (`--rw-only`)** priced sensor
+   channels against ideal observation at 100 Hz with direct
+   alpha — and, through a wiring defect (`alpha_free` false
+   while alpha was `None`), with no alpha guard at all. The
+   observation spec and alpha source are now one validated
+   type (`ObservationPlan`): realistic sensors with direct
+   alpha is unrepresentable, and the estimator always supplies
+   `alpha_hat`. Channels are priced against a fixed nominal
+   base (stage-1 plant, zero-error realistic sensors, 50 Hz,
+   the law's estimator, estimated alpha); alpha-free is priced
+   against alpha-direct at the same sampled update.
+   Elevator-only custom exit: nominal base 373.5 m, altitude
+   alone 350.9 m (**-22.6 m attribution**), delay 356.8 m
+   (-16.7 m), IMU (now including the accelerometer) 366.5 m
+   (-7.0 m), airspeed 373.8 m, wind 373.0 m, alpha-free
+   identical to alpha-direct (372.7 m). The altitude channel
+   remains dominant; delay is second once the estimator is
+   held fixed.
+2. **Flare entry sink** was a single sample latched forever
+   (zero if entry happened while climbing). A shared
+   Cruise/FlareEntry/Flare/Contact state machine now captures
+   the representative sink over the preceding cruise interval,
+   never latches zero, and recaptures on re-entry.
+   Combined-separated stage2 moved 327.7 -> 313.2 m (its CG
+   flare leaned on a high single-sample entry estimate);
+   elevator-only stage2 352.2 -> 352.0 m at that stage.
+3. **Sensor installation points** are fixed airframe points
+   (`SensorInstallation`): pitot nose boom [1.40, 0, 0.85],
+   IMU main beam [0.10, 0, 0.70], rangefinder underside
+   [0.30, 0, 1.28], GNSS [-0.30, 0, 0.55] m FRD from datum.
+   The pitot reads airspeed at its point (wind sampled at
+   that height), not at the moving composite CG; the IMU
+   specific force includes tangential and centripetal
+   mounting terms; the rangefinder measures slant range from
+   its point and is referred to the datum with known geometry
+   and measured pitch; headwind input is pitot airspeed minus
+   GNSS-antenna ground velocity north. The estimator
+   compensates the known pitot rotational component and IMU
+   mounting terms — without pitot compensation, flare pitch
+   oscillation feeds the airspeed derivative and
+   elevator-only stage2 falls to about 320 m.
+4. **Alpha estimation error** `e_alpha = alpha_true -
+   alpha_hat` is recorded per sample and aggregated (mean /
+   rms / max, guard intervention / missed / false time);
+   true alpha is accessed only by that evaluation record.
+   The estimator estimates vertical wind from the cruise
+   residual against trim-alpha-predicted air sink (3 s,
+   frozen in the flare) and corrects the flight-path angle.
+   Stage2 mean e_alpha: autopilot -0.331 -> +0.062 deg,
+   elevator-only -0.315 -> -0.013 deg; rms about 0.9-1.0 deg
+   stage2, 1.4-1.5 deg stage3.
+5. **Linearization** (`--linearize [--target-speed V]`):
+   CL_alpha/Cm_alpha/CD_alpha by central differentiation of
+   the static polar; CL_q/Cm_q/Cm_alpha_dot/Cm_delta_e from
+   tail strip relations with assumptions printed. At
+   9.25 m/s: CL_alpha +6.136, Cm_alpha -0.765, CL_q +2.271,
+   Cm_q -8.071, Cm_alpha_dot -0.960, Cm_delta_e -1.135 /rad.
+   Short period 2.36 s (damping 0.914); phugoid 9.64 s and
+   slightly unstable, consistent with the hands-off
+   simulation's 10.9 s and far from the measured 4.5 s.
+6. **Seed sets**: `--seed-set training|validation|test`
+   (bases 1000 / 100000 / 200000, disjoint). Tuning used
+   training; test is reserved for final representative
+   evaluation. Stall exceedance prints a Wilson 95% interval.
+7. **Miscellaneous**: wind field updates before sample /
+   observation / advance of a tick (same field for all
+   three); accelerometer bias is nominal-zero in
+   `nominal_errors` and a Monte Carlo item (sigma
+   0.03 m/s2); noise scale covers accelerometer noise;
+   additional tail drag is Strang-split around the tick with
+   its tail-station pitch moment and included in recorded
+   total drag; stall alpha (sigma 0.5 deg) and CLmax (sigma
+   3%) are separate Monte Carlo parameters, exceedance
+   judged against each draw's own stall break.
