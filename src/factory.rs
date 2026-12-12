@@ -225,6 +225,7 @@ pub const TUNE_KEYS: &[&str] = &[
     "ap-flare-cmd-tau",
     "ap-ff-tau",
     "ap-flare-monotone",
+    "ap-guard-threshold",
     "est-beta",
     "human-delay",
     "human-decision",

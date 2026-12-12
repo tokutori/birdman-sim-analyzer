@@ -35,8 +35,8 @@
 use crate::control::ControlLaw;
 use crate::control::laws::state_feedback::Schedule;
 use crate::control::{
-    ALPHA_GUARD_RAD, ActuatorCommand, AirframeLimits, ELEVATOR_LIMIT_RAD, EstimatedState,
-    TrimPoint, alpha_guard_floor_rad, alpha_proxy_rad, rudder_heading_hold, trim_at,
+    ActuatorCommand, AirframeLimits, ELEVATOR_LIMIT_RAD, EstimatedState, TrimPoint,
+    alpha_guard_floor_rad, alpha_proxy_rad, rudder_heading_hold, trim_at,
 };
 
 /// Autopilot parameters. Defaults are tuned on the stage-2
@@ -81,7 +81,15 @@ pub struct AutopilotParams {
     /// Flare floor altitude (m); the contact altitude, not below
     /// it — the robust flare does not aim under the water.
     pub flare_floor_altitude_m: f64,
-    /// Altitude (m) where the flare schedule starts.
+    /// Altitude (m) where the flare schedule starts. 3.0 m
+    /// (swept 2.0-4.0 m on the stage-3 Monte Carlo): starting
+    /// the deceleration earlier gives the altitude-bias and
+    /// low-lift draws room to slow down before contact —
+    /// p10 155.4 -> 167.9 m and mean 296.0 -> 311.1 m at the
+    /// shared guard threshold, at an ideal-observation cost
+    /// (363.5 -> about 348 m with the guard below). Higher
+    /// starts keep gaining mean but stall-break exceedance
+    /// rises (4-5/60 at 3.5-4.0 m).
     pub flare_start_altitude_m: f64,
     /// Guard-release band (m above contact) over which the
     /// alpha guard threshold relaxes to the stall break. 0
@@ -124,6 +132,14 @@ pub struct AutopilotParams {
     /// gust/bias draws and Monte Carlo stall-break exceedance
     /// rises to 6/60 with a lower mean.
     pub flare_monotone_altitude: f64,
+    /// Alpha-proxy guard threshold (rad). The shared default
+    /// 0.130 rad leaves about 1.1 deg to the stall break; the
+    /// autopilot default 0.115 rad buys stall margin under
+    /// gust/bias draws (with the 3.0 m flare start: Monte
+    /// Carlo mean 308.6 m, p10 167.7 m, stall-break
+    /// exceedance 1/60 against 2/60; 0.10 rad reaches 0/60
+    /// but p10 falls to 141.9 m).
+    pub alpha_guard_threshold_rad: f64,
 }
 
 impl Default for AutopilotParams {
@@ -141,7 +157,7 @@ impl Default for AutopilotParams {
             flare_speed_mps: 7.15,
             flare_sink_rate_gain_per_s: 0.35,
             flare_floor_altitude_m: 1.32,
-            flare_start_altitude_m: 2.00,
+            flare_start_altitude_m: 3.00,
             alpha_guard_release_band_m: 0.0,
             speed_floor_mps: 8.2,
             speed_floor_gain_rad_per_mps: 0.06,
@@ -149,6 +165,7 @@ impl Default for AutopilotParams {
             flare_commanded_speed_tau_s: 0.08,
             feedforward_tau_s: 0.0,
             flare_monotone_altitude: 0.0,
+            alpha_guard_threshold_rad: 0.115,
         }
     }
 }
@@ -175,6 +192,7 @@ impl AutopilotParams {
             "ap-flare-cmd-tau" => self.flare_commanded_speed_tau_s = value,
             "ap-ff-tau" => self.feedforward_tau_s = value,
             "ap-flare-monotone" => self.flare_monotone_altitude = value,
+            "ap-guard-threshold" => self.alpha_guard_threshold_rad = value,
             _ => return false,
         }
         true
@@ -410,9 +428,10 @@ impl ControlLaw for ElevatorAutopilot {
         let guard_threshold = if band > 0.0 {
             let fraction =
                 ((self.limits.contact_altitude_m + band - input.altitude_m) / band).clamp(0.0, 1.0);
-            ALPHA_GUARD_RAD + fraction * (self.limits.stall_alpha_rad - ALPHA_GUARD_RAD)
+            self.params.alpha_guard_threshold_rad
+                + fraction * (self.limits.stall_alpha_rad - self.params.alpha_guard_threshold_rad)
         } else {
-            ALPHA_GUARD_RAD
+            self.params.alpha_guard_threshold_rad
         };
         elevator_rad = elevator_rad.max(alpha_guard_floor_rad(
             alpha_proxy_rad(input),

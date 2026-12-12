@@ -289,9 +289,33 @@ exit, ideal / stage2 / stage3):
   theta bias hides from the alpha proxy; the alpha-proxy guard
   has no flare release (robust flare: lower tail before mean).
   It defaults to the vertical-acceleration fusion estimator
-  (`--estimator vertical`; see below). Ideal 363.5 m,
-  stage2 349.6 m, stage3 315.3 m (custom exit; Ryukai exit
-  479.3 / 462.3 / 365.4 m before the 2026-12-12 review fixes).
+  (`--estimator vertical`; see below). Ideal 348.2 m,
+  stage2 346.5 m, stage3 313.9 m (custom exit; the earlier
+  363.5 / 349.6 / 315.3 m form is `--tune ap-flare-start=2.0
+  --tune ap-guard-threshold=0.130`). Lower-tail retune
+  (2026-12-12): decomposing the Monte Carlo worst runs
+  (p10 and below; `--mc-save-runs` saves their waveforms)
+  showed the trigger is not flare oscillation but a fast,
+  low-alpha descent that never slows down — correlation of
+  distance with the draws is lift scale +0.38 and altitude
+  bias -0.24, and the worst runs enter the flare band at
+  10 m/s or more with the altitude estimate biased high, so
+  the steep schedule starts decelerating too late and
+  contact happens at 8.5-9.6 m/s. Starting the flare
+  schedule at 3.0 m instead of 2.0 m (swept 2.5-4.0 m)
+  gives those draws room to slow down: mean 296.0 ->
+  311.1 m, p10 155.4 -> 167.9 m, at stall-break exceedance
+  2/60 (3.5-4.0 m gains more mean but exceedance rises to
+  4-5/60). Lowering the alpha-proxy guard threshold to
+  0.115 rad (`--tune ap-guard-threshold`) then halves
+  exceedance to 1/60: final Monte Carlo mean 308.6 m,
+  p50 313.9, p10 167.7, p5 120.8, min 87.0. The cost is
+  ideal-observation distance (363.5 -> 348.2 m; stage2
+  349.6 -> 346.5 m) — the robust form trades the ideal
+  ceiling for the lower tail, as intended. The remaining
+  minimum (run 22, 86-87 m under every setting swept) is a
+  gust-scale +2.2 sigma draw with pitch rate beyond
+  +/-10 deg/s from 2 s in; no gain change recovered it.
   The flare sink term ramps in over the 0.5 m above the flare
   start and its gain is 0.16 rad per m/s (swept: lower gains
   calm the flare pitch-rate limit cycle and cut stall
@@ -326,10 +350,10 @@ exit, ideal / stage2 / stage3):
   the ratchet pulls deeper under gust/bias draws: Monte Carlo
   mean 288.2 m, p10 152.0, stall exceedance 6/60. It is left
   off by default. Monte Carlo
-  (60 runs, stage-3 draws): custom mean 296.0 m, p50 299.5,
-  p10 155.4, p5 121.4, min 86.4, stall-break exceedance 2/60 —
-  against the allocated law's 285.4 / 285.3 / 129.5 / 107.7 /
-  79.0 / 1. Ryukai mean 399.6, p10 212.8, p5 157.0 (allocated:
+  (60 runs, stage-3 draws, robust retune above): custom
+  mean 308.6 m, p50 313.9, p10 167.7, p5 120.8, min 87.0,
+  stall-break exceedance 1/60 — against the allocated
+  law's 285.4 / 285.3 / 129.5 / 107.7 / 79.0 / 1. Ryukai mean 399.6, p10 212.8, p5 157.0 (allocated:
   396.0 / 202.1 / 156.7). Error sensitivity (custom, design-exact
   benchmark 317.9 m): worst single-item loss is profile drag
   -17.9 m at +2 sigma and altitude bias -16.0 m; command delay
@@ -401,6 +425,52 @@ Each run writes `sim-cg-only-custom.csv` under its `--out-dir`, including
 projection) and `induced_drag_n` / `profile_drag_n` (the static polar's
 induced/profile split at the datum angle of attack, ground-effect
 factor applied to the induced part only).
+
+### Human pilot guidance (CG-only, from cg-human-tuned)
+
+Yardsticks at the custom exit, ideal observation: sf-v5
+(ideal law, no human limits) 369.1 m, contact 7.45 m/s at
+alpha 8.40 deg; cg-human (sf-v5 through the pilot model
+unchanged) 276.2 m; cg-human-tuned 297.2 m. Guidance that
+survives the 0.30 s reaction delay, 0.25 s decision refresh
+and 0.25 m altitude perception step:
+
+- Cruise: small, slow shifts, started early. The tuned
+  form moves at 0.05 m/s with gains scaled to 0.4 and a
+  0.01 m deadband; doubling the shift rate to 0.10 m/s
+  loses about 23 m (274.6 m) to pilot-induced oscillation,
+  and full gains lose about 5 m (292.1 m). Do not chase
+  each perceived altitude step.
+- Flare: do not pull to the stall. The altitude-based
+  flare from 2.0 m balloons under human perception and
+  contact happens fast (9.11 m/s, alpha 3.19 deg,
+  297.2 m). A slow time-based pull that stops at a floor
+  equivalent to 1.45 m — target speed held near 7.9 m/s,
+  alpha about 6.9 deg, about 1.7 deg short of the stall
+  break — reaches 345.4 m with no stall. Pulling through
+  to the 1.32 m contact floor deep-stalls (alpha 13.6 deg).
+  The reproducible procedure is a gradual pull over
+  roughly 8 s from about 2 m, stopping well short of the
+  stall, accepting the higher contact speed.
+- The remaining gap to sf-v5 (about 24 m from the
+  floor-stopped form) is the human limit itself: reaction
+  delay and shift rate, not procedure.
+
+### Tail profile-drag sensitivity (elevator vs CG)
+
+The physics tail proxy carries tail induced drag and the
+main-wing lift change, but tail profile drag is constant
+with deflection. The analyzer-side term
+`delta_cd_tail = k * delta_e^2` (`--trim-drag-k`, stage-1
+base, custom exit) prices the missing part: k = 0 / 0.6
+(nominal) / 1.2 / 2.4 gives elevator-autopilot
+351.4 / 351.0 / 350.6 / 349.8 m, elevator-only
+373.8 / 373.3 / 372.8 / 371.8 m, and sf-v5 (CG-only)
+369.1 m at every k. Even at four times the nominal
+coefficient the elevator laws lose under 2 m and the
+elevator-vs-CG ordering and gaps do not change materially;
+the simplification is safe at the deflection ranges these
+laws use.
 
 ### Real-world constraint layers (actuator / observation / estimator)
 

@@ -197,6 +197,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut scenario = Scenario::none();
     let mut monte_carlo: Option<usize> = None;
     let mut monte_carlo_lhs = false;
+    let mut mc_save_runs: Vec<usize> = Vec::new();
     let mut error_sensitivity = false;
     let mut rw_seed: u64 = 1;
     let mut rw_seed_explicit = false;
@@ -311,6 +312,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                 tune.push((key.to_string(), parsed));
             }
             "--monte-carlo-lhs" => monte_carlo_lhs = true,
+            "--mc-save-runs" => {
+                let value = iter.next().ok_or("--mc-save-runs needs a comma list")?;
+                mc_save_runs = value
+                    .split(',')
+                    .map(|part| {
+                        part.parse::<usize>()
+                            .map_err(|_| "--mc-save-runs needs run indices")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
             "--error-sensitivity" => error_sensitivity = true,
             "--monte-carlo" => {
                 let count: usize = iter
@@ -363,6 +374,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     // must not be silently ignored in another.
     if monte_carlo.is_some() && !custom_exit {
         return Err("--monte-carlo requires --custom-exit".into());
+    }
+    if !mc_save_runs.is_empty() && monte_carlo.is_none() {
+        return Err("--mc-save-runs requires --monte-carlo".into());
     }
     if monte_carlo_lhs && monte_carlo.is_none() {
         return Err("--monte-carlo-lhs requires --monte-carlo".into());
@@ -482,6 +496,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             estimator_kind,
             monte_carlo,
             monte_carlo_lhs,
+            mc_save_runs,
             error_sensitivity,
             // Monte Carlo run seeds start here: the explicit
             // --rw-seed when given, else the historical 1000.
@@ -910,6 +925,7 @@ struct CustomExitArgs<'a> {
     scenario: Scenario,
     monte_carlo: Option<usize>,
     monte_carlo_lhs: bool,
+    mc_save_runs: Vec<usize>,
     error_sensitivity: bool,
     mc_seed_base: u64,
     tune: Vec<(String, f64)>,
@@ -930,6 +946,7 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
         scenario,
         monte_carlo,
         monte_carlo_lhs,
+        mc_save_runs,
         error_sensitivity,
         mc_seed_base,
         tune,
@@ -975,6 +992,7 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
             controller_kind,
             runs,
             monte_carlo_lhs,
+            &mc_save_runs,
             base,
             mc_seed_base,
             out_dir,
@@ -1390,6 +1408,7 @@ fn run_monte_carlo(
     controller_kind: ControllerKind,
     runs: usize,
     latin_hypercube: bool,
+    save_runs: &[usize],
     base: Scenario,
     seed_base: u64,
     out_dir: &std::path::Path,
@@ -1430,6 +1449,16 @@ fn run_monte_carlo(
             fixed_pilot_position_m: None,
             conditions: config,
         })?;
+        if save_runs.contains(&run_index) {
+            std::fs::create_dir_all(out_dir)?;
+            write_sim_csv(
+                &out_dir.join(format!(
+                    "monte-carlo-{}-run{run_index}.csv",
+                    controller_kind.name()
+                )),
+                &run,
+            )?;
+        }
         let last = run.samples.last().ok_or("empty flight")?;
         let max_alpha = run
             .samples
