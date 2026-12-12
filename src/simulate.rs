@@ -14,7 +14,10 @@ use birdman_sim_physics::{
 };
 
 use crate::aircraft::{AIR_DENSITY_KG_M3, GRAVITY_MPS2, RewriteAircraft, contact_points};
-use crate::controller::{AutoController, Sensors};
+use crate::controller::{
+    Allocation, AutoController, ControllerKind, Gains, LegacyPiController, Sensors,
+    StateFeedbackRevision, TrimPoint,
+};
 
 /// Measured platform-exit state (TORICA 2025 flight, log t = 3.7 s):
 /// airspeed about 7.6 m/s, CG altitude about 11.9 m, pitch about 0 deg.
@@ -46,6 +49,32 @@ pub struct SimSample {
     pub elevator_deg: f64,
     /// Held rudder incidence (deg).
     pub rudder_deg: f64,
+    /// Datum angle of attack (deg).
+    pub alpha_deg: f64,
+    /// Aerodynamic drag (N): the component of the total aerodynamic
+    /// force opposite the air-relative velocity, from the sensors'
+    /// specific force (total wrench force / total mass) projected on
+    /// the velocity direction (cos alpha, 0, sin alpha) in body axes;
+    /// sideslip is neglected (near zero in these runs).
+    pub drag_n: f64,
+    /// Induced drag (N) from the whole-aircraft static polar alone:
+    /// dynamic pressure at the datum air-relative speed, times the polar
+    /// reference area, times the induced-drag coefficient at the datum
+    /// angle of attack, scaled by the ground-effect factor derived at
+    /// the main wing's quarter-chord centroid (the same derivation the
+    /// hybrid load uses). Hybrid strip increments are not included, so
+    /// `induced_drag_n + profile_drag_n` need not equal `drag_n`.
+    pub induced_drag_n: f64,
+    /// True body pitch rate q (deg/s) from the flight state, not a
+    /// finite difference of the (quantized) pitch output.
+    pub pitch_rate_deg_s: f64,
+    /// Pilot (CG) travel velocity (m/s, positive = moving forward).
+    pub pilot_velocity_mps: f64,
+    /// Profile drag (N) from the whole-aircraft static polar alone:
+    /// dynamic pressure times reference area times the profile-drag
+    /// coefficient at the datum angle of attack. Ground effect does
+    /// not scale this part.
+    pub profile_drag_n: f64,
 }
 
 /// A completed (or time-capped) simulated flight.
@@ -63,8 +92,8 @@ pub enum FlightMode {
     /// Full automatic controller: CG speed hold, elevator attitude hold
     /// with its angle-of-attack guard, and rudder heading hold.
     Auto,
-    /// CG speed hold only, with the same PI law and target speed as
-    /// [`FlightMode::Auto`]: the tail incidence is fixed at its trim value
+    /// CG state-feedback speed law only, with the same gains and schedule
+    /// as [`FlightMode::Auto`]: the tail incidence is fixed at its trim value
     /// for the whole flight (no elevator control, no attitude hold, no
     /// guard unloading from the controller) and the rudder stays neutral.
     /// This mirrors the real aircraft, whose pitch control is weight
@@ -74,6 +103,19 @@ pub enum FlightMode {
     /// values solved for the target speed, and no control update is made
     /// after t = 0. The rudder stays neutral.
     HandsOff,
+    /// Hands-off from the exit state: like [`FlightMode::HandsOff`], but
+    /// the pilot position is fixed at the exit-speed trim position the
+    /// controlled modes start from, so a custom-exit comparison differs
+    /// from the controlled revisions only by the absence of control.
+    HandsOffFromExit,
+    /// Elevator-only division: pilot position fixed at the
+    /// exit-speed trim, the whole state-feedback law allocated to
+    /// the elevator; rudder heading hold as in [`FlightMode::Auto`].
+    ElevatorOnly,
+    /// Combined division: CG movement and elevator share the
+    /// state-feedback law by frequency; rudder heading hold as in
+    /// [`FlightMode::Auto`].
+    Combined,
 }
 
 /// Tail incidence at trim (rad). The whole-aircraft static polar — and
@@ -103,12 +145,6 @@ pub const RYUKAI_EXIT_STATE: ExitState = ExitState {
     pitch_rad: 0.0,
 };
 
-/// Flies the rebuilt aircraft from the measured exit state under the
-/// automatic controller holding `target_speed_mps`.
-pub fn run_flight(target_speed_mps: f64) -> Result<FlightRun, Box<dyn Error>> {
-    run_flight_mode(target_speed_mps, FlightMode::Auto)
-}
-
 /// Flies the rebuilt aircraft from the measured Ryukai exit state,
 /// holding `target_speed_mps` under the given control mode. In
 /// [`FlightMode::HandsOff`] the target speed only selects which trim
@@ -127,6 +163,69 @@ pub fn run_flight_mode_from(
     mode: FlightMode,
     exit: ExitState,
 ) -> Result<FlightRun, Box<dyn Error>> {
+    let gains = Gains::default().with_cruise_speed(target_speed_mps + Gains::CRUISE_OFFSET_MPS);
+    run_flight_mode_gains(target_speed_mps, mode, exit, gains, 0.0)
+}
+
+/// Flies from an arbitrary exit state in a uniform headwind (exit
+/// airspeed as given; initial ground speed is the exit airspeed minus
+/// `headwind_mps`) with an explicit controller
+/// variant, so the same exit state and physics model can be flown
+/// under either CG speed law for comparison. The legacy PI variant
+/// holds `target_speed_mps` itself (no cruise offset, no flare
+/// schedule), as it did originally.
+pub fn run_flight_mode_from_headwind_controller(
+    target_speed_mps: f64,
+    mode: FlightMode,
+    exit: ExitState,
+    headwind_mps: f64,
+    controller_kind: ControllerKind,
+) -> Result<FlightRun, Box<dyn Error>> {
+    let gains = Gains::default().with_cruise_speed(target_speed_mps + Gains::CRUISE_OFFSET_MPS);
+    run_flight_mode_gains_controller(
+        target_speed_mps,
+        mode,
+        exit,
+        gains,
+        headwind_mps,
+        controller_kind,
+    )
+}
+
+/// As [`run_flight_mode_from`] with explicit controller gains; the cruise
+/// commanded speed in the gains overrides `target_speed_mps` for the
+/// controller schedule (the target still selects trim references).
+pub fn run_flight_mode_gains(
+    target_speed_mps: f64,
+    mode: FlightMode,
+    exit: ExitState,
+    gains: Gains,
+    headwind_mps: f64,
+) -> Result<FlightRun, Box<dyn Error>> {
+    run_flight_mode_gains_controller(
+        target_speed_mps,
+        mode,
+        exit,
+        gains,
+        headwind_mps,
+        ControllerKind::default(),
+    )
+}
+
+/// As [`run_flight_mode_gains`] with an explicit controller variant.
+/// `gains` apply to the state-feedback variant; the legacy PI variant
+/// uses its preserved original gains and holds `target_speed_mps`.
+pub fn run_flight_mode_gains_controller(
+    target_speed_mps: f64,
+    mode: FlightMode,
+    exit: ExitState,
+    mut gains: Gains,
+    headwind_mps: f64,
+    controller_kind: ControllerKind,
+) -> Result<FlightRun, Box<dyn Error>> {
+    // The state-feedback schedule may raise its cruise speed in a
+    // headwind; the legacy PI variant ignores gains entirely.
+    gains.headwind_mps = headwind_mps;
     let rewrite = RewriteAircraft::new();
     let aircraft = rewrite.aircraft();
     let surfaces = rewrite.surfaces();
@@ -134,7 +233,7 @@ pub fn run_flight_mode_from(
     let load = HybridAerodynamicLoad::try_new(
         model,
         AIR_DENSITY_KG_M3,
-        WindField::uniform(NedVector::zero()),
+        WindField::uniform(NedVector::try_new(-headwind_mps, 0.0, 0.0)?),
     )?;
 
     // Trim references: at the commanded speed (controller feedforward and
@@ -150,7 +249,11 @@ pub fn run_flight_mode_from(
     // static solution), as the established auto runs do.
     let initial_pilot_position_m = match mode {
         FlightMode::HandsOff => trim.pilot_position_m(),
-        FlightMode::Auto | FlightMode::CgOnly => rewrite
+        FlightMode::Auto
+        | FlightMode::CgOnly
+        | FlightMode::HandsOffFromExit
+        | FlightMode::ElevatorOnly
+        | FlightMode::Combined => rewrite
             .try_trim_at(exit.airspeed_mps)
             .map(|exit_trim| exit_trim.pilot_position_m())
             .filter(|position| (-0.4..=0.4).contains(position))
@@ -174,7 +277,8 @@ pub fn run_flight_mode_from(
     };
     let launch = CompositeCgLaunchConditions::try_new(
         NedPoint::try_new(0.0, 0.0, -exit.altitude_m)?,
-        NedVector::try_new(exit.airspeed_mps, 0.0, 0.0)?,
+        // Ground velocity: exit airspeed less the headwind, horizontal.
+        NedVector::try_new(exit.airspeed_mps - headwind_mps, 0.0, 0.0)?,
         orientation,
         BodyVector::zero(),
         initial_pilot_position_m,
@@ -196,14 +300,50 @@ pub fn run_flight_mode_from(
     let points = contact_points();
     let geometry = WaterContactGeometry::try_new(&points)?;
 
+    let trim_table: Vec<TrimPoint> = [7.2, 7.6, 8.0, 8.6, 9.25, 10.0, 10.6, 11.2]
+        .iter()
+        .filter_map(|&speed| {
+            rewrite.try_trim_at(speed).map(|t| TrimPoint {
+                speed_mps: speed,
+                pilot_position_m: t.pilot_position_m(),
+                pitch_rad: t.theta_rad(),
+                alpha_rad: t.alpha_rad(),
+            })
+        })
+        .collect();
     let mut controller = match mode {
-        FlightMode::HandsOff => None,
-        FlightMode::Auto | FlightMode::CgOnly => Some(AutoController::new(
-            target_speed_mps,
-            trim.pilot_position_m(),
-            trim.theta_rad(),
-            0.0,
-        )),
+        FlightMode::HandsOff | FlightMode::HandsOffFromExit => None,
+        FlightMode::Auto | FlightMode::CgOnly | FlightMode::ElevatorOnly | FlightMode::Combined => {
+            Some(match controller_kind {
+                ControllerKind::StateFeedback(revision) => {
+                    ActiveController::StateFeedback(Box::new(AutoController::with_gains(
+                        trim_table,
+                        0.0,
+                        revision.apply(gains),
+                    )))
+                }
+                ControllerKind::LegacyPi => ActiveController::LegacyPi(LegacyPiController::new(
+                    target_speed_mps,
+                    trim.pilot_position_m(),
+                    trim.theta_rad(),
+                    0.0,
+                )),
+                // The elevator-only and combined divisions fly the
+                // current state-feedback law with its output allocated
+                // to the elevator (entirely, or the damping terms).
+                ControllerKind::ElevatorOnly | ControllerKind::Combined => {
+                    let mut gains = StateFeedbackRevision::default().apply(gains);
+                    gains.allocation = match controller_kind {
+                        ControllerKind::ElevatorOnly => Allocation::ElevatorOnly,
+                        _ => Allocation::Combined,
+                    };
+                    gains.fixed_pilot_position_m = initial_pilot_position_m;
+                    ActiveController::StateFeedback(Box::new(AutoController::with_gains(
+                        trim_table, 0.0, gains,
+                    )))
+                }
+            })
+        }
     };
 
     let max_ticks = (MAX_FLIGHT_SECONDS / PHYSICS_DT_SECONDS) as u64;
@@ -217,6 +357,8 @@ pub fn run_flight_mode_from(
         let cg = telemetry.composite_cg_position_ned_m.components();
         let origin = *origin.get_or_insert([cg[0], cg[1]]);
         let tick = state.tick_index();
+        let (induced_drag_n, profile_drag_n) =
+            polar_drag_breakdown(&rewrite, &surfaces, state, &sensors, headwind_mps);
         samples.push(SimSample {
             t_s: tick as f64 * PHYSICS_DT_SECONDS,
             altitude_m: telemetry.altitude_m,
@@ -227,6 +369,13 @@ pub fn run_flight_mode_from(
             pilot_position_m: state.flight_state().pilot_position_m(),
             elevator_deg: state.incidence().elevator_rad().to_degrees(),
             rudder_deg: state.incidence().rudder_rad().to_degrees(),
+            alpha_deg: sensors.datum_alpha_rad.map_or(f64::NAN, f64::to_degrees),
+            drag_n: drag_n(&aircraft, &sensors),
+            induced_drag_n,
+            profile_drag_n,
+            pitch_rate_deg_s: state.flight_state().angular_velocity_body().components()[1]
+                .to_degrees(),
+            pilot_velocity_mps: state.flight_state().pilot_velocity_mps(),
         });
         if tick >= max_ticks {
             break;
@@ -234,7 +383,7 @@ pub fn run_flight_mode_from(
 
         let body = state.flight_state().angular_velocity_body().components();
         // Per-mode command: Auto uses every channel of the controller;
-        // CgOnly keeps only its CG speed-hold output and fixes the tail at
+        // CgOnly keeps only its CG control output and fixes the tail at
         // the trim incidence with a neutral rudder; HandsOff issues no
         // control update at all and holds the trim pilot position.
         let (pilot_position_m, elevator_rad, rudder_rad) = match &mut controller {
@@ -242,26 +391,35 @@ pub fn run_flight_mode_from(
                 let command = controller.step(
                     &Sensors {
                         airspeed_mps: telemetry.airspeed_mps,
+                        altitude_m: telemetry.altitude_m,
                         pitch_rad: telemetry.pitch_rad,
                         heading_rad: telemetry.heading_rad,
                         pitch_rate_rad_s: body[1],
                         yaw_rate_rad_s: body[2],
                         alpha_rad: sensors.datum_alpha_rad,
+                        sink_mps: sensors.composite_cg_velocity_ned_mps.components()[2],
                     },
                     PHYSICS_DT_SECONDS,
                 );
                 match mode {
-                    FlightMode::Auto => (
+                    FlightMode::Auto | FlightMode::ElevatorOnly | FlightMode::Combined => (
                         command.pilot_position_m,
                         command.elevator_rad,
                         command.rudder_rad,
                     ),
-                    FlightMode::CgOnly | FlightMode::HandsOff => {
+                    FlightMode::CgOnly | FlightMode::HandsOff | FlightMode::HandsOffFromExit => {
                         (command.pilot_position_m, TRIM_INCIDENCE_RAD, 0.0)
                     }
                 }
             }
-            None => (trim.pilot_position_m(), TRIM_INCIDENCE_RAD, 0.0),
+            None => (
+                match mode {
+                    FlightMode::HandsOffFromExit => initial_pilot_position_m,
+                    _ => trim.pilot_position_m(),
+                },
+                TRIM_INCIDENCE_RAD,
+                0.0,
+            ),
         };
         let pilot_target = PilotPositionTarget::try_new(&aircraft, pilot_position_m)?;
         let intent = mapping.normalized_target(pilot_target)?;
@@ -291,6 +449,8 @@ pub fn run_flight_mode_from(
                 let sensors = observe_tail_controller(&aircraft, terminal, &load)?;
                 let telemetry = sensors.telemetry;
                 let cg = telemetry.composite_cg_position_ned_m.components();
+                let (induced_drag_n, profile_drag_n) =
+                    polar_drag_breakdown(&rewrite, &surfaces, terminal, &sensors, headwind_mps);
                 samples.push(SimSample {
                     t_s: t_contact,
                     altitude_m: telemetry.altitude_m,
@@ -301,6 +461,14 @@ pub fn run_flight_mode_from(
                     pilot_position_m: terminal.flight_state().pilot_position_m(),
                     elevator_deg: terminal.incidence().elevator_rad().to_degrees(),
                     rudder_deg: terminal.incidence().rudder_rad().to_degrees(),
+                    alpha_deg: sensors.datum_alpha_rad.map_or(f64::NAN, f64::to_degrees),
+                    drag_n: drag_n(&aircraft, &sensors),
+                    induced_drag_n,
+                    profile_drag_n,
+                    pitch_rate_deg_s: terminal.flight_state().angular_velocity_body().components()
+                        [1]
+                    .to_degrees(),
+                    pilot_velocity_mps: terminal.flight_state().pilot_velocity_mps(),
                 });
                 break;
             }
@@ -311,6 +479,82 @@ pub fn run_flight_mode_from(
         samples,
         contact_time_s,
     })
+}
+
+/// Aerodynamic drag (N) from the controller sensors: specific force
+/// (total aerodynamic wrench force over total mass, body FRD) scaled
+/// back to force and projected opposite the air-relative velocity
+/// direction (cos alpha, 0, sin alpha); sideslip neglected.
+fn drag_n(
+    aircraft: &birdman_sim_physics::AircraftModel,
+    sensors: &birdman_sim_physics::TailControllerSensors,
+) -> f64 {
+    let total_mass_kg = aircraft.airframe_mass_kg() + aircraft.pilot_mass_kg();
+    let [fx, _fy, fz] = sensors.specific_force_frd_mps2.components();
+    let Some(alpha) = sensors.datum_alpha_rad else {
+        return f64::NAN;
+    };
+    -(fx * alpha.cos() + fz * alpha.sin()) * total_mass_kg
+}
+
+/// Induced/profile drag split (N) from the whole-aircraft static polar
+/// alone, at the datum angle of attack and datum air-relative speed:
+/// `q S CDi` with the ground-effect factor applied to the induced part
+/// only, and `q S CDv` unscaled. The ground-effect factor is derived
+/// exactly as the hybrid load derives it (height of the main wing's
+/// quarter-chord centroid above the water plane, polar reference span).
+/// The bundled polar has no height levels, so the free-air coefficients
+/// at the datum alpha are the ones the static load uses. Returns NaNs
+/// when the datum flow angle is undefined.
+fn polar_drag_breakdown(
+    rewrite: &RewriteAircraft,
+    surfaces: &[birdman_sim_physics::HybridSurface<'_>; 3],
+    state: TailFlightTickState,
+    sensors: &birdman_sim_physics::TailControllerSensors,
+    headwind_mps: f64,
+) -> (f64, f64) {
+    let Some(alpha) = sensors.datum_alpha_rad else {
+        return (f64::NAN, f64::NAN);
+    };
+    let polar = rewrite.polar();
+    let Ok(coefficients) = polar.coefficients_at(alpha) else {
+        return (f64::NAN, f64::NAN);
+    };
+    let flight_state = state.flight_state();
+    let Ok(ground_effect) = polar.ground_effect_at(
+        &flight_state,
+        surfaces[0].geometry().quarter_chord_centroid(),
+    ) else {
+        return (f64::NAN, f64::NAN);
+    };
+    // Datum air-relative speed: ground velocity less the uniform wind
+    // (-headwind, 0, 0) in NED.
+    let [vx, vy, vz] = flight_state.datum_velocity_ned().components();
+    let datum_speed_mps = (vx + headwind_mps).hypot(vy).hypot(vz);
+    let dynamic_pressure_area = 0.5
+        * AIR_DENSITY_KG_M3
+        * datum_speed_mps
+        * datum_speed_mps
+        * polar.reference().area_square_meters();
+    (
+        dynamic_pressure_area * coefficients.induced_drag() * ground_effect.factor(),
+        dynamic_pressure_area * coefficients.profile_drag(),
+    )
+}
+
+/// The selected controller variant, stepped uniformly by the runner.
+enum ActiveController {
+    StateFeedback(Box<AutoController>),
+    LegacyPi(LegacyPiController),
+}
+
+impl ActiveController {
+    fn step(&mut self, sensors: &Sensors, dt_s: f64) -> crate::controller::Command {
+        match self {
+            Self::StateFeedback(controller) => controller.step(sensors, dt_s),
+            Self::LegacyPi(controller) => controller.step(sensors, dt_s),
+        }
+    }
 }
 
 /// Development probe (not part of the comparison pipeline): prints the trim

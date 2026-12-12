@@ -53,6 +53,8 @@ cargo run --release                     # both commanded speeds, calm air
 cargo run --release -- --data-dir /path/to/cache --out-dir results
 cargo run --release -- --probe          # trim solutions + control-sign probe
 cargo run --release -- --hands-off --cg-only
+cargo run --release -- --custom-exit --exit-speed 8.0 --exit-altitude 11.0 \
+  --exit-pitch-deg -5 --headwind 2   # one CG-only flight, no measured data
                                         # extra configurations (below) and
                                         # the transient section in metrics.md
 cargo test                              # end-to-end smoke tests (synthetic data)
@@ -74,7 +76,7 @@ the follow-up below (`results/sim-hands-off-best-glide.csv`,
 a transient section — dip-and-recovery and phugoid-band oscillation for
 every series, with a data-generated verdict — to `results/metrics.md`.
 With both flags it also writes `results/ryukai-control-modes.png`: the
-measured flight against the three 9.25 m/s configurations (auto,
+measured flight against the three best-glide configurations (auto,
 hands-off, CG-only), the chart form of that follow-up.
 
 ### Second test: the 24th-generation Ray flight
@@ -103,10 +105,31 @@ The simulated flights are flown by an external automatic controller
 using only the channels the real aircraft has:
 
 - **CG movement** (pilot longitudinal position) — the primary pitch/speed
-  channel, as on the real aircraft: a PI speed-hold law around the trim
-  pilot position solved for the commanded airspeed, converted each tick to
-  the tick's normalized position command. The physics enforces the pilot's
-  physical travel, speed (0.3 m/s) and acceleration (0.8 m/s²) limits.
+  channel, as on the real aircraft: a state-feedback speed law around the
+  trim pilot position of a commanded-speed schedule. The schedule holds a
+  cruise speed (9.35 m/s in calm air, just above best glide; raised by
+  0.45 m/s per m/s of headwind, capped at 10.7 m/s, for ground-glide
+  range) and flares to 6.95 m/s over the last 2.0 m of CG altitude with
+  an ease-out ramp entry, trading kinetic energy for float distance in
+  ground effect. The wind correction adds about 5.5 m at 2 m/s headwind
+  and about 16 m at 4 m/s in CG-only flight from either tested exit
+  state; lowering the commanded speed in the ground-effect band above
+  the flare was swept and lost distance at every setting, so cruise is
+  held until the flare. The ease-out entry cuts the flare pitch-rate
+  wave from +1.44/−0.48 to +0.87/−0.03 deg/s and lowers the contact
+  angle of attack to about 8.17° (stall break 8.55°). The feedback is proportional on speed error
+  with phase lead from the filtered speed derivative, pitch rate and
+  pitch-attitude error, plus an angle-of-attack guard term; there is no
+  integral term (pilot position sets the trim speed directly, so
+  proportional feedback has no steady-state error, and the previous PI
+  law's integral excited the phugoid through the pilot travel limits:
+  cruise airspeed std-dev 0.36 m/s, now below 0.01 m/s). Gains and
+  schedule were tuned by random search over simulated CG-only flights
+  scored on distance with oscillation penalties. The physics enforces the
+  pilot's physical travel, speed (0.3 m/s) and acceleration (0.8 m/s²)
+  limits; the commanded position reverses direction only twice in the
+  CG-only flight, so the physics' pilot-stop latch on target reversal
+  barely engages.
 - **Elevator** (tail incidence) — a direct final-angle request each tick:
   pitch-attitude hold around the commanded speed's trim pitch with
   pitch-rate damping, plus an angle-of-attack guard that unloads the wing
@@ -124,46 +147,169 @@ raises the trim speed).
 
 Flight profile: initialize at the measured platform-exit state (airspeed
 7.6 m/s, CG altitude 11.9 m, level pitch, pilot at the 7.6 m/s trim
-position), accelerate and settle onto the commanded speed, hold it, and
-ride the ground effect to water contact. Calm air. Two commanded speeds
-are compared: 9.25 m/s (the aircraft's best-glide speed) and 10.60 m/s
-(the document trim speed the game's built-in controller holds).
+position), accelerate and settle onto the schedule's cruise speed, hold
+it, then flare in ground effect to water contact. Calm air. Two runs are
+compared: the distance strategy above (cruise 9.35 m/s with flare) and a
+constant 10.60 m/s hold (the document trim speed the game's built-in
+controller holds, no flare).
 
-## Results (2026-12-02, physics rev 296bff4a)
+### Controller variants (same-model comparison)
 
-| Metric | Measured (TORICA 25th, Ryukai) | Sim auto @ 9.25 m/s | Sim auto @ 10.60 m/s |
+The controller is not replaced destructively: both CG speed laws are kept
+as selectable variants so the same physics model, exit state and flight
+mode can be flown under either law. `--controller` selects the variant
+for the auto/CG-only runs (comparison, second-test and custom-exit
+modes); hands-off flight has no controller and is unaffected. The
+elevator attitude hold and rudder heading hold are shared.
+
+- `state-feedback` (default) — the distance-strategy law above:
+  state-feedback CG speed control around a cruise-plus-flare schedule.
+  Its development revisions are kept selectable by name (the steps
+  were not committed individually; the parameter sets reconstruct
+  them from the work reports, and rejected alternatives are the
+  current set plus the rejected element alone). Feedback gains never
+  changed; revisions differ only in the commanded-speed schedule:
+  - `sf-v1-initial` — cruise 9.35 m/s constant, linear flare ramp
+    from 1.85 m, no wind correction (custom exit below: 360.7 m).
+  - `sf-v2-ease-out-flare` — ease-out flare ramp from 2.00 m, no
+    wind correction (361.5 m).
+  - `sf-v3-wind-schedule` — V2 plus headwind cruise
+    correction +0.45 m/s per m/s, capped at 10.7 m/s (366.3 m).
+  - `sf-v4-exponential-flare` — V3 plus an
+    exponential-flare sink command (commanded sink
+    0.35 /s × height above a 1.28 m floor) with sink-rate damping,
+    dynamic-pressure normalization of the flare feedback,
+    angle-of-attack guard release over the last 0.2 m above
+    contact, and a small launch derivative boost against the
+    launch speed overshoot (369.2 m custom exit, 491.2 m Ryukai
+    exit; flare pitch-rate wave's negative lobe removed, contact
+    alpha about 8.4 deg, margin about 0.1 deg to the 8.55 deg
+    stall break). Swept and rejected on distance: pitch-rate
+    feedforward, high-altitude cruise bonus, flare speed below
+    6.95 m/s, earlier flare start, sink damping ≥ 0.5 (unstable).
+  - `sf-v5-transient-smoothing` — current: V4 plus two transient
+    fixes. The flare sink command is capped at the sink rate
+    captured at flare-band entry, removing the entry dive
+    (custom exit speed peak 10.35 → 10.28 m/s, q minimum
+    −0.89 → +0.01 deg/s), and the commanded speed ramps from the
+    launch airspeed with a 0.3 s first-order lag, removing the
+    launch overshoot (peak 10.34 → 10.25 m/s, drag peak
+    28.7 → 28.2 N). The smoothing costs a little distance
+    (369.1 m custom exit, 490.7 m Ryukai exit).
+  - `sf-rejected-smoothstep` — smoothstep flare ramp (365.0 m,
+    contact alpha 8.55 deg, at the stall break).
+  - `sf-rejected-pre-deceleration` — pre-flare speed reduction in
+    the ground-effect band, representative setting 4.0 m to
+    8.9 m/s (357.3 m).
+  - `sf-rejected-tailwind-correction` — symmetric wind correction;
+    identical to V3 in a headwind, and in a 2 m/s tailwind it loses
+    about 22 m against V3 (543.8 m vs 565.6 m).
+- `legacy-pi` — the previous law, preserved with its original gains and
+  clamps: PI speed hold (proportional 0.045 m per m/s, integral
+  0.004 m per (m/s·s), integral clamped to ±12 m, pilot position
+  clamped to ±0.38 m) at one fixed commanded airspeed around that
+  speed's trim pilot position, with no flare schedule. From the Ryukai
+  exit state in CG-only mode it reproduces the pre-improvement figures
+  exactly: 387.4 m, 41.96 s, cruise airspeed std-dev 0.355 m/s
+  (state-feedback sf-v5: 490.7 m).
+
+Reproduction — same exit condition, both variants:
+
+```sh
+cargo run --release -- --custom-exit --exit-speed 8.0 --exit-altitude 11.0 \
+  --exit-pitch-deg -5 --headwind 2 --controller state-feedback \
+  --out-dir results-compare/state-feedback
+cargo run --release -- --custom-exit --exit-speed 8.0 --exit-altitude 11.0 \
+  --exit-pitch-deg -5 --headwind 2 --controller legacy-pi \
+  --out-dir results-compare/legacy-pi
+# state-feedback (sf-v5): 369.1 m; legacy-pi: 293.4 m / 40.56 s
+cargo run --release -- --custom-exit --hands-off --exit-speed 8.0 \
+  --exit-altitude 11.0 --exit-pitch-deg -5 --headwind 2 \
+  --out-dir results-compare/hands-off
+# hands-off: 294.2 m / 48.28 s, max |q| 3.30 deg/s
+```
+
+`--custom-exit --hands-off` is the uncontrolled baseline for the same
+comparison: pilot position and tail incidence stay fixed at the
+exit-speed trim the controlled revisions start from, so the initial
+state matches and only the control is absent. It writes
+`sim-hands-off-custom.csv`.
+
+Control divisions — the same sf-v5 law allocated between the pitch
+channels, selectable with `--controller` (rudder heading hold is
+common to the elevator divisions):
+
+- CG only (`state-feedback` / `sf-*`): the whole law drives pilot
+  movement, tail fixed at trim. Custom exit 369.1 m (sf-v5),
+  Ryukai exit 490.7 m.
+- `elevator-only`: pilot fixed at the exit-speed trim, the whole
+  law drives the elevator through an equivalent gain of
+  0.90 rad per metre of pilot-equivalent deviation (moment
+  equivalence is about 0.47 rad/m; the sweep optimum is higher —
+  the elevator's faster response is worth more than moment
+  equivalence). Custom exit 372.6 m, Ryukai exit 489.9 m,
+  max |q| about 2.2 / 0.9 deg/s. Writes
+  `sim-elevator-only-custom.csv`.
+- `cg-plus-elevator`: frequency split — trim feedforward and the
+  proportional speed term on the CG, 15% of the damping terms
+  (speed derivative, pitch rate, pitch attitude, flare sink
+  damping) on the elevator at the same equivalent gain. Larger
+  elevator shares lost distance at every setting swept.
+  Custom exit 368.9 m, Ryukai exit 490.6 m. Writes
+  `sim-cg-plus-elevator-custom.csv`.
+
+The pre-existing auto mode (CG full law plus a separate elevator
+attitude hold plus rudder, Ryukai exit 483.3 m with sf-v5 gains)
+is not the combined division: its elevator holds attitude around
+trim pitch independently of the CG law, which fights the CG
+channel; the combined division instead allocates one law's terms
+between the channels with no double-counting.
+
+Each run writes `sim-cg-only-custom.csv` under its `--out-dir`, including
+`alpha_deg`, `drag_n` (total aerodynamic drag from the wrench
+projection) and `induced_drag_n` / `profile_drag_n` (the static polar's
+induced/profile split at the datum angle of attack, ground-effect
+factor applied to the induced part only).
+
+## Results (2026-12-12, physics rev 296bff4a, distance-strategy controller)
+
+| Metric | Measured (TORICA 25th, Ryukai) | Sim auto, distance strategy | Sim auto @ 10.60 m/s |
 |---|---|---|---|
-| Flight time | 54.43 s | 42.00 s | 28.72 s |
-| Distance | 468.85 m | 388.68 m | 303.06 m |
+| Flight time | 54.43 s | 52.83 s | 29.52 s |
+| Distance | 468.85 m | 479.02 m | 307.26 m |
 | Exit altitude | 12.19 m | 11.90 m | 11.90 m |
-| Transient altitude loss (first 8 s) | 5.76 m | 3.30 m | 5.11 m |
-| Dip minimum at | 3.25 s | 8.00 s (window end) | 8.00 s (window end) |
+| Transient altitude loss (first 8 s) | 5.76 m | 3.35 m | 4.84 m |
+| Dip minimum at | 3.25 s | 8.00 s | 8.00 s |
 | Recovery (+1.0 m above dip min) | 4.57 s | none | none |
-| Steady speed 10–30 s | 9.85 m/s | 9.29 m/s | 10.70 m/s |
+| Steady speed 10–30 s | 9.85 m/s | 9.36 m/s | 10.63 m/s |
 | Steady sink 10–30 s | 0.25 m/s | 0.23 m/s | 0.27 m/s |
-| Float duration < 1.5 m | 11.10 s | 1.16 s | 0.78 s |
-| Float sink | 0.07 m/s | 0.16 m/s | 0.22 m/s |
+| Float duration < 1.5 m | 11.10 s | 4.68 s | 0.77 s |
+| Float sink | 0.07 m/s | 0.04 m/s | 0.22 m/s |
 
 Reading of the results:
 
-- **Speed choice is visible in the analyzer itself.** Commanding the
-  best-glide speed instead of trim adds 13.3 s and 85.6 m. The effect is
-  larger than the free-air polar estimate (+7.2 s) because the trim run
-  also pays a deeper acceleration transient from the 7.6 m/s exit.
+- **Distance is now controller-limited, not model-limited.** The
+  distance strategy (cruise just above best glide, flare to near-stall
+  speed in ground effect) reaches 479 m auto / 487 m CG-only, past the
+  measured 469 m, against 389 m for the previous PI speed hold at
+  9.25 m/s. Most of the gain is the flare: decelerating in ground effect
+  stretches the sub-1.5 m float from 1.2 s to 4.7 s at 0.04 m/s sink.
+  The constant 10.60 m/s hold still shows the speed-choice cost
+  (307 m).
 - **Steady glide agrees with the measurement.** At matched speed the
-  model's sink (0.23 m/s at 9.29 m/s) sits within 0.02 m/s of the measured
-  0.25 m/s at 9.85 m/s; the controller holds the commanded speeds to
-  within 0.1 m/s.
+  model's sink (0.23 m/s at 9.36 m/s) sits within 0.02 m/s of the measured
+  0.25 m/s at 9.85 m/s.
 - **No dip-and-recovery event.** The measured flight dips 5.76 m and
   recovers after an aggressive pull-up (pitch peaked at +13.3°); the
-  auto-controlled flights descend monotonically into the glide (their
-  "minimum" is the window end). The model's launch transient is gentler
-  than the real one. The follow-up below shows this absence is the
-  controller's doing, not the bare model's.
-- **The ground-effect float is much weaker in the model.** Measured float
-  sink is 0.07 m/s for 11.1 s; the model reaches only 0.16 m/s for 1.2 s.
-  This reproduces, through the physics crate's public API alone, the
-  ground-effect shortfall identified earlier from the game side.
+  controlled flights descend monotonically into the glide (their
+  "minimum" is the window end). The distance-optimal law accelerates
+  smoothly and does not reproduce the measured transient shape; the
+  follow-up below separates that from the bare model's behaviour.
+- **The float gap was largely a control gap.** With a flare the model's
+  float sink (0.04 m/s) is below the measured 0.07 m/s; the remaining
+  duration difference (4.7 s against 11.1 s) sits in the altitude
+  reference (composite CG against onboard estimate) and the narrow
+  sub-1.5 m band above the 1.32 m contact altitude.
 
 Altitude references differ by series (measured: onboard estimate at the
 airdata station, first aligned sample 12.19 m against a smoothed estimate
@@ -181,23 +327,21 @@ from the same exit state answer it (full table in `results/metrics.md`):
 |---|---|---|---|
 | Hands-off, 9.25 m/s trim fixing | 3.63 m at 5.23 s | partial (+0.34 m by 7.3 s) | period 10.9 s, amplitude 0.18 m/s |
 | Hands-off, 10.60 m/s trim fixing | 6.66 m at 5.68 s | yes, at 7.70 s | period 10.9 s, amplitude 0.55 m/s |
-| CG-only control @ 9.25 m/s | 3.61 m at 3.61 s | yes, at 5.19 s (+1.31 m by 7.3 s) | period 6.7 s, amplitude 0.66 m/s |
+| CG-only, distance strategy | 3.37 m at 8.00 s (window end) | none | none detected |
 
-- **The dip-and-recovery is controller suppression.** With the elevator
-  channel removed — frozen at trim hands-off, or absent under CG-only
-  control, which is how the real aircraft is actually flown — the event
-  returns. The CG-only run is closest to the measured shape (minimum at
-  3.61 s against 3.25 s; recovery at 5.19 s against 4.57 s), though its
-  dip is shallower (3.61 m against 5.76 m). The full controller's
-  elevator attitude hold irons the transient out.
+- **The dip-and-recovery is controller suppression.** The event appears
+  only without active pitch control (hands-off at the 10.60 m/s fixing).
+  Both active laws — elevator attitude hold and the CG state-feedback
+  law — iron the transient out; the previous PI CG law, whose phase lag
+  excited the phugoid, accidentally reproduced the measured shape
+  (minimum at 3.61 s, recovery at 5.19 s) at the cost of a 0.66 m/s
+  oscillation and 99 m of distance.
 - **The bare model does oscillate, but not with the measured phugoid.**
-  Uncontrolled, the model's airspeed oscillation has periods of
-  6.7–10.9 s and amplitudes up to 0.66 m/s, against the measured
-  4.5–4.9 s and 0.18 m/s (same detector). The full controller damps this
-  oscillation below detection. So the model carries a longer-period,
-  larger longitudinal oscillation of its own; matching the measured
-  phugoid's period and size remains a model question, separate from the
-  controller.
+  Uncontrolled, the model's airspeed oscillation has a period of 10.9 s
+  and amplitude up to 0.55 m/s, against the measured 4.5–4.9 s and
+  0.18 m/s (same detector). Either active law damps it below detection.
+  Matching the measured phugoid's period and size remains a model
+  question, separate from the controller.
 
 ## Boundary findings (what the physics public API allowed and blocked)
 

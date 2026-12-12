@@ -245,3 +245,352 @@ fn comparison_fails_cleanly_without_data() {
         "missing fetch guidance: {stderr}"
     );
 }
+
+#[test]
+fn custom_exit_with_headwind_runs() {
+    // A CG-only flight from a specified exit state in a uniform
+    // headwind: airspeed 8.0 m/s, altitude 11.0 m, pitch -5 deg,
+    // headwind 2 m/s (initial ground speed 6 m/s). No measured data.
+    let out_dir = temp_dir("out-custom");
+    let output = binary()
+        .arg("--custom-exit")
+        .arg("--exit-speed")
+        .arg("8.0")
+        .arg("--exit-altitude")
+        .arg("11.0")
+        .arg("--exit-pitch-deg")
+        .arg("-5")
+        .arg("--headwind")
+        .arg("2")
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "custom exit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("initial ground speed 6.00 m/s"),
+        "ground speed missing: {stdout}"
+    );
+    assert!(
+        stdout.contains("distance (ground):"),
+        "distance missing: {stdout}"
+    );
+    let csv =
+        std::fs::read_to_string(out_dir.join("sim-cg-only-custom.csv")).expect("read custom CSV");
+    let mut lines = csv.lines();
+    let header = lines.next().expect("header");
+    assert!(
+        header.ends_with(
+            "alpha_deg,drag_n,induced_drag_n,profile_drag_n,pitch_rate_deg_s,pilot_velocity_mps"
+        ),
+        "header: {header}"
+    );
+    // First sample: the exit state itself (airspeed 8.0, altitude 11.0,
+    // pitch -5 deg, alpha -5 deg with horizontal velocity).
+    let first: Vec<f64> = lines
+        .next()
+        .expect("first sample")
+        .split(',')
+        .map(|field| field.parse().expect("numeric field"))
+        .collect();
+    assert!((first[1] - 11.0).abs() < 0.01, "altitude: {first:?}");
+    assert!((first[2] - 8.0).abs() < 0.01, "airspeed: {first:?}");
+    assert!((first[3] + 5.0).abs() < 0.01, "pitch: {first:?}");
+    assert!((first[9] + 5.0).abs() < 0.01, "alpha: {first:?}");
+    assert!(first[10] > 0.0, "drag: {first:?}");
+    assert!(first[11] > 0.0, "induced drag: {first:?}");
+    assert!(first[12] > 0.0, "profile drag: {first:?}");
+    assert!(csv.lines().count() > 1000, "custom flight too short");
+}
+
+#[test]
+fn custom_exit_legacy_pi_variant_runs() {
+    // The preserved pre-improvement PI controller, selectable for
+    // same-model comparison: from the Ryukai exit state (the custom-exit
+    // defaults) in CG-only mode it reproduces the original figures
+    // (387.4 m, cruise airspeed std-dev 0.355 m/s), where the default
+    // state-feedback law reaches 491.2 m.
+    let out_dir = temp_dir("out-legacy-pi");
+    let output = binary()
+        .arg("--custom-exit")
+        .arg("--controller")
+        .arg("legacy-pi")
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "legacy-pi custom exit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("controller legacy-pi"),
+        "controller variant missing: {stdout}"
+    );
+    assert!(
+        stdout.contains("distance (ground): 387.4 m"),
+        "legacy-pi distance not reproduced: {stdout}"
+    );
+}
+
+#[test]
+fn custom_exit_sf_v1_revision_reproduces_initial_law() {
+    // The initial state-feedback revision (linear flare from 1.85 m,
+    // no wind correction), selectable by name for same-model
+    // comparison: under the custom exit condition it reproduces the
+    // original 360.7 m, where the current revision reaches 369.2 m.
+    let out_dir = temp_dir("out-sf-v1");
+    let output = binary()
+        .arg("--custom-exit")
+        .arg("--exit-speed")
+        .arg("8.0")
+        .arg("--exit-altitude")
+        .arg("11.0")
+        .arg("--exit-pitch-deg")
+        .arg("-5")
+        .arg("--headwind")
+        .arg("2")
+        .arg("--controller")
+        .arg("sf-v1-initial")
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "sf-v1 custom exit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("controller sf-v1-initial"),
+        "controller revision missing: {stdout}"
+    );
+    assert!(
+        stdout.contains("distance (ground): 360.7 m"),
+        "sf-v1 distance not reproduced: {stdout}"
+    );
+}
+
+#[test]
+fn custom_exit_sf_v4_revision_runs() {
+    // The current state-feedback revision (exponential-flare sink
+    // command with sink-rate damping, guard release and launch
+    // overshoot suppression): under the custom exit condition it
+    // reaches 369.2 m, against 366.3 m for sf-v3.
+    let out_dir = temp_dir("out-sf-v4");
+    let output = binary()
+        .arg("--custom-exit")
+        .arg("--exit-speed")
+        .arg("8.0")
+        .arg("--exit-altitude")
+        .arg("11.0")
+        .arg("--exit-pitch-deg")
+        .arg("-5")
+        .arg("--headwind")
+        .arg("2")
+        .arg("--controller")
+        .arg("sf-v4-exponential-flare")
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "sf-v4 custom exit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("controller sf-v4-exponential-flare"),
+        "controller revision missing: {stdout}"
+    );
+    assert!(
+        stdout.contains("distance (ground): 369.2 m"),
+        "sf-v4 distance not reproduced: {stdout}"
+    );
+}
+
+#[test]
+fn custom_exit_hands_off_runs_fixed_at_exit_trim() {
+    // Hands-off under the custom exit condition: no control at all,
+    // with the pilot position fixed at the exit-speed trim the
+    // controlled revisions start from (same initial state, so the
+    // comparison differs only by the absence of control).
+    let out_dir = temp_dir("out-hands-off-custom");
+    let output = binary()
+        .arg("--custom-exit")
+        .arg("--hands-off")
+        .arg("--exit-speed")
+        .arg("8.0")
+        .arg("--exit-altitude")
+        .arg("11.0")
+        .arg("--exit-pitch-deg")
+        .arg("-5")
+        .arg("--headwind")
+        .arg("2")
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "hands-off custom exit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("hands-off (pilot and tail fixed at exit trim)"),
+        "hands-off label missing: {stdout}"
+    );
+    let csv = std::fs::read_to_string(out_dir.join("sim-hands-off-custom.csv"))
+        .expect("read hands-off custom CSV");
+    let header: Vec<&str> = csv.lines().next().expect("header").split(',').collect();
+    let pilot_col = header
+        .iter()
+        .position(|name| *name == "pilot_position_m")
+        .expect("pilot_position_m column");
+    let positions: Vec<&str> = csv
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split(',').nth(pilot_col))
+        .collect();
+    assert!(positions.len() > 1000, "hands-off flight too short");
+    assert!(
+        positions.iter().all(|position| *position == positions[0]),
+        "pilot position moved under hands-off: {:?}",
+        &positions[..positions.len().min(5)]
+    );
+}
+
+#[test]
+fn custom_exit_sf_v5_revision_runs() {
+    // The transient-smoothing revision: flare sink command capped
+    // at the entry sink rate (no entry dive) and a 0.3 s launch
+    // speed ramp (no launch overshoot). Under the custom exit
+    // condition it reaches 369.1 m, 0.1 m behind sf-v4 — the
+    // smoothing trades a little distance for clean transients.
+    let out_dir = temp_dir("out-sf-v5");
+    let output = binary()
+        .arg("--custom-exit")
+        .arg("--exit-speed")
+        .arg("8.0")
+        .arg("--exit-altitude")
+        .arg("11.0")
+        .arg("--exit-pitch-deg")
+        .arg("-5")
+        .arg("--headwind")
+        .arg("2")
+        .arg("--controller")
+        .arg("sf-v5-transient-smoothing")
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "sf-v5 custom exit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("controller sf-v5-transient-smoothing"),
+        "controller revision missing: {stdout}"
+    );
+    assert!(
+        stdout.contains("distance (ground): 369.1 m"),
+        "sf-v5 distance not reproduced: {stdout}"
+    );
+}
+
+#[test]
+fn custom_exit_elevator_only_division_runs() {
+    // Elevator-only division: pilot fixed at the exit trim, the
+    // whole sf-v5 law allocated to the elevator at the tuned
+    // equivalent gain 0.90 rad/m. Custom exit 372.6 m — ahead of
+    // the CG-only sf-v5 (369.1 m) under this condition.
+    let out_dir = temp_dir("out-elevator-only");
+    let output = binary()
+        .arg("--custom-exit")
+        .arg("--exit-speed")
+        .arg("8.0")
+        .arg("--exit-altitude")
+        .arg("11.0")
+        .arg("--exit-pitch-deg")
+        .arg("-5")
+        .arg("--headwind")
+        .arg("2")
+        .arg("--controller")
+        .arg("elevator-only")
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "elevator-only custom exit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("distance (ground): 372.6 m"),
+        "elevator-only distance not reproduced: {stdout}"
+    );
+    let csv = std::fs::read_to_string(out_dir.join("sim-elevator-only-custom.csv"))
+        .expect("read elevator-only CSV");
+    let header: Vec<&str> = csv.lines().next().expect("header").split(',').collect();
+    let pilot_col = header
+        .iter()
+        .position(|name| *name == "pilot_position_m")
+        .expect("pilot_position_m column");
+    let positions: Vec<&str> = csv
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split(',').nth(pilot_col))
+        .collect();
+    assert!(
+        positions.iter().all(|position| *position == positions[0]),
+        "pilot position moved under elevator-only"
+    );
+}
+
+#[test]
+fn custom_exit_combined_division_runs() {
+    // Combined division: trim feedforward and proportional speed
+    // term on the CG, 15% of the damping terms on the elevator.
+    // Custom exit 368.9 m, just behind CG-only sf-v5 (369.1 m).
+    let out_dir = temp_dir("out-combined");
+    let output = binary()
+        .arg("--custom-exit")
+        .arg("--exit-speed")
+        .arg("8.0")
+        .arg("--exit-altitude")
+        .arg("11.0")
+        .arg("--exit-pitch-deg")
+        .arg("-5")
+        .arg("--headwind")
+        .arg("2")
+        .arg("--controller")
+        .arg("cg-plus-elevator")
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "combined custom exit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("distance (ground): 368.9 m"),
+        "combined distance not reproduced: {stdout}"
+    );
+}

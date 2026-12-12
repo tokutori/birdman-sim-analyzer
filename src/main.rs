@@ -15,10 +15,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use chart::{ChartSeries, draw_overlay};
+use controller::{ControllerKind, Gains};
 use measured::{load_measured, load_measured_csv};
 use metrics::{FlightMetrics, SeriesPoint, TransientAnalysis, analyze_transient, compute_metrics};
 use simulate::{
-    ExitState, FlightMode, FlightRun, run_flight, run_flight_mode, run_flight_mode_from,
+    ExitState, FlightMode, FlightRun, RYUKAI_EXIT_STATE, run_flight_mode,
+    run_flight_mode_from_headwind_controller, run_flight_mode_gains,
+    run_flight_mode_gains_controller,
 };
 
 /// Commanded airspeed of the best-glide run (m/s): the rebuilt aircraft's
@@ -53,6 +56,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut exit_pitch_deg: Option<f64> = None;
     let mut target_speed: Option<f64> = None;
     let mut also_target_speed: Option<f64> = None;
+    let mut headwind: f64 = 0.0;
+    let mut custom_exit = false;
+    let mut controller_kind = ControllerKind::default();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -85,8 +91,33 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--also-target-speed" => {
                 also_target_speed = iter.next().and_then(|v| v.parse().ok());
             }
+            "--headwind" => {
+                headwind = iter
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--headwind needs a value in m/s")?;
+            }
+            "--custom-exit" => custom_exit = true,
+            "--controller" => {
+                let value = iter.next().ok_or("--controller needs a value")?;
+                controller_kind = ControllerKind::parse(value).ok_or_else(|| {
+                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, or cg-plus-elevator)")
+                })?;
+            }
             other => return Err(format!("unknown argument: {other}").into()),
         }
+    }
+    if custom_exit {
+        return run_custom_exit(CustomExitArgs {
+            out_dir: &out_dir,
+            exit_speed,
+            exit_altitude,
+            exit_pitch_deg,
+            target_speed,
+            headwind_mps: headwind,
+            controller_kind,
+            hands_off,
+        });
     }
     if let Some(log_file) = log_file {
         return run_second_test(
@@ -97,6 +128,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             exit_pitch_deg,
             target_speed,
             also_target_speed,
+            controller_kind,
         );
     }
     let data_dir = data_dir.unwrap_or_else(|| {
@@ -114,8 +146,23 @@ fn run() -> Result<(), Box<dyn Error>> {
         })
         .collect();
 
-    let best_glide = run_flight(BEST_GLIDE_SPEED_MPS)?;
-    let trim = run_flight(TRIM_SPEED_MPS)?;
+    let best_glide = run_flight_mode_gains_controller(
+        BEST_GLIDE_SPEED_MPS,
+        FlightMode::Auto,
+        RYUKAI_EXIT_STATE,
+        Gains::default().with_cruise_speed(BEST_GLIDE_SPEED_MPS + Gains::CRUISE_OFFSET_MPS),
+        0.0,
+        controller_kind,
+    )?;
+    // The trim run holds one constant speed, as the game's built-in
+    // controller does; the distance strategy's flare does not apply.
+    let trim = run_flight_mode_gains(
+        TRIM_SPEED_MPS,
+        FlightMode::Auto,
+        RYUKAI_EXIT_STATE,
+        Gains::constant_speed(TRIM_SPEED_MPS),
+        0.0,
+    )?;
 
     std::fs::create_dir_all(&out_dir)?;
     write_sim_csv(&out_dir.join("sim-auto-best-glide.csv"), &best_glide)?;
@@ -147,10 +194,17 @@ fn run() -> Result<(), Box<dyn Error>> {
         ));
     }
     if cg_only {
-        let cg_only_run = run_flight_mode(BEST_GLIDE_SPEED_MPS, FlightMode::CgOnly)?;
+        let cg_only_run = run_flight_mode_gains_controller(
+            BEST_GLIDE_SPEED_MPS,
+            FlightMode::CgOnly,
+            RYUKAI_EXIT_STATE,
+            Gains::default().with_cruise_speed(BEST_GLIDE_SPEED_MPS + Gains::CRUISE_OFFSET_MPS),
+            0.0,
+            controller_kind,
+        )?;
         write_sim_csv(&out_dir.join("sim-cg-only.csv"), &cg_only_run)?;
         cg_only_points = Some(sim_points(&cg_only_run));
-        extra_runs.push(("Simulated, CG-only control @ 9.25 m/s", cg_only_run));
+        extra_runs.push(("Simulated, CG-only control, distance strategy", cg_only_run));
     }
 
     let best_points = sim_points(&best_glide);
@@ -161,7 +215,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             compute_metrics(&measured_points),
         ),
         (
-            "Simulated, auto CG+steering @ 9.25 m/s",
+            "Simulated, auto CG+steering, distance strategy",
             compute_metrics(&best_points),
         ),
         (
@@ -184,7 +238,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 points: &measured_points,
             },
             ChartSeries {
-                label: "Sim auto @ 9.25 m/s (best glide)",
+                label: "Sim auto, distance strategy",
                 color: (200, 30, 30),
                 points: &best_points,
             },
@@ -212,7 +266,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     points: &measured_points,
                 },
                 ChartSeries {
-                    label: "Sim auto @ 9.25 m/s",
+                    label: "Sim auto, distance strategy",
                     color: (200, 30, 30),
                     points: &best_points,
                 },
@@ -222,7 +276,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     points: hands_off_points,
                 },
                 ChartSeries {
-                    label: "Sim CG-only @ 9.25 m/s",
+                    label: "Sim CG-only, distance strategy",
                     color: (230, 120, 20),
                     points: cg_points,
                 },
@@ -237,7 +291,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         let mut all_points: Vec<(&str, Vec<SeriesPoint>)> = vec![
             ("Measured (TORICA 25th, Ryukai)", measured_points.clone()),
             (
-                "Simulated, auto CG+steering @ 9.25 m/s",
+                "Simulated, auto CG+steering, distance strategy",
                 best_points.clone(),
             ),
             (
@@ -298,7 +352,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 /// Dip depths of the first test (TORICA 25th, Ryukai), from the sections
 /// above: the reference pair for the systematic-shortfall question.
 const RYUKAI_MEASURED_DIP_M: f64 = 5.76;
-const RYUKAI_CG_ONLY_DIP_M: f64 = 3.61;
+const RYUKAI_CG_ONLY_DIP_M: f64 = 3.37;
 
 /// Second-test mode (`--log-file`): compares one external aligned
 /// measured log against CG-only simulations initialized at that log's
@@ -310,6 +364,7 @@ const RYUKAI_CG_ONLY_DIP_M: f64 = 3.61;
 /// given, so the transient shape is compared at matched conditions.
 /// Results are merged into `<out_dir>/metrics.md` as a marked section
 /// (replaced on re-runs) and the simulated series are written as CSVs.
+#[allow(clippy::too_many_arguments)]
 fn run_second_test(
     log_file: &std::path::Path,
     out_dir: &std::path::Path,
@@ -318,6 +373,7 @@ fn run_second_test(
     exit_pitch_deg: Option<f64>,
     target_speed: Option<f64>,
     also_target_speed: Option<f64>,
+    controller_kind: ControllerKind,
 ) -> Result<(), Box<dyn Error>> {
     let measured = load_measured_csv(log_file)?;
     let measured_points: Vec<SeriesPoint> = measured
@@ -337,7 +393,13 @@ fn run_second_test(
     };
     let primary_target = target_speed.unwrap_or(measured_metrics.steady_speed_mps);
 
-    let primary = run_flight_mode_from(primary_target, FlightMode::CgOnly, exit)?;
+    let primary = run_flight_mode_from_headwind_controller(
+        primary_target,
+        FlightMode::CgOnly,
+        exit,
+        0.0,
+        controller_kind,
+    )?;
     std::fs::create_dir_all(out_dir)?;
     write_sim_csv(&out_dir.join("sim-cg-only-logfile.csv"), &primary)?;
     let mut runs: Vec<(String, FlightRun)> = vec![(
@@ -345,7 +407,13 @@ fn run_second_test(
         primary,
     )];
     if let Some(also) = also_target_speed {
-        let extra = run_flight_mode_from(also, FlightMode::CgOnly, exit)?;
+        let extra = run_flight_mode_from_headwind_controller(
+            also,
+            FlightMode::CgOnly,
+            exit,
+            0.0,
+            controller_kind,
+        )?;
         write_sim_csv(&out_dir.join("sim-cg-only-logfile-alt.csv"), &extra)?;
         runs.push((format!("Simulated, CG-only @ {also:.2} m/s"), extra));
     }
@@ -422,6 +490,143 @@ fn run_second_test(
     Ok(())
 }
 
+/// Custom-exit mode (`--custom-exit`): one CG-only distance-strategy
+/// flight from the exit state given by `--exit-speed` (airspeed, m/s),
+/// `--exit-altitude` (composite-CG altitude, m), `--exit-pitch-deg`
+/// (velocity horizontal) and `--headwind` (uniform headwind, m/s;
+/// initial ground speed = exit airspeed - headwind). Defaults are the
+/// Ryukai exit state in calm air. Writes `sim-cg-only-custom.csv` and
+/// prints the headline figures; no measured data is needed. With
+/// `--hands-off` the flight is uncontrolled instead: pilot position and
+/// tail incidence stay fixed at the exit-speed trim the controlled
+/// revisions start from, and the CSV is `sim-hands-off-custom.csv`.
+struct CustomExitArgs<'a> {
+    out_dir: &'a std::path::Path,
+    exit_speed: Option<f64>,
+    exit_altitude: Option<f64>,
+    exit_pitch_deg: Option<f64>,
+    target_speed: Option<f64>,
+    headwind_mps: f64,
+    controller_kind: ControllerKind,
+    hands_off: bool,
+}
+
+fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
+    let CustomExitArgs {
+        out_dir,
+        exit_speed,
+        exit_altitude,
+        exit_pitch_deg,
+        target_speed,
+        headwind_mps,
+        controller_kind,
+        hands_off,
+    } = args;
+    let exit = ExitState {
+        airspeed_mps: exit_speed.unwrap_or(RYUKAI_EXIT_STATE.airspeed_mps),
+        altitude_m: exit_altitude.unwrap_or(RYUKAI_EXIT_STATE.altitude_m),
+        pitch_rad: exit_pitch_deg.unwrap_or(0.0).to_radians(),
+    };
+    let target = target_speed.unwrap_or(BEST_GLIDE_SPEED_MPS);
+    let mode = if hands_off {
+        FlightMode::HandsOffFromExit
+    } else {
+        match controller_kind {
+            ControllerKind::ElevatorOnly => FlightMode::ElevatorOnly,
+            ControllerKind::Combined => FlightMode::Combined,
+            _ => FlightMode::CgOnly,
+        }
+    };
+    let run = run_flight_mode_from_headwind_controller(
+        target,
+        mode,
+        exit,
+        headwind_mps,
+        controller_kind,
+    )?;
+    std::fs::create_dir_all(out_dir)?;
+    let csv_path = out_dir.join(if hands_off {
+        "sim-hands-off-custom.csv"
+    } else {
+        match controller_kind {
+            ControllerKind::ElevatorOnly => "sim-elevator-only-custom.csv",
+            ControllerKind::Combined => "sim-cg-plus-elevator-custom.csv",
+            _ => "sim-cg-only-custom.csv",
+        }
+    });
+    write_sim_csv(&csv_path, &run)?;
+
+    let samples = &run.samples;
+    let last = samples.last().ok_or("empty flight")?;
+    // True body pitch rate from the flight state; differencing the
+    // quantized pitch output would invent 0.1 deg/s pulses in cruise.
+    let max_pitch_rate_deg_s = samples
+        .iter()
+        .map(|sample| sample.pitch_rate_deg_s.abs())
+        .fold(0.0_f64, f64::max);
+    // Cruise speed oscillation: airspeed std over [15, 35] s.
+    let cruise: Vec<f64> = samples
+        .iter()
+        .filter(|sample| (15.0..=35.0).contains(&sample.t_s))
+        .map(|sample| sample.airspeed_mps)
+        .collect();
+    let cruise_std = if cruise.len() > 1 {
+        let mean = cruise.iter().sum::<f64>() / cruise.len() as f64;
+        (cruise.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / cruise.len() as f64).sqrt()
+    } else {
+        f64::NAN
+    };
+    // Float: time below 1.5 m CG altitude and its mean sink.
+    let float_samples: Vec<_> = samples
+        .iter()
+        .filter(|sample| sample.altitude_m < 1.5)
+        .collect();
+    let float_duration_s = float_samples.len() as f64 * 0.01;
+    let float_sink_mps = if float_samples.is_empty() {
+        f64::NAN
+    } else {
+        float_samples
+            .iter()
+            .map(|sample| sample.sink_mps)
+            .sum::<f64>()
+            / float_samples.len() as f64
+    };
+    if hands_off {
+        println!(
+            "custom exit: airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s (initial ground speed {:.2} m/s), hands-off (pilot and tail fixed at exit trim)",
+            exit.airspeed_mps,
+            exit.altitude_m,
+            exit.pitch_rad.to_degrees(),
+            headwind_mps,
+            exit.airspeed_mps - headwind_mps,
+        );
+    } else {
+        println!(
+            "custom exit: airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s (initial ground speed {:.2} m/s), CG-only, controller {}",
+            exit.airspeed_mps,
+            exit.altitude_m,
+            exit.pitch_rad.to_degrees(),
+            headwind_mps,
+            exit.airspeed_mps - headwind_mps,
+            controller_kind.name(),
+        );
+    }
+    println!("distance (ground): {:.1} m", last.distance_m);
+    match run.contact_time_s {
+        Some(t) => println!("flight time (water contact): {t:.2} s"),
+        None => println!("flight time: no water contact within the time cap"),
+    }
+    println!("max |pitch rate|: {max_pitch_rate_deg_s:.2} deg/s");
+    println!("cruise airspeed std [15, 35] s: {cruise_std:.3} m/s");
+    println!("float (< 1.5 m): {float_duration_s:.2} s, mean sink {float_sink_mps:.3} m/s");
+    println!(
+        "contact state: airspeed {:.2} m/s, alpha {:.2} deg, drag {:.1} N",
+        last.airspeed_mps, last.alpha_deg, last.drag_n
+    );
+    println!("wrote {}", csv_path.display());
+    Ok(())
+}
+
 const RAY_SECTION_START: &str = "<!-- ray-second-test:start -->";
 const RAY_SECTION_END: &str = "<!-- ray-second-test:end -->";
 
@@ -461,7 +666,7 @@ fn ray_section(rows: &[TransientRow], exit: ExitState) -> String {
     section.push_str(
         "\n## Second test: 24th-generation Ray flight, CG-only control\n\n\
          Purpose: the first test (Ryukai, above) left the simulator's CG-only \
-         dip shallower than measured (3.61 m against 5.76 m). This section runs \
+         dip shallower than measured (3.37 m against 5.76 m). This section runs \
          the same CG-only comparison against a second measured flight — the \
          24th-generation aircraft \"Ray\" (2024), from `25th_Analysis/\
          FlightLogs/2024_Ray.xlsx`, extracted by `scripts/extract-ray-log.py` — \
@@ -695,11 +900,11 @@ fn sim_points(run: &FlightRun) -> Vec<SeriesPoint> {
 
 fn write_sim_csv(path: &std::path::Path, run: &FlightRun) -> Result<(), Box<dyn Error>> {
     let mut text = String::from(
-        "t_s,altitude_m,airspeed_mps,pitch_deg,sink_mps,distance_m,pilot_position_m,elevator_deg,rudder_deg\n",
+        "t_s,altitude_m,airspeed_mps,pitch_deg,sink_mps,distance_m,pilot_position_m,elevator_deg,rudder_deg,alpha_deg,drag_n,induced_drag_n,profile_drag_n,pitch_rate_deg_s,pilot_velocity_mps\n",
     );
     for sample in &run.samples {
         text.push_str(&format!(
-            "{:.2},{:.3},{:.3},{:.2},{:.3},{:.1},{:.4},{:.2},{:.2}\n",
+            "{:.2},{:.3},{:.3},{:.2},{:.3},{:.1},{:.4},{:.2},{:.2},{:.3},{:.2},{:.2},{:.2},{:.4},{:.4}\n",
             sample.t_s,
             sample.altitude_m,
             sample.airspeed_mps,
@@ -709,6 +914,12 @@ fn write_sim_csv(path: &std::path::Path, run: &FlightRun) -> Result<(), Box<dyn 
             sample.pilot_position_m,
             sample.elevator_deg,
             sample.rudder_deg,
+            sample.alpha_deg,
+            sample.drag_n,
+            sample.induced_drag_n,
+            sample.profile_drag_n,
+            sample.pitch_rate_deg_s,
+            sample.pilot_velocity_mps,
         ));
     }
     std::fs::write(path, text)?;
@@ -811,7 +1022,8 @@ fn transient_section(rows: &[TransientRow]) -> String {
          position and the tail incidence at the trim solution of the named speed \
          (trim incidence is neutral: the static polar is defined at zero incidence) \
          and make no control update after t = 0. The CG-only run keeps the auto \
-         controller's CG speed-hold PI at 9.25 m/s but fixes the tail at the trim \
+         controller's CG state-feedback law and distance speed schedule but fixes \
+         the tail at the trim \
          incidence and the rudder at neutral, mirroring the real aircraft's \
          weight-shift-only pitch control. Phugoid figures come from the detrended \
          airspeed in [5, 30] s (see `src/metrics.rs`).\n\n",
@@ -961,14 +1173,13 @@ fn transient_section(rows: &[TransientRow]) -> String {
     if !recovering.is_empty() && !auto_recovery {
         section.push_str(&format!(
             "- Dip-and-recovery: the recovery event the auto runs lack appears \
-             without elevator control ({}). Removing the elevator channel \
-             restores the event, so its absence under the full controller is \
-             controller suppression: the elevator attitude hold (and its \
-             guard) irons out a transient the bare dynamics do produce. \
-             Depths and timings differ per configuration (see the table): \
-             the CG-only dip ({}) is shallower than the measured one ({}) \
-             but close in timing, while the hands-off dip at the 10.60 m/s \
-             fixing is deeper ({}).{}\n",
+             only without active pitch control ({}). The bare dynamics do \
+             produce the transient; active control — the elevator attitude \
+             hold in the auto runs, and the CG state-feedback law's smooth \
+             acceleration in the CG-only run — irons it out. Depths and \
+             timings differ per configuration (see the table): the CG-only \
+             dip ({}) against the measured one ({}), and the hands-off dip \
+             at the 10.60 m/s fixing ({}).{}\n",
             recovering.join("; "),
             dip_detail("CG-only"),
             dip_detail("Measured"),
