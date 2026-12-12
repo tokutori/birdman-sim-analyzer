@@ -645,9 +645,13 @@ fn custom_exit_realworld_ideal_reproduces_elevator_only() {
 fn custom_exit_realworld_stage2_runs() {
     // Stage 2 (servo + trim drag + observation errors + estimator
     // + sampling/delay + alpha-free law), deterministic seed 1:
-    // 351.9 m, about 21 m behind the stage-1 baseline (373.3 m),
-    // contact alpha 6.56 deg (margin about 2.0 deg to the stall
-    // break, against about 0.0 deg at stage 1).
+    // 352.2 m, about 21 m behind the stage-1 baseline (373.3 m),
+    // contact alpha 6.51 deg (margin about 2.0 deg to the stall
+    // break, against about 0.0 deg at stage 1). The distance moved
+    // from 351.9 m when the command-delay queue switched from a
+    // floating-point time comparison (which held some commands
+    // 70 ms) to exact integer-tick release at the configured
+    // 60 ms.
     let out_dir = temp_dir("out-realworld-stage2");
     let output = binary()
         .args([
@@ -676,7 +680,7 @@ fn custom_exit_realworld_stage2_runs() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("distance (ground): 351.9 m"),
+        stdout.contains("distance (ground): 352.2 m"),
         "stage2 distance not reproduced: {stdout}"
     );
 }
@@ -752,4 +756,95 @@ fn cli_rejects_silent_misparses() {
             String::from_utf8_lossy(&output.stdout)
         );
     }
+}
+
+#[test]
+fn monte_carlo_inherits_base_tuning_and_lhs_runs() {
+    // --rw-* tuning and --rw-seed must reach the Monte Carlo draws
+    // (they were silently ignored), and the Latin-hypercube option
+    // must run.
+    let out_dir = temp_dir("out-monte-carlo-lhs");
+    let output = binary()
+        .args([
+            "--custom-exit",
+            "--exit-speed",
+            "8.0",
+            "--exit-altitude",
+            "11.0",
+            "--exit-pitch-deg",
+            "-5",
+            "--headwind",
+            "2",
+            "--controller",
+            "elevator-only",
+            "--realworld",
+            "stage3",
+            "--rw-gain-scale",
+            "0.8",
+            "--rw-seed",
+            "42",
+            "--monte-carlo",
+            "3",
+            "--monte-carlo-lhs",
+            "--out-dir",
+        ])
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "monte carlo lhs failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("latin hypercube") && stdout.contains("base gain_scale 0.80"),
+        "monte carlo did not inherit base tuning: {stdout}"
+    );
+    assert!(
+        stdout.contains("seed_base 42"),
+        "monte carlo did not inherit seed: {stdout}"
+    );
+}
+
+#[test]
+fn error_sensitivity_runs() {
+    // One-at-a-time +/-1/2 sigma error sensitivity against the
+    // design-exact benchmark; the table and CSV are produced.
+    let out_dir = temp_dir("out-error-sensitivity");
+    let output = binary()
+        .args([
+            "--custom-exit",
+            "--exit-speed",
+            "8.0",
+            "--exit-altitude",
+            "11.0",
+            "--exit-pitch-deg",
+            "-5",
+            "--headwind",
+            "2",
+            "--controller",
+            "elevator-only",
+            "--error-sensitivity",
+            "--out-dir",
+        ])
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "error sensitivity failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("benchmark (design-exact)")
+            && stdout.contains("tail_incidence")
+            && stdout.contains("profile_drag"),
+        "error sensitivity table missing: {stdout}"
+    );
+    assert!(
+        out_dir.join("error-sensitivity-elevator-only.csv").exists(),
+        "error sensitivity CSV missing"
+    );
 }

@@ -320,10 +320,17 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         )
         .into());
     }
+    // Plant vs controller knowledge: the physics flies the
+    // variations-applied aircraft, but every trim reference the
+    // controller (or the fixed pilot position) is built from comes
+    // from the nominal design aircraft. A controller that knew the
+    // as-built mass/CG/drag trim table would erase exactly the
+    // design/manufacturing error the evaluation is meant to price.
     let rewrite = match &realworld {
         Some(config) => RewriteAircraft::with_variations(&config.variations),
         None => RewriteAircraft::new(),
     };
+    let nominal = RewriteAircraft::new();
     let aircraft = rewrite.aircraft();
     let surfaces = rewrite.surfaces();
     let model = rewrite.model(&surfaces);
@@ -339,7 +346,7 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     // The exit speed sits close to the stall, so its static solution may
     // not exist or may demand a pilot position outside the physical travel;
     // in that case the flight starts from the commanded-speed trim position.
-    let trim = rewrite.trim_at(target_speed_mps);
+    let trim = nominal.trim_at(target_speed_mps);
     // Hands-off fixes the pilot at the target speed's trim position from
     // t = 0; the controlled modes start at the exit speed's trim position
     // (falling back to the target trim when the exit speed has no usable
@@ -350,7 +357,7 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         | FlightMode::CgOnly
         | FlightMode::HandsOffFromExit
         | FlightMode::ElevatorOnly
-        | FlightMode::Combined => rewrite
+        | FlightMode::Combined => nominal
             .try_trim_at(exit.airspeed_mps)
             .map(|exit_trim| exit_trim.pilot_position_m())
             .filter(|position| (-PILOT_TRAVEL_LIMIT_M..=PILOT_TRAVEL_LIMIT_M).contains(position))
@@ -400,7 +407,7 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     let trim_table: Vec<TrimPoint> = [7.2, 7.6, 8.0, 8.6, 9.25, 10.0, 10.6, 11.2]
         .iter()
         .filter_map(|&speed| {
-            rewrite.try_trim_at(speed).map(|t| TrimPoint {
+            nominal.try_trim_at(speed).map(|t| TrimPoint {
                 speed_mps: speed,
                 pilot_position_m: t.pilot_position_m(),
                 pitch_rad: t.theta_rad(),
@@ -486,10 +493,21 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     let mut rw_rng = Rng::new(realworld.map_or(1, |config| config.seed));
     let mut rw_observation = realworld.map(|config| ObservationModel::new(config.observation));
     let mut rw_estimator = Estimator::new();
-    let mut rw_elevator_servo = ServoModel::new(ServoParams::ELEVATOR);
-    let mut rw_rudder_servo = ServoModel::new(ServoParams::RUDDER);
+    let backlash_scale = realworld.map_or(1.0, |config| config.backlash_scale);
+    let mut rw_elevator_servo = ServoModel::new(ServoParams {
+        backlash_rad: ServoParams::ELEVATOR.backlash_rad * backlash_scale,
+        ..ServoParams::ELEVATOR
+    });
+    let mut rw_rudder_servo = ServoModel::new(ServoParams {
+        backlash_rad: ServoParams::RUDDER.backlash_rad * backlash_scale,
+        ..ServoParams::RUDDER
+    });
     let mut rw_gust = GustState::default();
-    let mut rw_command_queue: Vec<(f64, Command)> = Vec::new();
+    // Delayed commands are released by integer tick, not by a
+    // floating-point time comparison: `now + delay <= later_now`
+    // can miss by one ulp and hold a command a whole tick (10 ms)
+    // longer than the configured delay.
+    let mut rw_command_queue: Vec<(u64, Command)> = Vec::new();
     let mut rw_held_command: Option<Command> = None;
     let mut rw_next_sample_s = 0.0;
     let mut rw_effective_headwind_mps = headwind_mps;
@@ -629,11 +647,12 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
                     },
                     config.sample_period_s.max(PHYSICS_DT_SECONDS),
                 );
-                rw_command_queue.push((now_s + config.command_delay_s, command));
+                let delay_ticks = (config.command_delay_s / PHYSICS_DT_SECONDS).round() as u64;
+                rw_command_queue.push((tick + delay_ticks, command));
             }
             while rw_command_queue
                 .first()
-                .is_some_and(|(release_s, _)| *release_s <= now_s)
+                .is_some_and(|(release_tick, _)| *release_tick <= tick)
             {
                 rw_held_command = Some(rw_command_queue.remove(0).1);
             }
@@ -698,6 +717,13 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
                 ),
             }
         };
+        // Tail rigging offset (manufacturing error): the physical
+        // surface sits this far from the servo zero, so it adds to
+        // every applied elevator incidence — including the fixed
+        // trim incidence of the CG-only / hands-off divisions —
+        // and the controller does not know it.
+        let elevator_rad = elevator_rad
+            + realworld.map_or(0.0, |config| config.variations.tail_incidence_offset_rad);
         let pilot_target = PilotPositionTarget::try_new(&aircraft, pilot_position_m)?;
         let intent = mapping.normalized_target(pilot_target)?;
         let input = TailFlightTickInput::new(

@@ -314,50 +314,77 @@ Presets (custom-exit mode; `--rw-seed` sets the noise seed):
   altitude with filtered-derivative sink) with 0.10 s forward
   prediction compensating the loop delay — without prediction
   the flare pitch loop oscillates under estimator lag.
-  Elevator-only: 351.9 m custom / 468.5 m Ryukai exit, about
-  21 m behind stage 1; contact alpha 6.56 / 6.49 deg (margin
+  Elevator-only: 352.2 m custom / 466.7 m Ryukai exit, about
+  21 m behind stage 1; contact alpha 6.51 / 6.97 deg (margin
   about 2.0 deg to the 8.55 deg stall break, against about
   0.0 deg at stage 1 — the loss is flare energy left unused,
-  not stall). Combined: 294.3 / 421.2 m — the CG channel under
+  not stall). Combined: 303.8 / 422.3 m — the CG channel under
   estimator lag and delay loses far more than the elevator
   channel.
 - `stage3` — stage 2 plus environment: wind shear (headwind
   weakening to 55% at the surface, linear in height) and
   Ornstein-Uhlenbeck gusts (horizontal sigma 0.4 m/s, vertical
-  0.25 m/s). Deterministic seed 1: elevator-only 317.4 m custom
+  0.25 m/s). Deterministic seed 1: elevator-only 317.5 m custom
   / 375.5 m Ryukai exit (Ryukai exit is calm, so this is gust
-  loss alone); combined 301.8 / 366.2 m.
+  loss alone); combined 304.7 / 368.2 m.
 
 One-at-a-time sensitivity (`--rw-only <channel>`, stage-1 base,
 elevator-only, custom / Ryukai exit): altitude 350.8 / 469.6 m
 (-22.5 / -17.1 m — the dominant channel, through the sink-rate
 estimate feeding flare damping), IMU 366.3 / 491.7 m, wind
 371.8 / 486.8 m, airspeed 374.9 / 492.5 m, delay+sampling
-375.3 / 488.0 m, alpha-free law alone 373.3 / 486.7 m (identical
+375.4 / 486.7 m, alpha-free law alone 373.3 / 486.7 m (identical
 to stage 1 — the alpha proxy costs nothing). Single-seed noise
 realizations move individual channels by a few metres; the
 altitude dominance is the robust conclusion. The rangefinder and
 its sink-rate estimation are where cost and filtering effort
 belong.
 
-Monte Carlo (`--monte-carlo N`, stage-3 draws: pilot mass
-±3 kg, CG ±0.02 m, induced-drag scale ±10%, altitude bias
-±0.15 m, gyro/attitude/pitot biases, initial wind error
-±0.3 m/s, gust strength 0.5-1.5x, shear fraction 0.4-0.7),
-60 runs each: elevator-only custom exit mean 290.2 m, p50
-281.7 m, p10 184.5 m, p5 148.6 m, min 102.0 m; Ryukai exit mean
-410.0 m, p50 419.8 m, p10 278.9 m, p5 220.6 m. Combined custom
-mean 267.0 m, p5 145.5 m; Ryukai mean 391.1 m, p5 223.3 m.
-Max alpha exceeds the stall break in 1-7 of 60 runs depending on
-division/condition, but the dominant failure is not stall: it is
-flare oscillation and early contact under gusts plus estimator
-lag, collapsing distance in the lower tail. As tuned, the law is
-not yet robust enough for the real aircraft; the margin to
-determine is flare damping under delay, not stall margin.
-Raising the flare speed (`--rw-flare-speed`) and disabling the
-guard release (`--rw-no-guard-release`) did not improve the
-lower tail in sweeps.
+Monte Carlo (`--monte-carlo N`, error draws around the inherited
+base config — preset, `--rw-gain-scale`, `--rw-flare-speed`,
+`--rw-no-guard-release`, `--trim-drag-k` and `--rw-seed` all carry
+into the draws; without an explicit real-world option the base is
+stage 3). The controller's trim table and fixed pilot position are
+always built from the nominal design aircraft, while the plant
+flies the drawn aircraft, so the draws price design /
+manufacturing / measurement error against the design-exact
+benchmark. Error items are truncated-normal (+/-3 sigma) unless
+asymmetric: pilot mass sigma 1.75 kg, CG offset 0.0125 m, tail
+rigging offset 0.4 deg (plant-side elevator incidence offset),
+profile-drag scale mean 1.05 / sigma 5% (as-built drag degrades
+asymmetrically; -1 sigma is the design aircraft), induced-drag
+scale sigma 5%, lift scale sigma 3%, altitude bias sigma 0.075 m,
+pitot bias 0.15 m/s, attitude bias 0.4 deg, gyro bias
+0.0017 rad/s, initial wind error 0.25 m/s, and lognormal scales
+for noise strength, command delay, backlash and gust strength,
+plus shear fraction sigma 0.075. `--monte-carlo-lhs` samples the
+same items by Latin hypercube. Elevator-only custom exit, 60
+runs: mean 285.4 m, p50 285.3 m, p10 129.5 m, p5 107.7 m, min
+79.0 m (LHS: mean 285.8 m, p10 165.5 m, p5 129.2 m, min
+101.2 m). The previous uniform-draw summary (mean 290.2 m, p10
+184.5 m, min 102.0 m) is superseded: the nominal-trim separation
+and the wider, asymmetric error set deepen the lower tail. Max
+alpha exceeds the stall break in 1 of 60 runs; the dominant
+failure remains flare oscillation and early contact under gusts
+plus estimator lag, not stall. As tuned, the law is not yet
+robust enough for the real aircraft; the margin to determine is
+flare damping under delay, not stall margin.
 
+One-at-a-time error sensitivity (`--error-sensitivity`, each item
+at +/-1/2 sigma alone against the design-exact benchmark,
+elevator-only custom exit, benchmark 319.1 m): the largest worst
+losses are profile drag (-41.7 m at +2 sigma), command delay
+(-40.6 m), altitude bias (-38.7 m), lift scale (-36.6 m at
+-2 sigma), CG offset (-33.6 m), tail rigging (-33.5 m) and pitot
+bias (-33.4 m); shear, induced drag, gusts, mass, gyro bias,
+noise, wind error, attitude bias and backlash are all under
+4 m. Several items show a cliff (a ~35 m step between adjacent
+sigma points): single-seed gust realization plus flare
+oscillation onset, so the ranking of the cliff items is
+seed-sensitive while their grouping at the top is the robust
+conclusion. Manufacturing/calibration priority: profile drag
+(surface finish), loop delay, rangefinder bias, lift/stall
+margin, CG placement, tail rigging, pitot zero.
 
 ## Results (2026-12-12, physics rev 296bff4a, distance-strategy controller)
 

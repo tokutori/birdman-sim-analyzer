@@ -54,9 +54,12 @@ impl Estimator {
         let q_alpha = dt_s / (0.005 + dt_s);
         self.pitch_rate_rad_s += q_alpha * (meas.pitch_rate_rad_s - self.pitch_rate_rad_s);
         // Attitude: integrate the (filtered) gyro, correct toward
-        // the measured attitude with a 0.5 s time constant. The
+        // the measured attitude with a 0.05 s time constant. The
         // gyro bias therefore appears as a bounded attitude offset
-        // of about bias * 0.5 s, on top of the attitude bias.
+        // of about bias * 0.05 s, on top of the attitude bias. (A
+        // 0.5 s constant was measured during the error-model
+        // review: it costs about 8 m at stage 2 under the exact
+        // 60 ms command delay, so 0.05 s is the tuned value.)
         let theta = self.theta_rad.get_or_insert(meas.pitch_rad);
         *theta += self.pitch_rate_rad_s * dt_s;
         *theta += dt_s / (0.05 + dt_s) * (meas.pitch_rad - *theta);

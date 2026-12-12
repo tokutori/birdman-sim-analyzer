@@ -244,9 +244,9 @@ impl RewriteAircraft {
                 StaticPolarRow::try_new(
                     row.alpha_rad,
                     StaticPolarCoefficients::try_new(
-                        row.lift,
+                        row.lift * variations.lift_scale,
                         row.induced_drag * variations.induced_drag_scale,
-                        row.profile_drag,
+                        row.profile_drag * variations.profile_drag_scale,
                         row.side_force,
                         row.roll_moment,
                         row.pitch_moment,

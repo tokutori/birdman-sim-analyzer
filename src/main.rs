@@ -17,7 +17,7 @@ use analysis::metrics::{
     FlightMetrics, SeriesPoint, TransientAnalysis, analyze_transient, compute_metrics,
 };
 use control::{ControllerKind, Division, Gains};
-use sim::realworld::{RealWorldConfig, RwChannel};
+use sim::realworld::{ERROR_ITEMS, RealWorldConfig, RwChannel, error_draws};
 use sim::{
     ExitState, FlightMode, FlightRun, RYUKAI_EXIT_STATE, RunSpec, run_flight, run_flight_mode,
     run_flight_mode_from_headwind_controller, run_flight_mode_gains,
@@ -83,7 +83,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut sensors: Option<bool> = None; // Some(true) = realistic
     let mut realworld: Option<RealWorldConfig> = None;
     let mut monte_carlo: Option<usize> = None;
+    let mut monte_carlo_lhs = false;
+    let mut error_sensitivity = false;
     let mut rw_seed: u64 = 1;
+    let mut rw_seed_explicit = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -165,7 +168,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .next()
                     .and_then(|v| v.parse().ok())
                     .ok_or("--rw-seed needs an integer value")?;
+                rw_seed_explicit = true;
             }
+            "--monte-carlo-lhs" => monte_carlo_lhs = true,
+            "--error-sensitivity" => error_sensitivity = true,
             "--monte-carlo" => {
                 let count: usize = iter
                     .next()
@@ -207,6 +213,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     // must not be silently ignored in another.
     if monte_carlo.is_some() && !custom_exit {
         return Err("--monte-carlo requires --custom-exit".into());
+    }
+    if monte_carlo_lhs && monte_carlo.is_none() {
+        return Err("--monte-carlo-lhs requires --monte-carlo".into());
+    }
+    if error_sensitivity && !custom_exit {
+        return Err("--error-sensitivity requires --custom-exit".into());
+    }
+    if error_sensitivity && monte_carlo.is_some() {
+        return Err("--error-sensitivity and --monte-carlo are mutually exclusive".into());
     }
     if realworld.is_some() && !custom_exit {
         return Err("--realworld/--rw-* require --custom-exit".into());
@@ -331,6 +346,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 config
             }),
             monte_carlo,
+            monte_carlo_lhs,
+            error_sensitivity,
+            // Monte Carlo run seeds start here: the explicit
+            // --rw-seed when given, else the historical 1000.
+            mc_seed_base: if rw_seed_explicit { rw_seed } else { 1000 },
         });
     }
     if let Some(log_file) = log_file {
@@ -725,6 +745,9 @@ struct CustomExitArgs<'a> {
     hands_off: bool,
     realworld: Option<RealWorldConfig>,
     monte_carlo: Option<usize>,
+    monte_carlo_lhs: bool,
+    error_sensitivity: bool,
+    mc_seed_base: u64,
 }
 
 fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
@@ -739,6 +762,9 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
         hands_off,
         realworld,
         monte_carlo,
+        monte_carlo_lhs,
+        error_sensitivity,
+        mc_seed_base,
     } = args;
     let exit = ExitState {
         airspeed_mps: exit_speed.unwrap_or(RYUKAI_EXIT_STATE.airspeed_mps),
@@ -756,6 +782,11 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
         }
     };
     if let Some(runs) = monte_carlo {
+        // The base config is inherited whole — preset, gain scale,
+        // flare speed, guard release, trim-drag coefficient — and
+        // only the error items are randomized around it. Without
+        // an explicit real-world option the base is stage 3, as
+        // before.
         return run_monte_carlo(
             target,
             mode,
@@ -763,6 +794,20 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
             headwind_mps,
             controller_kind,
             runs,
+            monte_carlo_lhs,
+            realworld.unwrap_or_else(RealWorldConfig::stage3),
+            mc_seed_base,
+            out_dir,
+        );
+    }
+    if error_sensitivity {
+        return run_error_sensitivity(
+            target,
+            mode,
+            exit,
+            headwind_mps,
+            controller_kind,
+            realworld.unwrap_or_else(RealWorldConfig::stage3),
             out_dir,
         );
     }
@@ -1126,11 +1171,16 @@ fn sim_points(run: &FlightRun) -> Vec<SeriesPoint> {
         .collect()
 }
 
-/// Monte Carlo robustness evaluation: stage-3 real-world config
-/// with per-run draws of sensor biases, aircraft variations and
-/// environment strength (see `RealWorldConfig::monte_carlo_draw`).
-/// Reports mean and lower-percentile distance and the worst
-/// contact-alpha margin; per-run results go to a CSV.
+/// Monte Carlo robustness evaluation: error items (see
+/// `ERROR_ITEMS`) drawn around the inherited base config —
+/// truncated-normal deviates, or Latin-hypercube strata with
+/// `--monte-carlo-lhs`. The controller's trim references stay
+/// nominal (see `run_flight`), so the draws price design /
+/// manufacturing / measurement error against the design-exact
+/// benchmark. Reports mean and lower-percentile distance and the
+/// worst contact-alpha margin; per-run results and deviates go
+/// to a CSV. Non-finite runs are counted and excluded from the
+/// statistics instead of panicking the sort.
 #[allow(clippy::too_many_arguments)]
 fn run_monte_carlo(
     target_speed_mps: f64,
@@ -1139,20 +1189,29 @@ fn run_monte_carlo(
     headwind_mps: f64,
     controller_kind: ControllerKind,
     runs: usize,
+    latin_hypercube: bool,
+    base: RealWorldConfig,
+    seed_base: u64,
     out_dir: &std::path::Path,
 ) -> Result<(), Box<dyn Error>> {
     // Stall break from the single aircraft constant, not a rounded
     // copy: 0.1492176 rad = 8.550 deg.
     let stall_break_deg = aircraft::STALL_ALPHA_RAD.to_degrees();
     let gains = Gains::default().with_cruise_speed(target_speed_mps + Gains::CRUISE_OFFSET_MPS);
+    let draws = error_draws(runs, seed_base, latin_hypercube);
     let mut distances = Vec::new();
     let mut contact_alphas = Vec::new();
     let mut max_alphas = Vec::new();
+    let mut non_finite_runs = 0_usize;
     let mut rows =
-        String::from("run,seed,distance_m,flight_time_s,contact_alpha_deg,max_alpha_deg\n");
-    for run_index in 0..runs {
-        let seed = 1000 + run_index as u64;
-        let config = RealWorldConfig::monte_carlo_draw(seed);
+        String::from("run,seed,distance_m,flight_time_s,contact_alpha_deg,max_alpha_deg");
+    for item in ERROR_ITEMS {
+        rows.push_str(&format!(",z_{}", item.name));
+    }
+    rows.push('\n');
+    for (run_index, zs) in draws.iter().enumerate() {
+        let seed = seed_base + run_index as u64;
+        let config = RealWorldConfig::draw_around(base, seed, zs);
         let run = run_flight(RunSpec {
             target_speed_mps,
             mode,
@@ -1168,11 +1227,15 @@ fn run_monte_carlo(
             .iter()
             .map(|sample| sample.alpha_deg)
             .fold(f64::MIN, f64::max);
-        distances.push(last.distance_m);
-        contact_alphas.push(last.alpha_deg);
-        max_alphas.push(max_alpha);
+        if last.distance_m.is_finite() && last.alpha_deg.is_finite() && max_alpha.is_finite() {
+            distances.push(last.distance_m);
+            contact_alphas.push(last.alpha_deg);
+            max_alphas.push(max_alpha);
+        } else {
+            non_finite_runs += 1;
+        }
         rows.push_str(&format!(
-            "{},{},{:.2},{:.2},{:.3},{:.3}\n",
+            "{},{},{:.2},{:.2},{:.3},{:.3}",
             run_index,
             seed,
             last.distance_m,
@@ -1180,14 +1243,21 @@ fn run_monte_carlo(
             last.alpha_deg,
             max_alpha
         ));
+        for z in zs {
+            rows.push_str(&format!(",{z:.3}"));
+        }
+        rows.push('\n');
     }
     std::fs::create_dir_all(out_dir)?;
     let csv_path = out_dir.join(format!("monte-carlo-{}.csv", controller_kind.name()));
     std::fs::write(&csv_path, rows)?;
+    if distances.is_empty() {
+        return Err("monte carlo: every run was non-finite".into());
+    }
 
     let percentile = |values: &[f64], fraction: f64| {
         let mut sorted = values.to_vec();
-        sorted.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+        sorted.sort_by(f64::total_cmp);
         let index = ((sorted.len() - 1) as f64 * fraction).round() as usize;
         sorted[index]
     };
@@ -1196,13 +1266,23 @@ fn run_monte_carlo(
         (distances.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / distances.len() as f64).sqrt();
     let stall_runs = max_alphas.iter().filter(|a| **a > stall_break_deg).count();
     println!(
-        "monte carlo: {} runs, controller {}, exit airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s",
+        "monte carlo: {} runs{}, controller {}, exit airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s, base gain_scale {:.2}, flare_speed_override {:.2} m/s, guard_release {}, trim_drag_k {:.2}, seed_base {}",
         runs,
+        if latin_hypercube {
+            " (latin hypercube)"
+        } else {
+            ""
+        },
         controller_kind.name(),
         exit.airspeed_mps,
         exit.altitude_m,
         exit.pitch_rad.to_degrees(),
-        headwind_mps
+        headwind_mps,
+        base.gain_scale,
+        base.flare_speed_override_mps,
+        base.alpha_guard_release,
+        base.trim_drag_k_tail,
+        seed_base
     );
     println!(
         "distance: mean {:.1} m, std {:.1} m, p50 {:.1} m, p10 {:.1} m, p5 {:.1} m, min {:.1} m, max {:.1} m",
@@ -1225,6 +1305,104 @@ fn run_monte_carlo(
         "runs with max alpha beyond stall break: {} / {}",
         stall_runs, runs
     );
+    if non_finite_runs > 0 {
+        println!("non-finite runs excluded from statistics: {non_finite_runs} / {runs}");
+    }
+    println!("wrote {}", csv_path.display());
+    Ok(())
+}
+
+/// One-at-a-time error sensitivity: the design-exact benchmark
+/// (base config with every error item nominal) against each item
+/// moved alone to +/-1 sigma and +/-2 sigma, everything else
+/// nominal, same noise seed throughout. Sorted by worst distance
+/// loss so the manufacturing/calibration priorities read off the
+/// top. The profile-drag item is centred at +5%, so its -1 sigma
+/// point is the design-exact aircraft.
+#[allow(clippy::too_many_arguments)]
+fn run_error_sensitivity(
+    target_speed_mps: f64,
+    mode: FlightMode,
+    exit: ExitState,
+    headwind_mps: f64,
+    controller_kind: ControllerKind,
+    base: RealWorldConfig,
+    out_dir: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
+    let stall_break_deg = aircraft::STALL_ALPHA_RAD.to_degrees();
+    let gains = Gains::default().with_cruise_speed(target_speed_mps + Gains::CRUISE_OFFSET_MPS);
+    let fly = |config: RealWorldConfig| -> Result<(f64, f64, f64), Box<dyn Error>> {
+        let run = run_flight(RunSpec {
+            target_speed_mps,
+            mode,
+            exit,
+            gains,
+            headwind_mps,
+            controller_kind,
+            realworld: Some(config),
+        })?;
+        let last = run.samples.last().ok_or("empty flight")?;
+        let max_alpha = run
+            .samples
+            .iter()
+            .map(|sample| sample.alpha_deg)
+            .fold(f64::MIN, f64::max);
+        Ok((last.distance_m, last.alpha_deg, stall_break_deg - max_alpha))
+    };
+    let nominal = base.nominal_errors();
+    let (benchmark_m, benchmark_alpha, benchmark_margin) = fly(nominal)?;
+    println!(
+        "error sensitivity: controller {}, exit airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s",
+        controller_kind.name(),
+        exit.airspeed_mps,
+        exit.altitude_m,
+        exit.pitch_rad.to_degrees(),
+        headwind_mps
+    );
+    println!(
+        "benchmark (design-exact): distance {benchmark_m:.1} m, contact alpha {benchmark_alpha:.2} deg, stall margin (max alpha) {benchmark_margin:.2} deg"
+    );
+    println!(
+        "{:<20} {:<16} {:>22} {:>22} {:>22} {:>22} {:>10}",
+        "item", "1 sigma", "-2 sigma", "-1 sigma", "+1 sigma", "+2 sigma", "worst dm"
+    );
+    let mut table: Vec<(f64, String, String)> = Vec::new();
+    let mut csv =
+        String::from("item,sigma,z,distance_m,delta_m,contact_alpha_deg,stall_margin_deg\n");
+    csv.push_str(&format!(
+        "benchmark,,0,{benchmark_m:.2},0,{benchmark_alpha:.3},{benchmark_margin:.3}\n"
+    ));
+    for item in ERROR_ITEMS {
+        let mut cells = Vec::new();
+        let mut worst_delta = f64::MAX;
+        for z in [-2.0, -1.0, 1.0, 2.0] {
+            let mut config = nominal;
+            item.apply(&mut config, &base, z);
+            let (distance_m, contact_alpha, margin) = fly(config)?;
+            let delta = distance_m - benchmark_m;
+            worst_delta = worst_delta.min(delta);
+            cells.push(format!("{distance_m:.1} ({delta:+.1})"));
+            csv.push_str(&format!(
+                "{},{},{z:+.0},{distance_m:.2},{delta:.2},{contact_alpha:.3},{margin:.3}\n",
+                item.name, item.sigma_label
+            ));
+        }
+        table.push((
+            worst_delta,
+            format!(
+                "{:<20} {:<16} {:>22} {:>22} {:>22} {:>22} {:>10.1}",
+                item.name, item.sigma_label, cells[0], cells[1], cells[2], cells[3], worst_delta
+            ),
+            item.name.to_string(),
+        ));
+    }
+    table.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, line, _) in &table {
+        println!("{line}");
+    }
+    std::fs::create_dir_all(out_dir)?;
+    let csv_path = out_dir.join(format!("error-sensitivity-{}.csv", controller_kind.name()));
+    std::fs::write(&csv_path, csv)?;
     println!("wrote {}", csv_path.display());
     Ok(())
 }
