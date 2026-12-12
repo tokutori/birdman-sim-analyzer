@@ -39,8 +39,8 @@ dependencies = [
 
 [[package]]
 name = "birdman-sim-physics"
-version = "0.2.0"
-source = "git+https://github.com/tokutori/birdman-sim-physics?rev=296bff4a1a31f1d699ca78375c19591d4dadbb93#296bff4a1a31f1d699ca78375c19591d4dadbb93"
+version = "0.3.0"
+source = "git+https://github.com/tokutori/birdman-sim-physics?rev=850f9a1614dc894b771909ec3bda22e4520a464f#850f9a1614dc894b771909ec3bda22e4520a464f"
 dependencies = [
  "libm",
  "polycool",

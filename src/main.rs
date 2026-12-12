@@ -149,9 +149,29 @@ fn fly_ideal(
     })
 }
 
-/// Physics dependency pin (Cargo.toml) recorded with every result
-/// so a number can be traced to the model that produced it.
-const PHYSICS_REV: &str = "296bff4a1a31f1d699ca78375c19591d4dadbb93";
+/// Physics dependency pin recorded with every result so a number
+/// can be traced to the model that produced it. Read from
+/// Cargo.lock at compile time so the record cannot drift from
+/// the dependency actually built.
+fn physics_pin() -> (String, String) {
+    let lock = include_str!("../Cargo.lock");
+    let mut in_physics = false;
+    let (mut version, mut rev) = (String::new(), String::new());
+    for line in lock.lines() {
+        if line == "[[package]]" {
+            in_physics = false;
+        } else if line == "name = \"birdman-sim-physics\"" {
+            in_physics = true;
+        } else if in_physics {
+            if let Some(value) = line.strip_prefix("version = \"") {
+                version = value.trim_end_matches('"').to_string();
+            } else if let Some((_, value)) = line.split_once("#") {
+                rev = value.trim_end_matches('"').to_string();
+            }
+        }
+    }
+    (rev, version)
+}
 
 /// FNV-1a 64-bit hash of a file's bytes, hex. Identifies the exact
 /// measured-data input without copying TORICA data into this repo.
@@ -189,10 +209,12 @@ fn analyzer_commit() -> String {
 /// this is identification only.
 fn provenance(input: Option<&std::path::Path>, seed: Option<u64>) -> String {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let (physics_rev, physics_crate_version) = physics_pin();
     let mut text = format!(
-        "Provenance: analyzer commit {}; physics rev {} (crate 0.2.0, PHYSICS_MODEL_VERSION {}); CLI args: {}",
+        "Provenance: analyzer commit {}; physics rev {} (crate {}, PHYSICS_MODEL_VERSION {}); CLI args: {}",
         analyzer_commit(),
-        PHYSICS_REV,
+        physics_rev,
+        physics_crate_version,
         birdman_sim_physics::PHYSICS_MODEL_VERSION,
         if args.is_empty() {
             "(none)".to_string()

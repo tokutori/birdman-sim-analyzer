@@ -29,7 +29,8 @@ With `--hands-off` and/or `--cg-only` the run adds the configurations of
 the follow-up below (`../results/sim-hands-off-best-glide.csv`,
 `../results/sim-hands-off-trim.csv`, `../results/sim-cg-only.csv`) and appends
 a transient section — dip-and-recovery and phugoid-band oscillation for
-every series, with a data-generated verdict — to `../results/metrics.md`.
+every series, ending with a factual summary generated from the computed
+values (no causal verdict is generated) — to `../results/metrics.md`.
 With both flags it also writes `../results/ryukai-control-modes.png`: the
 measured flight against the three best-glide configurations (auto,
 hands-off, CG-only), the chart form of that follow-up.
@@ -60,7 +61,7 @@ are outputs. Its distance column is a cumulative track length;
 displacement and projection are reported as n/a for such logs,
 never substituted.
 
-## Results (regenerated 2026-12-12, physics rev 296bff4a, distance-strategy controller)
+## Results (regenerated 2026-12-12, physics rev 850f9a16, distance-strategy controller)
 
 Regeneration: `cargo run --release -- --hands-off --cg-only`, then
 the `--log-file` command above for the log-file section. The table

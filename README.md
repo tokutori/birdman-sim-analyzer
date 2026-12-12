@@ -58,17 +58,17 @@ custom exit（対気速度 8.0 m/s、重心高度 11.0 m、ピッチ −5°、
 モンテカルロ 60 回（training seed 集合）である。2026-12-12 の
 外部レビュー修正（センサ取付位置、フレア状態機械、鉛直風推定、
 迎角推定誤差の記録等）後の数値であり、変更理由と新旧は
-docs/realworld-model.md に記録する。算出時点は physics rev `296bff4a`
-（crate 0.2.0、`PHYSICS_MODEL_VERSION` 11）である。
+docs/realworld-model.md に記録する。算出時点は physics rev `850f9a16`
+（crate 0.3.0、`PHYSICS_MODEL_VERSION` 12）である。
 
 | 部門・代表制御則 | 理想 [m] | stage2 [m] | MC60 平均 / p10 [m] |
 |---|---:|---:|---:|
 | 無制御 hands-off | 294.2 | 294.2 | — |
-| 体重移動のみ sf-v5 | 369.1 | 278.4 | 247.2 / 129.5 |
+| 体重移動のみ sf-v5 | 369.1 | 278.4 | 245.8 / 129.5 |
 | 体重移動のみ・人間制約 cg-human-tuned | 296.7 | 248.9 | 239.7 / 115.8 |
 | 昇降舵のみ・理想上限 elevator-ideal-tuned | 373.9 | 210.6 | — |
 | 昇降舵のみ・実機 elevator-autopilot | 348.2 | 345.8 | 307.8 / 175.1 |
-| 併用 combined-separated | 365.7 | 313.2 | 268.7 / 148.3 |
+| 併用 combined-separated | 365.7 | 313.2 | 267.1 / 148.3 |
 
 チューニング履歴や細かい掃引結果は README に追記せず、
 [docs/controllers.md](docs/controllers.md) と

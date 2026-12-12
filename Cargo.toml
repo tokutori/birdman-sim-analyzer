@@ -7,7 +7,7 @@ license = "MIT"
 description = "Evaluation harness for birdman-sim-physics: behaviour inspection and comparison against real aircraft-design tools and measured flight data. Evaluation only; not a blocking gate."
 
 [dependencies]
-birdman-sim-physics = { git = "https://github.com/tokutori/birdman-sim-physics", rev = "296bff4a1a31f1d699ca78375c19591d4dadbb93" }
+birdman-sim-physics = { git = "https://github.com/tokutori/birdman-sim-physics", rev = "850f9a1614dc894b771909ec3bda22e4520a464f", version = "0.3" }
 plotters = "0.3"
 
 [profile.dev]
