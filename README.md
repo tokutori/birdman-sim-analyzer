@@ -101,7 +101,7 @@ policy above; only the chart and the simulated series are outputs.
 ## The automatic controller
 
 The simulated flights are flown by an external automatic controller
-(`src/controller.rs`) through the physics tick's external control mode,
+(`src/control/`) through the physics tick's external control mode,
 using only the channels the real aircraft has:
 
 - **CG movement** (pilot longitudinal position) — the primary pitch/speed
@@ -275,7 +275,7 @@ factor applied to the induced part only).
 
 The elevator divisions above fly on true state with zero delay.
 `--realworld <preset>` inserts the constraint layers of
-`src/realworld.rs` between the physics model and the controller,
+`src/sim/` (actuator, sensor, estimator layers) between the physics model and the controller,
 in four separable layers: aircraft/actuator, observation model,
 state estimator, controller. The physics crate is unchanged.
 Presets (custom-exit mode; `--rw-seed` sets the noise seed):
@@ -483,17 +483,38 @@ Blocked or missing:
 
 ## Layout
 
-- `src/aircraft.rs` — REWRITE aircraft reconstruction from the public API.
-- `src/aircraft_data.rs` — transcribed document values (provenance noted
-  in the file header).
-- `src/controller.rs` — the automatic CG + steering controller.
-- `src/simulate.rs` — flight runner and the `--probe` sign/trim probe.
-- `src/realworld.rs` — real-world constraint layers (actuator,
-  observation, estimator, environment) for the elevator divisions.
-- `src/measured.rs` — measured-log loading and platform-exit alignment.
-- `src/metrics.rs` — shared metric definitions.
-- `src/chart.rs` — overlay chart rendering.
-- `scripts/fetch-torica-data.sh` — data fetch into the external cache.
-- `scripts/extract-ray-log.py` — Ray flight extraction (xlsx in the
-  cache to an aligned CSV in the cache).
+The four orthogonal axes — division (which channels move), control
+law, observation condition, scenario — are separate types/modules
+and meet only in `sim::RunSpec`.
+
+- `src/aircraft/` — REWRITE aircraft reconstruction from the public
+  API (`mod.rs`) and transcribed document values (`data.rs`,
+  provenance noted in the file header). Airframe constants
+  (contact altitude, stall break, pilot travel) live here and are
+  handed to the control layer as `AirframeLimits`.
+- `src/control/` — pure-Rust control layer (no physics-crate
+  dependency; primitive types only, liftable into a `no_std` crate):
+  `common.rs` (input/command types, limits), `cg_only/`
+  (state-feedback revisions sf-v1..sf-v5 and the preserved legacy
+  PI), `elevator_only/` and `combined/` (division entry points
+  owning the channel allocation). `FlightController` is the trait
+  every law implements; `Division` names the channel division.
+- `src/sim/` — flight runner (`mod.rs`, `RunSpec`), actuator layer
+  (`actuator.rs`: servo limits, trim drag), observation model
+  (`sensor.rs`), state estimator (`estimator.rs`), real-world
+  presets/environment (`realworld.rs`), sign probe (`probe.rs`).
+- `src/analysis/` — measured-log loading, shared metric
+  definitions, overlay chart rendering.
+- `src/main.rs` — CLI parsing and scenario dispatch.
+
+CLI axes are orthogonal in `--custom-exit` mode:
+`--division cg-only|elevator-only|combined|hands-off`,
+`--controller <law>` (`state-feedback`, a `sf-*` revision name, or
+`legacy-pi`), and `--sensors ideal|realistic` (ideal observation,
+or the stage-2 sensor-error/estimator preset; `--realworld`
+presets remain for finer control). Incompatible division/law
+combinations are startup errors. The legacy forms
+`--controller elevator-only` and `--controller cg-plus-elevator`
+remain accepted and name the division, as before.
+
 - `results/` — generated outputs of the current comparison.

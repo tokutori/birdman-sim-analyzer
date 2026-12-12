@@ -3,27 +3,25 @@
 //! versioning/pinning policy. Evaluation only; not a blocking gate.
 
 mod aircraft;
-mod aircraft_data;
-mod chart;
-mod controller;
-mod measured;
-mod metrics;
-mod realworld;
-mod simulate;
+mod analysis;
+mod control;
+mod sim;
 
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use chart::{ChartSeries, draw_overlay};
-use controller::{ControllerKind, Gains};
-use measured::{load_measured, load_measured_csv};
-use metrics::{FlightMetrics, SeriesPoint, TransientAnalysis, analyze_transient, compute_metrics};
-use realworld::{RealWorldConfig, RwChannel};
-use simulate::{
-    ExitState, FlightMode, FlightRun, RYUKAI_EXIT_STATE, run_flight_mode,
+use analysis::chart::{ChartSeries, draw_overlay};
+use analysis::measured::{load_measured, load_measured_csv};
+use analysis::metrics::{
+    FlightMetrics, SeriesPoint, TransientAnalysis, analyze_transient, compute_metrics,
+};
+use control::{ControllerKind, Division, Gains};
+use sim::realworld::{RealWorldConfig, RwChannel};
+use sim::{
+    ExitState, FlightMode, FlightRun, RYUKAI_EXIT_STATE, RunSpec, run_flight, run_flight_mode,
     run_flight_mode_from_headwind_controller, run_flight_mode_gains,
-    run_flight_mode_gains_controller, run_flight_realworld,
+    run_flight_mode_gains_controller,
 };
 
 /// Commanded airspeed of the best-glide run (m/s): the rebuilt aircraft's
@@ -65,7 +63,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         if args.len() != 1 {
             return Err("--probe takes no other arguments".into());
         }
-        return simulate::probe_signs();
+        return sim::probe_signs();
     }
     let mut data_dir: Option<PathBuf> = std::env::var_os("TORICA_DATA_DIR").map(PathBuf::from);
     let mut out_dir = PathBuf::from("results");
@@ -81,6 +79,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut custom_exit = false;
     let mut controller_kind = ControllerKind::default();
     let mut controller_explicit = false;
+    let mut division: Option<Division> = None;
+    let mut sensors: Option<bool> = None; // Some(true) = realistic
     let mut realworld: Option<RealWorldConfig> = None;
     let mut monte_carlo: Option<usize> = None;
     let mut rw_seed: u64 = 1;
@@ -130,6 +130,22 @@ fn run() -> Result<(), Box<dyn Error>> {
                 controller_kind = ControllerKind::parse(value).ok_or_else(|| {
                     format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, or cg-plus-elevator)")
                 })?;
+            }
+            "--division" => {
+                let value = iter.next().ok_or("--division needs a value")?;
+                division = Some(Division::parse(value).ok_or_else(|| {
+                    format!("unknown division: {value} (cg-only, elevator-only, combined, hands-off, or auto)")
+                })?);
+            }
+            "--sensors" => {
+                let value = iter.next().ok_or("--sensors needs a value")?;
+                sensors = Some(match value.as_str() {
+                    "ideal" => false,
+                    "realistic" => true,
+                    _ => {
+                        return Err(format!("unknown sensors: {value} (ideal or realistic)").into());
+                    }
+                });
             }
             "--realworld" => {
                 let value = iter.next().ok_or("--realworld needs a value")?;
@@ -227,6 +243,78 @@ fn run() -> Result<(), Box<dyn Error>> {
             controller_kind.name()
         )
         .into());
+    }
+    // Orthogonal axes: --division (which channels move),
+    // --controller (which law), --sensors (observation condition).
+    // The legacy --controller elevator-only / cg-plus-elevator
+    // forms remain accepted and name the division, as before.
+    if division.is_some() && !custom_exit {
+        return Err("--division requires --custom-exit".into());
+    }
+    if sensors.is_some() && !custom_exit {
+        return Err("--sensors requires --custom-exit".into());
+    }
+    if let Some(realistic) = sensors {
+        if realworld.is_some() {
+            return Err("--sensors and --realworld/--rw-* are mutually exclusive".into());
+        }
+        realworld = Some(if realistic {
+            RealWorldConfig::stage2()
+        } else {
+            RealWorldConfig::ideal()
+        });
+    }
+    if let Some(division) = division {
+        match division {
+            Division::HandsOff => {
+                if controller_explicit {
+                    return Err(
+                        "--division hands-off and --controller are mutually exclusive".into(),
+                    );
+                }
+                hands_off = true;
+            }
+            Division::ElevatorOnly | Division::Combined => {
+                // The divisions fly the current state-feedback law;
+                // a named CG revision or the legacy PI does not
+                // combine with them.
+                if controller_explicit
+                    && !matches!(
+                        controller_kind,
+                        ControllerKind::StateFeedback(
+                            crate::control::StateFeedbackRevision::V5TransientSmoothing
+                        ) | ControllerKind::ElevatorOnly
+                            | ControllerKind::Combined
+                    )
+                {
+                    return Err(format!(
+                        "--controller {} does not combine with --division {} (the division flies the current state-feedback law)",
+                        controller_kind.name(),
+                        division.name()
+                    )
+                    .into());
+                }
+                controller_kind = match division {
+                    Division::ElevatorOnly => ControllerKind::ElevatorOnly,
+                    _ => ControllerKind::Combined,
+                };
+            }
+            Division::CgOnly => {
+                if controller_kind.division() != Division::CgOnly {
+                    return Err(format!(
+                        "--controller {} does not combine with --division cg-only",
+                        controller_kind.name()
+                    )
+                    .into());
+                }
+            }
+            Division::Auto => {
+                return Err(
+                    "--division auto is the comparison mode; it does not apply to --custom-exit"
+                        .into(),
+                );
+            }
+        }
     }
     if custom_exit {
         return run_custom_exit(CustomExitArgs {
@@ -679,15 +767,15 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
         );
     }
     let gains = Gains::default().with_cruise_speed(target + Gains::CRUISE_OFFSET_MPS);
-    let run = run_flight_realworld(
-        target,
+    let run = run_flight(RunSpec {
+        target_speed_mps: target,
         mode,
         exit,
         gains,
         headwind_mps,
         controller_kind,
         realworld,
-    )?;
+    })?;
     std::fs::create_dir_all(out_dir)?;
     let csv_path = out_dir.join(if hands_off {
         "sim-hands-off-custom.csv"
@@ -1065,15 +1153,15 @@ fn run_monte_carlo(
     for run_index in 0..runs {
         let seed = 1000 + run_index as u64;
         let config = RealWorldConfig::monte_carlo_draw(seed);
-        let run = run_flight_realworld(
+        let run = run_flight(RunSpec {
             target_speed_mps,
             mode,
             exit,
             gains,
             headwind_mps,
             controller_kind,
-            Some(config),
-        )?;
+            realworld: Some(config),
+        })?;
         let last = run.samples.last().ok_or("empty flight")?;
         let max_alpha = run
             .samples
