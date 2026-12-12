@@ -36,9 +36,9 @@
 - 実測との距離比較は定義を揃える必要がある。実測 GPS の累積航跡長
   468.85 m と始終点間の変位 428.05 m は 40.80 m 異なる。
 
-![各部門最良・理想観測](docs/figures/best-per-division-ideal.png)
+![各部門最良・理想観測](docs/figures/best-per-division-ideal.svg)
 
-![実機条件の部門別要約](docs/figures/cg-vs-elevator-realworld-summary.png)
+![実機条件の部門別要約](docs/figures/cg-vs-elevator-realworld-summary.svg)
 
 ## 代表ベンチマーク
 
