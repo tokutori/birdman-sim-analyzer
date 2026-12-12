@@ -249,7 +249,7 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     // Interface/actuator layer state: sensor model, servos, gust
     // process, delayed command queue.
     let mut rng = Rng::new(conditions.seed);
-    let mut observation_model = ObservationModel::new(conditions.observation);
+    let mut observation_model = ObservationModel::new(conditions.observation, conditions.seed);
     let mut elevator_servo = ServoModel::new(ServoParams {
         backlash_rad: ServoParams::ELEVATOR.backlash_rad * conditions.backlash_scale,
         ..ServoParams::ELEVATOR

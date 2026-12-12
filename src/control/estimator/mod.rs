@@ -66,6 +66,11 @@ impl EstimatorKind {
 /// estimate passed through.
 pub struct Estimator {
     kind: EstimatorKind,
+    /// Vertical-fusion rangefinder residual gain into the rate
+    /// state (alpha-beta BETA). Lower values trust the
+    /// accelerometer more and keep flare-band rangefinder noise
+    /// (doubled below 2.5 m) out of the sink estimate.
+    fusion_beta: f64,
     theta_rad: Option<f64>,
     pitch_rate_rad_s: f64,
     airspeed_mps: Option<f64>,
@@ -88,6 +93,7 @@ impl Estimator {
     pub fn with_kind(kind: EstimatorKind) -> Self {
         Self {
             kind,
+            fusion_beta: 0.012,
             theta_rad: None,
             pitch_rate_rad_s: 0.0,
             airspeed_mps: None,
@@ -169,10 +175,9 @@ impl Estimator {
                 // accel noise 0.15 m/s² at 100 Hz, softened so
                 // flare-band spikes cannot kick the sink estimate.
                 const ALPHA: f64 = 0.10;
-                const BETA: f64 = 0.012;
                 let residual = (meas.altitude_m - *altitude).clamp(-0.30, 0.30);
                 *altitude += ALPHA * residual;
-                self.fusion_rate_mps += BETA / dt_s * residual;
+                self.fusion_rate_mps += self.fusion_beta / dt_s * residual;
                 (*altitude, self.fusion_rate_mps)
             }
         };
@@ -252,10 +257,17 @@ pub struct EstimatingController<L> {
 }
 
 impl<L> EstimatingController<L> {
-    pub fn new(law: L, estimator_kind: EstimatorKind, sample_period_s: f64) -> Self {
+    pub fn with_fusion_beta(
+        law: L,
+        estimator_kind: EstimatorKind,
+        sample_period_s: f64,
+        fusion_beta: f64,
+    ) -> Self {
+        let mut estimator = Estimator::with_kind(estimator_kind);
+        estimator.fusion_beta = fusion_beta;
         Self {
             law,
-            estimator: Estimator::with_kind(estimator_kind),
+            estimator,
             sample_period_s,
             until_sample_s: 0.0,
         }
@@ -318,8 +330,12 @@ mod tests {
     #[test]
     fn sampled_law_updates_at_its_period() {
         // 50 Hz law on 100 Hz frames: update, hold, update, ...
-        let mut controller =
-            EstimatingController::new(CountingLaw { updates: 0 }, EstimatorKind::Legacy, 0.02);
+        let mut controller = EstimatingController::with_fusion_beta(
+            CountingLaw { updates: 0 },
+            EstimatorKind::Legacy,
+            0.02,
+            0.012,
+        );
         let observation = Observation::Sensors(frame());
         let issued: Vec<bool> = (0..6)
             .map(|_| controller.step(&observation, 0.01).is_some())

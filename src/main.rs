@@ -246,7 +246,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let value = iter.next().ok_or("--controller needs a value")?;
                 controller_explicit = true;
                 controller_kind = ControllerKind::parse(value).ok_or_else(|| {
-                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, cg-plus-elevator, elevator-autopilot, elevator-ideal-tuned, cg-human, or combined-separated)")
+                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, cg-plus-elevator, elevator-autopilot, elevator-ideal-tuned, cg-human, cg-human-tuned, or combined-separated)")
                 })?;
             }
             "--division" => {

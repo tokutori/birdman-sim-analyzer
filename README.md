@@ -289,10 +289,16 @@ exit, ideal / stage2 / stage3):
   theta bias hides from the alpha proxy; the alpha-proxy guard
   has no flare release (robust flare: lower tail before mean).
   It defaults to the vertical-acceleration fusion estimator
-  (`--estimator vertical`; see below). Ideal 363.4 / 479.3 m,
-  stage2 348.1 / 462.3 m, stage3 314.9 / 365.4 m. Monte Carlo
-  (60 runs, stage-3 draws): custom mean 303.3 m, p50 310.6,
-  p10 157.4, p5 121.3, min 86.4, stall-break exceedance 4/60 —
+  (`--estimator vertical`; see below). Ideal 363.3 m,
+  stage2 348.4 m, stage3 314.8 m (custom exit; Ryukai exit
+  479.3 / 462.3 / 365.4 m before the 2026-12-12 review fixes).
+  The flare sink term ramps in over the 0.5 m above the flare
+  start and its gain is 0.16 rad per m/s (swept: lower gains
+  calm the flare pitch-rate limit cycle and cut stall
+  exceedance, at some Monte Carlo mean cost; estimator BETA
+  and speed-derivative damping sweeps did not help). Monte Carlo
+  (60 runs, stage-3 draws): custom mean 297.5 m, p50 299.9,
+  p10 155.5, p5 121.4, min 86.4, stall-break exceedance 2/60 —
   against the allocated law's 285.4 / 285.3 / 129.5 / 107.7 /
   79.0 / 1. Ryukai mean 399.6, p10 212.8, p5 157.0 (allocated:
   396.0 / 202.1 / 156.7). Error sensitivity (custom, design-exact
@@ -323,6 +329,11 @@ exit, ideal / stage2 / stage3):
   movement (0.05 m/s) recovers part of it (288.4 / 422.8 m
   ideal), faster movement loses more — guidance for the pilot
   is small, slow shifts, started early.
+- `cg-human-tuned` (CG-only, human pilot, delay-retuned): the
+  same pilot model with the inner gains scaled to 0.4, a 0.01 m
+  position deadband and 0.05 m/s body movement. Ideal custom
+  297.2 m — the low-gain, slow-shift form recovers about 21 m
+  of the direct sf-v5 pilot model's PIO loss.
 - `combined-separated` (combined, fully separated roles): CG
   flies the sf-v5 trim/speed law; the elevator is only a
   high-pass pitch-rate damper (gain 0.6 rad per rad/s, 1.0 s

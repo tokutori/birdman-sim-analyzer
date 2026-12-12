@@ -150,18 +150,20 @@ pub struct ObservationModel {
     /// adding the channel does not shift the established noise
     /// sequence of the other channels (existing stage-2/3 results
     /// reproduce bit-identically under the legacy estimator).
+    /// Seeded from the run seed, so Monte Carlo trials do not all
+    /// share one accelerometer noise realization.
     accel_rng: Rng,
 }
 
 impl ObservationModel {
-    pub fn new(params: ObservationParams) -> Self {
+    pub fn new(params: ObservationParams, seed: u64) -> Self {
         Self {
             params,
             lagged_airspeed_mps: None,
             held_altitude_m: None,
             wind_delay_line: Vec::new(),
             wind_estimate_mps: None,
-            accel_rng: Rng::new(0x0ACC_E1E5),
+            accel_rng: Rng::new(seed ^ 0x0ACC_E1E5),
         }
     }
 

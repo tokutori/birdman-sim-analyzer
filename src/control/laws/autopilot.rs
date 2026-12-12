@@ -94,13 +94,18 @@ pub struct AutopilotParams {
     pub speed_floor_mps: f64,
     /// Pitch-command reduction per m/s below the speed floor.
     pub speed_floor_gain_rad_per_mps: f64,
+    /// Outer-loop speed-derivative damping: pitch command change
+    /// per m/s² of filtered airspeed rate (rad per m/s²).
+    /// Accelerating pitches the command up, so the launch dive
+    /// stops at the commanded speed instead of overshooting it.
+    pub speed_derivative_pitch_gain_rad_per_mps2: f64,
 }
 
 impl Default for AutopilotParams {
     fn default() -> Self {
         Self {
             speed_pitch_gain_rad_per_mps: 0.025,
-            sink_pitch_gain_rad_per_mps: 0.20,
+            sink_pitch_gain_rad_per_mps: 0.16,
             pitch_command_tau_s: 0.25,
             pitch_gain: 0.70,
             pitch_rate_gain: 0.75,
@@ -115,6 +120,7 @@ impl Default for AutopilotParams {
             alpha_guard_release_band_m: 0.0,
             speed_floor_mps: 8.2,
             speed_floor_gain_rad_per_mps: 0.06,
+            speed_derivative_pitch_gain_rad_per_mps2: 0.0,
         }
     }
 }
@@ -137,6 +143,7 @@ impl AutopilotParams {
             "ap-guard-release" => self.alpha_guard_release_band_m = value,
             "ap-vfloor" => self.speed_floor_mps = value,
             "ap-vfloor-gain" => self.speed_floor_gain_rad_per_mps = value,
+            "ap-kdv" => self.speed_derivative_pitch_gain_rad_per_mps2 = value,
             _ => return false,
         }
         true
@@ -162,6 +169,14 @@ pub struct ElevatorAutopilot {
     trim_integral_rad: f64,
     /// Previous elevator command, for the slew limit.
     previous_elevator_rad: f64,
+    /// Previous airspeed and its filtered rate, for the outer
+    /// loop's speed-derivative damping.
+    previous_airspeed_mps: Option<f64>,
+    airspeed_rate_mps2: f64,
+    /// Whether the previous elevator output sat at a limit, for
+    /// trim-integral anti-windup against output saturation.
+    elevator_saturated_high: bool,
+    elevator_saturated_low: bool,
 }
 
 impl ElevatorAutopilot {
@@ -184,6 +199,10 @@ impl ElevatorAutopilot {
             flare_entry_sink_mps: None,
             trim_integral_rad: 0.0,
             previous_elevator_rad: 0.0,
+            previous_airspeed_mps: None,
+            airspeed_rate_mps2: 0.0,
+            elevator_saturated_high: false,
+            elevator_saturated_low: false,
         }
     }
 
@@ -228,13 +247,22 @@ impl ControlLaw for ElevatorAutopilot {
         let (trim_pilot_position_m, trim_pitch_rad, _trim_alpha_rad) =
             trim_at(&self.trim_table, commanded_speed);
         let speed_error = commanded_speed - input.airspeed_mps;
+        // Filtered airspeed rate for derivative damping (0.3 s
+        // low-pass: pitot noise must not reach the pitch command).
+        if let Some(previous) = self.previous_airspeed_mps {
+            let raw_rate = (input.airspeed_mps - previous) / dt_s;
+            let alpha = dt_s / (0.3 + dt_s);
+            self.airspeed_rate_mps2 += alpha * (raw_rate - self.airspeed_rate_mps2);
+        }
+        self.previous_airspeed_mps = Some(input.airspeed_mps);
 
         // Outer loop: speed (and flare sink) errors to a pitch
         // command. Too slow pitches down; sinking faster than
         // the exponential flare command pitches up.
         let in_flare = input.altitude_m < self.params.flare_start_altitude_m + 0.5;
-        let mut pitch_command_raw =
-            trim_pitch_rad - self.params.speed_pitch_gain_rad_per_mps * speed_error;
+        let mut pitch_command_raw = trim_pitch_rad
+            - self.params.speed_pitch_gain_rad_per_mps * speed_error
+            + self.params.speed_derivative_pitch_gain_rad_per_mps2 * self.airspeed_rate_mps2;
         if in_flare {
             let mut sink_command_mps = (self.params.flare_sink_rate_gain_per_s
                 * (input.altitude_m - self.params.flare_floor_altitude_m))
@@ -243,8 +271,17 @@ impl ControlLaw for ElevatorAutopilot {
                 .flare_entry_sink_mps
                 .get_or_insert(input.sink_mps.max(0.0));
             sink_command_mps = sink_command_mps.min(entry_sink_mps);
-            pitch_command_raw +=
-                self.params.sink_pitch_gain_rad_per_mps * (input.sink_mps - sink_command_mps);
+            // Ramp the sink term in over the 0.5 m above the flare
+            // start altitude instead of switching it on at the
+            // band edge: a step in the pitch command at entry,
+            // where the rangefinder noise also doubles, excites
+            // the flare limit cycle.
+            let entry = ((self.params.flare_start_altitude_m + 0.5 - input.altitude_m) / 0.5)
+                .clamp(0.0, 1.0);
+            let entry_weight = entry * entry * (3.0 - 2.0 * entry);
+            pitch_command_raw += entry_weight
+                * self.params.sink_pitch_gain_rad_per_mps
+                * (input.sink_mps - sink_command_mps);
         }
         // Speed-floor protection (cruise band): a theta bias can
         // hide a stall from both the attitude loop and the alpha
@@ -272,8 +309,16 @@ impl ControlLaw for ElevatorAutopilot {
                 self.params.trim_integral_limit_rad,
             );
             // Anti-windup: accept the step only if it does not
-            // push further into the clamp.
-            if clamped == candidate || (candidate - clamped).signum() != speed_error.signum() {
+            // push further into the integral clamp, and not while
+            // the final elevator output is saturated in the
+            // direction the integral would push it (the integral
+            // adds directly to elevator incidence, so a positive
+            // speed error winds it toward the high limit).
+            let output_saturated = (self.elevator_saturated_high && speed_error > 0.0)
+                || (self.elevator_saturated_low && speed_error < 0.0);
+            if !output_saturated
+                && (clamped == candidate || (candidate - clamped).signum() != speed_error.signum())
+            {
                 self.trim_integral_rad = clamped;
             }
         }
@@ -299,6 +344,8 @@ impl ControlLaw for ElevatorAutopilot {
             alpha_proxy_rad(input),
             guard_threshold,
         ));
+        self.elevator_saturated_high = elevator_rad >= ELEVATOR_LIMIT_RAD;
+        self.elevator_saturated_low = elevator_rad <= -ELEVATOR_LIMIT_RAD;
         elevator_rad = elevator_rad.clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD);
         // ActuatorCommand slew limit.
         let max_step = self.params.command_slew_rad_s * dt_s;
@@ -306,10 +353,12 @@ impl ControlLaw for ElevatorAutopilot {
             + (elevator_rad - self.previous_elevator_rad).clamp(-max_step, max_step);
         self.previous_elevator_rad = elevator_rad;
 
-        ActuatorCommand::all(
-            self.fixed_pilot_position_m,
-            elevator_rad,
-            rudder_heading_hold(input, self.launch_heading_rad),
-        )
+        // No demand on the CG channel: this law does not move
+        // the pilot, and the runner holds the fixed position.
+        ActuatorCommand {
+            pilot_position_m: None,
+            elevator_rad: Some(elevator_rad),
+            rudder_rad: Some(rudder_heading_hold(input, self.launch_heading_rad)),
+        }
     }
 }

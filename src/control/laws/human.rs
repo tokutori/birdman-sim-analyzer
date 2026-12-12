@@ -40,6 +40,10 @@ pub struct HumanParams {
     pub position_step_m: f64,
     /// Pilot-position command rate limit (m/s).
     pub position_rate_mps: f64,
+    /// Deadband (m): the commanded position only moves when the
+    /// law's target differs from it by more than this, so small
+    /// corrections are not chased through the reaction delay.
+    pub deadband_m: f64,
 }
 
 impl Default for HumanParams {
@@ -51,6 +55,7 @@ impl Default for HumanParams {
             airspeed_step_mps: 0.5,
             position_step_m: 0.02,
             position_rate_mps: 0.10,
+            deadband_m: 0.0,
         }
     }
 }
@@ -65,6 +70,7 @@ impl HumanParams {
             "human-speed-step" => self.airspeed_step_mps = value,
             "human-step" => self.position_step_m = value,
             "human-rate" => self.position_rate_mps = value,
+            "human-deadband" => self.deadband_m = value,
             _ => return false,
         }
         true
@@ -135,8 +141,10 @@ impl ControlLaw for HumanCgController {
             self.params.position_step_m,
         );
         let position = self.commanded_position_m.get_or_insert(target);
-        let max_step = self.params.position_rate_mps * dt_s;
-        *position += (target - *position).clamp(-max_step, max_step);
+        if (target - *position).abs() > self.params.deadband_m {
+            let max_step = self.params.position_rate_mps * dt_s;
+            *position += (target - *position).clamp(-max_step, max_step);
+        }
         ActuatorCommand {
             pilot_position_m: Some(*position),
             elevator_rad: command.elevator_rad,

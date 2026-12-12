@@ -59,6 +59,11 @@ pub enum ControllerKind {
     /// decision refresh, perception quantization, stepped
     /// movement).
     CgHuman,
+    /// Human-constrained CG law retuned for the delay: the inner
+    /// state-feedback gains are scaled down and a position
+    /// deadband is added, so the pilot model no longer excites
+    /// pilot-induced oscillation the way sf-v5 direct does.
+    CgHumanTuned,
     /// Fully separated combined law: CG trim/speed, elevator
     /// high-pass pitch-rate damper plus stall guard, no steady
     /// elevator trim.
@@ -82,6 +87,7 @@ impl ControllerKind {
             "elevator-autopilot" => Some(Self::ElevatorAutopilot),
             "elevator-ideal-tuned" => Some(Self::ElevatorIdealTuned),
             "cg-human" => Some(Self::CgHuman),
+            "cg-human-tuned" => Some(Self::CgHumanTuned),
             "combined-separated" => Some(Self::CombinedSeparated),
             "hands-off" | "noop" => Some(Self::NoOp),
             _ => StateFeedbackRevision::parse(value).map(Self::StateFeedback),
@@ -98,6 +104,7 @@ impl ControllerKind {
             Self::ElevatorAutopilot => "elevator-autopilot",
             Self::ElevatorIdealTuned => "elevator-ideal-tuned",
             Self::CgHuman => "cg-human",
+            Self::CgHumanTuned => "cg-human-tuned",
             Self::CombinedSeparated => "combined-separated",
             Self::NoOp => "hands-off",
         }
@@ -108,7 +115,9 @@ impl ControllerKind {
     /// restriction: `--division` overrides it for any law.
     pub const fn home_mask(self) -> ActuatorMask {
         match self {
-            Self::StateFeedback(_) | Self::LegacyPi | Self::CgHuman => ActuatorMask::CG_ONLY,
+            Self::StateFeedback(_) | Self::LegacyPi | Self::CgHuman | Self::CgHumanTuned => {
+                ActuatorMask::CG_ONLY
+            }
             Self::ElevatorOnly | Self::ElevatorAutopilot | Self::ElevatorIdealTuned => {
                 ActuatorMask::ELEVATOR_ONLY
             }
@@ -212,12 +221,16 @@ pub const TUNE_KEYS: &[&str] = &[
     "ap-guard-release",
     "ap-vfloor",
     "ap-vfloor-gain",
+    "ap-kdv",
+    "est-beta",
     "human-delay",
     "human-decision",
     "human-alt-step",
     "human-speed-step",
     "human-step",
     "human-rate",
+    "human-deadband",
+    "human-gain-scale",
     "sep-kq",
     "sep-hp-tau",
 ];
@@ -283,22 +296,29 @@ pub struct BuildSpec<'a> {
 pub fn build_controller(spec: &BuildSpec<'_>) -> Box<dyn FlightController> {
     let info = nominal_info(spec.target_speed_mps, spec.exit);
     let law = build_law(spec, &info);
+    let fusion_beta = spec
+        .tune
+        .iter()
+        .find(|(key, _)| key == "est-beta")
+        .map_or(0.012, |(_, value)| *value);
     match spec.observation {
-        ObservationSpec::RealisticSensors => Box::new(EstimatingController::new(
+        ObservationSpec::RealisticSensors => Box::new(EstimatingController::with_fusion_beta(
             law,
             spec.options
                 .estimator_kind
                 .unwrap_or_else(|| spec.kind.default_estimator()),
             spec.options.sample_period_s.unwrap_or(0.02),
+            fusion_beta,
         )),
         ObservationSpec::Ideal => match spec.options.sample_period_s {
             // Sampled law under true state (the delay channel).
-            Some(period) => Box::new(EstimatingController::new(
+            Some(period) => Box::new(EstimatingController::with_fusion_beta(
                 law,
                 spec.options
                     .estimator_kind
                     .unwrap_or_else(|| spec.kind.default_estimator()),
                 period,
+                fusion_beta,
             )),
             None => Box::new(DirectController::new(law)),
         },
@@ -410,18 +430,34 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
                 .with_limits(info.limits),
             )
         }
-        ControllerKind::CgHuman => {
+        ControllerKind::CgHuman | ControllerKind::CgHumanTuned => {
+            let tuned = spec.kind == ControllerKind::CgHumanTuned;
             let mut params = HumanParams::default();
+            if tuned {
+                params.deadband_m = 0.01;
+                // Slow body movement is the effective human
+                // guidance: 0.05 m/s recovers most of the PIO loss
+                // (custom exit 297.2 m against 276.2 m for the
+                // direct sf-v5 pilot model); faster movement
+                // re-excites it through the reaction delay.
+                params.position_rate_mps = 0.05;
+            }
+            let mut gain_scale = if tuned { 0.4 } else { 1.0 };
             for (key, value) in spec.tune {
                 params.apply_tune(key, *value);
+                if key == "human-gain-scale" {
+                    gain_scale = *value;
+                }
             }
+            let mut gains = tune_sf_gains(sf_gains(current));
+            gains.feedback.cg_proportional_m_per_mps *= gain_scale;
+            gains.feedback.cg_derivative_m_per_mps2 *= gain_scale;
+            gains.feedback.cg_pitch_rate_m_per_rad_s *= gain_scale;
+            gains.feedback.cg_pitch_m_per_rad *= gain_scale;
+            gains.feedback.sink_damping_m_per_mps *= gain_scale;
             Box::new(HumanCgController::new(
-                AutoController::with_gains(
-                    info.trim_table.clone(),
-                    info.launch_heading_rad,
-                    tune_sf_gains(sf_gains(current)),
-                )
-                .with_limits(info.limits),
+                AutoController::with_gains(info.trim_table.clone(), info.launch_heading_rad, gains)
+                    .with_limits(info.limits),
                 params,
             ))
         }
@@ -430,18 +466,15 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
             for (key, value) in spec.tune {
                 params.apply_tune(key, *value);
             }
-            Box::new(
-                CombinedSeparatedController::new(
-                    AutoController::with_gains(
-                        info.trim_table.clone(),
-                        info.launch_heading_rad,
-                        tune_sf_gains(sf_gains(current)),
-                    )
-                    .with_limits(info.limits),
-                    params,
+            Box::new(CombinedSeparatedController::new(
+                AutoController::with_gains(
+                    info.trim_table.clone(),
+                    info.launch_heading_rad,
+                    tune_sf_gains(sf_gains(current)),
                 )
                 .with_limits(info.limits),
-            )
+                params,
+            ))
         }
         ControllerKind::NoOp => Box::new(NoOpLaw),
     }

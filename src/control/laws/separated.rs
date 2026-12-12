@@ -16,8 +16,8 @@
 use crate::control::ControlLaw;
 use crate::control::laws::state_feedback::AutoController;
 use crate::control::{
-    ALPHA_GUARD_RAD, ActuatorCommand, AirframeLimits, ELEVATOR_LIMIT_RAD, EstimatedState,
-    alpha_guard_floor_rad, alpha_proxy_rad,
+    ALPHA_GUARD_RAD, ActuatorCommand, ELEVATOR_LIMIT_RAD, EstimatedState, alpha_guard_floor_rad,
+    alpha_proxy_rad,
 };
 
 /// Separated-combined parameters.
@@ -62,7 +62,6 @@ impl SeparatedParams {
 pub struct CombinedSeparatedController {
     cg_law: AutoController,
     params: SeparatedParams,
-    limits: AirframeLimits,
     /// Low-passed pitch rate: the slow component the CG owns.
     slow_pitch_rate_rad_s: f64,
 }
@@ -72,14 +71,8 @@ impl CombinedSeparatedController {
         Self {
             cg_law,
             params,
-            limits: AirframeLimits::default(),
             slow_pitch_rate_rad_s: 0.0,
         }
-    }
-
-    pub fn with_limits(mut self, limits: AirframeLimits) -> Self {
-        self.limits = limits;
-        self
     }
 }
 
@@ -97,7 +90,6 @@ impl ControlLaw for CombinedSeparatedController {
             alpha_proxy_rad(input),
             ALPHA_GUARD_RAD,
         ));
-        let _ = self.limits;
         ActuatorCommand {
             pilot_position_m: cg_command.pilot_position_m,
             elevator_rad: Some(elevator_rad.clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD)),
