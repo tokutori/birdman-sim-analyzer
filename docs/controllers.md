@@ -466,3 +466,44 @@ Findings:
   the same interference nets positive because A's flare
   collapses (contact alpha 1.05 deg, 6.2 s below 2.5 m)
   while B Kq=0.2 keeps 2.28 deg and 9.6 s.
+
+### Backlash compensation and flare gain schedule (2026-12-13, branch `feat/damper-backlash-flare`)
+
+Two corrections on top of form B (Kq = 0.2 s, raw q), same
+custom exit. Backlash compensation adds the play half-width
+(0.5 deg default, `--tune damper-backlash-deg`, 0 disables)
+to the command in the direction of the demand — the inverse
+dead zone — with a small demand deadband (5% of the
+compensation, about 0.12 deg/s of pitch rate) against
+noise chatter. The flare correction is altitude-based
+(the observation contract has no pilot-input channel, so a
+pilot cut-off switch is not available to the law): below
+`--tune damper-flare-alt` (2.0 m default, the inner
+schedule's flare start) the gain is multiplied by
+`--tune damper-flare-scale` (0.25 default), ramping
+linearly over the metre above the threshold.
+
+| config | ideal [m] | stage1 [m] | stage2 [m] | MC60 mean / p10 [m] | MC stall exceedance |
+|---|---:|---:|---:|---:|---:|
+| B (no comp, no schedule) | 285.3 | 259.0 | 277.8 | 246.3 / 120.3 | 2/60 |
+| compensation only | 288.6 | 269.9 | 263.0 | 253.2 / 125.0 | 1/60 |
+| comp + flare scale 0 | 246.8 | 265.0 | 250.8 | 254.7 / 128.7 | 5/60 |
+| comp + flare scale 0.25 (default) | 292.1 | 263.9 | 254.1 | 253.8 / 128.5 | 3/60 |
+| comp + flare scale 0.5 | 289.9 | 268.1 | 256.8 | 253.5 / 128.4 | 4/60 |
+
+MC60 is the training seed set, stage-3 draws. Single-run
+stage2 (seed 1) moves against every compensated form while
+MC60 moves for them; the single run is not a reliable
+ordering at this sensitivity, and the stall counts are
+inside each other's Wilson intervals. The default scale
+0.25 is the compromise that keeps most of the MC gain and
+the best ideal distance without the full cut's stall
+count. Compensation assumes the play half-width is known;
+at half or double the nominal play (stage2, seed 1) the
+compensated default still flew 282.8 / 276.8 m against
+253.9 / 248.9 m uncompensated, so the inverse dead zone
+does not depend on an exact play measurement at this
+fidelity. Not yet checked: validation/test seed sets, a
+second exit condition, and Kq retuning under compensation
+(Kq = 0.1 / 0.15 with scale 0.25 gave MC60 249.7 / 254.1 m
+mean, the latter with 6/60 stall exceedance).

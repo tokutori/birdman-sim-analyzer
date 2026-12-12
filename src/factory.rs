@@ -73,7 +73,10 @@ pub enum ControllerKind {
     /// Human-constrained CG law (tuned) plus an automatic
     /// elevator pitch-rate damper `delta_e = Kq * q`
     /// (`--tune damper-kq`, `--tune damper-hp-tau` for the
-    /// high-pass form). Home mask combined: CG by the pilot,
+    /// high-pass form, `--tune damper-backlash-deg` for the
+    /// linkage-play compensation, `--tune damper-flare-alt` /
+    /// `damper-flare-scale` for the altitude gain schedule).
+    /// Home mask combined: CG by the pilot,
     /// elevator by the damper.
     CgHumanDamper,
     /// No demand on any channel (the uncontrolled division).
@@ -251,6 +254,9 @@ pub const TUNE_KEYS: &[&str] = &[
     "sep-hp-tau",
     "damper-kq",
     "damper-hp-tau",
+    "damper-backlash-deg",
+    "damper-flare-alt",
+    "damper-flare-scale",
 ];
 
 /// Nominal aircraft knowledge for one scenario, assembled from
