@@ -211,7 +211,11 @@ messages. Physics is unchanged.
    d(g cos gamma / V)/d alpha = +g sin gamma / V with
    gamma = theta - alpha — and reported the phugoid as
    9.64 s and slightly unstable; that instability was an
-   artifact of the missing terms.)
+   artifact of the missing terms.) The identification sensitivity
+   of that phugoid period to the six derivatives is in
+   [derivative-sensitivity.md](derivative-sensitivity.md)
+   (`--derivative-sensitivity`): realistic derivative error cannot
+   explain the measured 4.5 s.
 6. **Seed sets**: `--seed-set training|validation|test`
    (bases 1000 / 100000 / 200000, disjoint). Tuning used
    training; test is reserved for final representative

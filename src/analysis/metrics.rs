@@ -22,6 +22,8 @@
 //!   composite CG), so float values are compared as behaviour, not as
 //!   identical geometric quantities.
 
+use super::damped_oscillation::{DampedOscillationFit, fit_damped_oscillation};
+
 /// Horizontal distance under three independent definitions.
 ///
 /// A component is `None` when the source cannot supply it (for
@@ -222,6 +224,15 @@ pub struct TransientAnalysis {
     pub gain_above_min_by_7_3_m: Option<f64>,
     /// Phugoid-band oscillation estimate in [5, 30] s.
     pub phugoid: OscillationEstimate,
+    /// Damped-oscillation fit `V0 + a*tau +
+    /// A exp(-lambda tau) cos(omega tau + phi)` over the same
+    /// [5, 30] s airspeed window (tau from the window start),
+    /// reported alongside `phugoid`: it additionally estimates
+    /// the decay rate. `None` when the window cannot be
+    /// fitted; a fitted amplitude below
+    /// [`super::damped_oscillation::MIN_DETECTED_AMPLITUDE_MPS`]
+    /// is not a detection.
+    pub damped_fit: Option<DampedOscillationFit>,
 }
 
 /// Computes the transient analysis for one series.
@@ -235,10 +246,16 @@ pub fn analyze_transient(series: &[SeriesPoint]) -> TransientAnalysis {
         }
         altitude - minimum
     });
+    let damped_samples: Vec<(f64, f64)> = series
+        .iter()
+        .filter(|point| (5.0..=30.0).contains(&point.t_s))
+        .map(|point| (point.t_s, point.airspeed_mps))
+        .collect();
     TransientAnalysis {
         altitude_at_7_3_m,
         gain_above_min_by_7_3_m,
         phugoid: phugoid(series),
+        damped_fit: fit_damped_oscillation(&damped_samples),
     }
 }
 
@@ -512,6 +529,42 @@ mod tests {
             .expect("amplitude detected");
         assert!((period - 4.9).abs() < 0.3, "period {period}");
         assert!((amplitude - 0.15).abs() < 0.03, "amplitude {amplitude}");
+    }
+
+    /// The damped fit is reported alongside the extrema
+    /// detector on the same window and recovers the decay of
+    /// a known damped oscillation through analyze_transient.
+    #[test]
+    fn damped_fit_is_reported_alongside_the_phugoid_detector() {
+        let series: Vec<SeriesPoint> = (0..=4000)
+            .map(|tick| {
+                let t = tick as f64 * 0.01;
+                let tau = t - 5.0;
+                SeriesPoint {
+                    t_s: t,
+                    altitude_m: 11.9 - 0.25 * t,
+                    airspeed_mps: 9.5
+                        + 0.35
+                            * (-0.08 * tau).exp()
+                            * (std::f64::consts::TAU * tau / 4.9 + 0.7).cos(),
+                    distance: None,
+                }
+            })
+            .collect();
+        let analysis = analyze_transient(&series);
+        assert!(analysis.phugoid.period_s().is_some());
+        let fit = analysis.damped_fit.expect("damped fit");
+        assert!((fit.period_s - 4.9).abs() < 0.1, "period {}", fit.period_s);
+        assert!(
+            (fit.amplitude_mps - 0.35).abs() < 0.04,
+            "amplitude {}",
+            fit.amplitude_mps
+        );
+        assert!(
+            (fit.decay_per_s - 0.08).abs() < 0.02,
+            "decay {}",
+            fit.decay_per_s
+        );
     }
 
     /// A series with a constant airspeed has no oscillation to report.

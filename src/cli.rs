@@ -1,0 +1,615 @@
+//! Command-line parsing: option handling, cross-option
+//! validation and mode selection. Parsing produces a [`Mode`]
+//! value and nothing else; execution lives in
+//! [`crate::experiments`] (and [`crate::monte_carlo`]), so a
+//! parsing change cannot silently alter a flight, and an
+//! experiment change cannot silently alter what a command line
+//! means.
+
+use std::error::Error;
+use std::path::PathBuf;
+
+use crate::aircraft;
+use crate::control::estimator::EstimatorKind;
+use crate::division::{ActuatorMask, ObservationPlan};
+use crate::factory::{ControllerKind, ControllerOptions, TUNE_KEYS};
+use crate::sim::realworld::{RealWorldConfig, RwChannel, SeedSet};
+
+/// One scenario selection from the command line: plant
+/// conditions, the division's observation spec, and the
+/// controller preset paired with them. The three are separate
+/// axes (conditions / data / controller configuration); the
+/// stage presets set them together as established.
+#[derive(Clone, Copy)]
+pub(crate) struct Scenario {
+    pub(crate) conditions: Option<RealWorldConfig>,
+    pub(crate) observation: ObservationPlan,
+    pub(crate) options: ControllerOptions,
+}
+
+impl Scenario {
+    pub(crate) fn none() -> Self {
+        Self {
+            conditions: None,
+            observation: ObservationPlan::ideal_direct(),
+            options: ControllerOptions::default(),
+        }
+    }
+
+    pub(crate) fn preset(name: &str) -> Option<Self> {
+        let conditions = RealWorldConfig::preset(name)?;
+        let realistic = matches!(name, "stage2" | "stage3");
+        Some(Self {
+            conditions: Some(conditions),
+            observation: if realistic {
+                ObservationPlan::realistic_sensors()
+            } else {
+                ObservationPlan::ideal_direct()
+            },
+            options: if realistic {
+                ControllerOptions::realistic()
+            } else {
+                ControllerOptions::default()
+            },
+        })
+    }
+
+    pub(crate) fn stage2() -> Self {
+        Self::preset("stage2").expect("stage2 preset exists")
+    }
+
+    pub(crate) fn stage3() -> Self {
+        Self::preset("stage3").expect("stage3 preset exists")
+    }
+
+    pub(crate) fn only_channel(channel: RwChannel) -> Self {
+        let conditions = Some(RealWorldConfig::only_channel(channel));
+        match channel {
+            // Sensor/delay channels and their nominal base:
+            // identical control period (50 Hz), estimator (the
+            // law's preset), control law and alpha source
+            // (estimated from trajectory, forced by the plan);
+            // only the named channel's error parameters — or,
+            // for delay, the lumped command delay — differ.
+            RwChannel::Nominal
+            | RwChannel::Imu
+            | RwChannel::Airspeed
+            | RwChannel::Altitude
+            | RwChannel::Wind
+            | RwChannel::Delay => Self {
+                conditions,
+                observation: ObservationPlan::realistic_sensors(),
+                options: ControllerOptions::realistic(),
+            },
+            // Alpha-source pair: ideal observation of every
+            // other quantity at the same 50 Hz sampled update;
+            // only the alpha source differs.
+            RwChannel::AlphaDirect => Self {
+                conditions,
+                observation: ObservationPlan::ideal_direct(),
+                options: ControllerOptions {
+                    sample_period_s: Some(0.02),
+                    ..ControllerOptions::default()
+                },
+            },
+            RwChannel::AlphaFree => Self {
+                conditions,
+                observation: ObservationPlan::ideal_estimated_alpha(),
+                options: ControllerOptions {
+                    sample_period_s: Some(0.02),
+                    ..ControllerOptions::default()
+                },
+            },
+        }
+    }
+}
+
+/// Commanded airspeed of the best-glide run (m/s): the rebuilt aircraft's
+/// best-glide speed from its steady-glide polar.
+pub(crate) const BEST_GLIDE_SPEED_MPS: f64 = 9.25;
+/// Commanded airspeed of the trim run (m/s): the document trim speed, the
+/// speed the game's built-in controller holds.
+pub(crate) const TRIM_SPEED_MPS: f64 = aircraft::TRIM_AIRSPEED_MPS;
+
+/// What one invocation was asked to do.
+pub(crate) enum Mode {
+    /// `--linearize` or `--derivative-sensitivity` at one trim
+    /// speed (standalone analysis; no flight is flown).
+    Linearize { speed_mps: f64, sensitivity: bool },
+    /// `--probe`: sign/trim sanity checks.
+    Probe,
+    /// The default measured-vs-simulated comparison.
+    Comparison(ComparisonArgs),
+    /// `--log-file`: one external aligned measured log against
+    /// CG-only simulations.
+    LogFile(LogFileArgs),
+    /// `--custom-exit`: one flight (or Monte Carlo / error
+    /// sensitivity) from a specified exit state.
+    CustomExit(Box<CustomExitArgs>),
+}
+
+/// Arguments of the default comparison mode.
+pub(crate) struct ComparisonArgs {
+    pub(crate) data_dir: Option<PathBuf>,
+    pub(crate) out_dir: PathBuf,
+    pub(crate) hands_off: bool,
+    pub(crate) cg_only: bool,
+    pub(crate) controller_kind: ControllerKind,
+}
+
+/// Arguments of the `--log-file` mode.
+pub(crate) struct LogFileArgs {
+    pub(crate) log_file: PathBuf,
+    pub(crate) out_dir: PathBuf,
+    pub(crate) exit_speed: Option<f64>,
+    pub(crate) exit_altitude: Option<f64>,
+    pub(crate) exit_pitch_deg: Option<f64>,
+    pub(crate) target_speed: Option<f64>,
+    pub(crate) also_target_speed: Option<f64>,
+    pub(crate) controller_kind: ControllerKind,
+}
+
+/// Arguments of the `--custom-exit` mode (see
+/// [`crate::experiments::run_custom_exit`]).
+pub(crate) struct CustomExitArgs {
+    pub(crate) out_dir: PathBuf,
+    pub(crate) exit_speed: Option<f64>,
+    pub(crate) exit_altitude: Option<f64>,
+    pub(crate) exit_pitch_deg: Option<f64>,
+    pub(crate) target_speed: Option<f64>,
+    pub(crate) headwind_mps: f64,
+    pub(crate) controller_kind: ControllerKind,
+    pub(crate) mask: Option<ActuatorMask>,
+    pub(crate) hands_off: bool,
+    pub(crate) scenario: Scenario,
+    pub(crate) monte_carlo: Option<usize>,
+    pub(crate) monte_carlo_lhs: bool,
+    pub(crate) mc_save_runs: Vec<usize>,
+    pub(crate) error_sensitivity: bool,
+    pub(crate) mc_seed_base: u64,
+    pub(crate) seed_set: SeedSet,
+    pub(crate) tune: Vec<(String, f64)>,
+    pub(crate) estimator_kind: Option<EstimatorKind>,
+}
+
+/// Parses one finite numeric option value, erroring on a missing
+/// or unparsable value instead of silently falling back to a
+/// default (a typo must not change the flight being evaluated).
+pub(crate) fn parse_finite(value: Option<&String>, option: &str) -> Result<f64, Box<dyn Error>> {
+    let value = value.ok_or_else(|| format!("{option} needs a value"))?;
+    let parsed: f64 = value
+        .parse()
+        .map_err(|_| format!("{option} needs a numeric value, got: {value}"))?;
+    if !parsed.is_finite() {
+        return Err(format!("{option} needs a finite value, got: {value}").into());
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
+    if args
+        .iter()
+        .any(|arg| arg == "--linearize" || arg == "--derivative-sensitivity")
+    {
+        // Standalone analysis mode; only --target-speed may
+        // accompany it.
+        let mut speed = BEST_GLIDE_SPEED_MPS;
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--linearize" | "--derivative-sensitivity" => {}
+                "--target-speed" => {
+                    speed = parse_finite(iter.next(), "--target-speed")?;
+                }
+                other => {
+                    return Err(
+                        format!(
+                            "--linearize/--derivative-sensitivity take only --target-speed, got: {other}"
+                        )
+                        .into(),
+                    );
+                }
+            }
+        }
+        return Ok(Mode::Linearize {
+            speed_mps: speed,
+            sensitivity: args.iter().any(|arg| arg == "--derivative-sensitivity"),
+        });
+    }
+    if args.iter().any(|arg| arg == "--probe") {
+        // The probe is a standalone mode; combining it with other
+        // options would silently ignore them.
+        if args.len() != 1 {
+            return Err("--probe takes no other arguments".into());
+        }
+        return Ok(Mode::Probe);
+    }
+    let mut data_dir: Option<PathBuf> = std::env::var_os("TORICA_DATA_DIR").map(PathBuf::from);
+    let mut out_dir = PathBuf::from("results");
+    let mut hands_off = false;
+    let mut cg_only = false;
+    let mut log_file: Option<PathBuf> = None;
+    let mut exit_speed: Option<f64> = None;
+    let mut exit_altitude: Option<f64> = None;
+    let mut exit_pitch_deg: Option<f64> = None;
+    let mut target_speed: Option<f64> = None;
+    let mut also_target_speed: Option<f64> = None;
+    let mut headwind: f64 = 0.0;
+    let mut custom_exit = false;
+    let mut controller_kind = ControllerKind::default();
+    let mut controller_explicit = false;
+    let mut division: Option<ActuatorMask> = None;
+    let mut sensors: Option<bool> = None; // Some(true) = realistic
+    let mut scenario = Scenario::none();
+    let mut monte_carlo: Option<usize> = None;
+    let mut monte_carlo_lhs = false;
+    let mut mc_save_runs: Vec<usize> = Vec::new();
+    let mut error_sensitivity = false;
+    let mut rw_seed: u64 = 1;
+    let mut rw_seed_explicit = false;
+    let mut seed_set: Option<SeedSet> = None;
+    let mut tune: Vec<(String, f64)> = Vec::new();
+    let mut estimator_kind: Option<EstimatorKind> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(
+                    iter.next().ok_or("--data-dir needs a value")?,
+                ));
+            }
+            "--out-dir" => {
+                out_dir = iter
+                    .next()
+                    .map(PathBuf::from)
+                    .ok_or("--out-dir needs a value")?;
+            }
+            "--hands-off" => hands_off = true,
+            "--cg-only" => cg_only = true,
+            "--log-file" => {
+                log_file = Some(PathBuf::from(
+                    iter.next().ok_or("--log-file needs a value")?,
+                ));
+            }
+            "--exit-speed" => {
+                exit_speed = Some(parse_finite(iter.next(), "--exit-speed")?);
+            }
+            "--exit-altitude" => {
+                exit_altitude = Some(parse_finite(iter.next(), "--exit-altitude")?);
+            }
+            "--exit-pitch-deg" => {
+                exit_pitch_deg = Some(parse_finite(iter.next(), "--exit-pitch-deg")?);
+            }
+            "--target-speed" => {
+                target_speed = Some(parse_finite(iter.next(), "--target-speed")?);
+            }
+            "--also-target-speed" => {
+                also_target_speed = Some(parse_finite(iter.next(), "--also-target-speed")?);
+            }
+            "--headwind" => {
+                headwind = parse_finite(iter.next(), "--headwind")?;
+            }
+            "--custom-exit" => custom_exit = true,
+            "--controller" => {
+                let value = iter.next().ok_or("--controller needs a value")?;
+                controller_explicit = true;
+                controller_kind = ControllerKind::parse(value).ok_or_else(|| {
+                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, cg-plus-elevator, elevator-autopilot, elevator-ideal-tuned, cg-human, cg-human-tuned, combined-separated, or cg-human-damper)")
+                })?;
+            }
+            "--division" => {
+                let value = iter.next().ok_or("--division needs a value")?;
+                division = Some(ActuatorMask::parse(value).ok_or_else(|| {
+                    format!("unknown division: {value} (cg-only, elevator-only, combined, hands-off, or auto)")
+                })?);
+            }
+            "--sensors" => {
+                let value = iter.next().ok_or("--sensors needs a value")?;
+                sensors = Some(match value.as_str() {
+                    "ideal" => false,
+                    "realistic" => true,
+                    _ => {
+                        return Err(format!("unknown sensors: {value} (ideal or realistic)").into());
+                    }
+                });
+            }
+            "--realworld" => {
+                let value = iter.next().ok_or("--realworld needs a value")?;
+                scenario = Scenario::preset(value).ok_or_else(|| {
+                    format!("unknown realworld preset: {value} (ideal, stage1, stage2, or stage3)")
+                })?;
+            }
+            "--rw-only" => {
+                let value = iter.next().ok_or("--rw-only needs a value")?;
+                let channel = RwChannel::parse(value).ok_or_else(|| {
+                    format!("unknown rw channel: {value} (nominal, imu, airspeed, altitude, wind, delay, alpha-direct, or alpha-free)")
+                })?;
+                scenario = Scenario::only_channel(channel);
+            }
+            "--estimator" => {
+                let value = iter.next().ok_or("--estimator needs a value")?;
+                estimator_kind =
+                    Some(EstimatorKind::parse(value).ok_or_else(|| {
+                        format!("unknown estimator: {value} (legacy or vertical)")
+                    })?);
+            }
+            "--rw-seed" => {
+                rw_seed = iter
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--rw-seed needs an integer value")?;
+                rw_seed_explicit = true;
+            }
+            "--seed-set" => {
+                let value = iter.next().ok_or("--seed-set needs a value")?;
+                seed_set = Some(SeedSet::parse(value).ok_or_else(|| {
+                    format!("unknown seed set: {value} (training, validation, or test)")
+                })?);
+            }
+            "--tune" => {
+                let value = iter.next().ok_or("--tune needs key=value")?;
+                let (key, raw) = value.split_once('=').ok_or("--tune needs key=value")?;
+                if !TUNE_KEYS.contains(&key) {
+                    return Err(format!(
+                        "unknown tune key: {key} (one of {})",
+                        TUNE_KEYS.join(", ")
+                    )
+                    .into());
+                }
+                let parsed: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("--tune {key} needs a numeric value, got: {raw}"))?;
+                if !parsed.is_finite() {
+                    return Err(format!("--tune {key} needs a finite value").into());
+                }
+                tune.push((key.to_string(), parsed));
+            }
+            "--monte-carlo-lhs" => monte_carlo_lhs = true,
+            "--mc-save-runs" => {
+                let value = iter.next().ok_or("--mc-save-runs needs a comma list")?;
+                mc_save_runs = value
+                    .split(',')
+                    .map(|part| {
+                        part.parse::<usize>()
+                            .map_err(|_| "--mc-save-runs needs run indices")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            "--error-sensitivity" => error_sensitivity = true,
+            "--monte-carlo" => {
+                let count: usize = iter
+                    .next()
+                    .ok_or("--monte-carlo needs a run count")?
+                    .parse()
+                    .map_err(|_| "--monte-carlo needs a positive run count")?;
+                if count == 0 {
+                    return Err("--monte-carlo needs a positive run count".into());
+                }
+                monte_carlo = Some(count);
+            }
+            // Controller-preset overrides (the --rw- prefix is
+            // historical: these tune the controller, not the
+            // plant). Without an explicit scenario they select
+            // the stage-2 base, as established.
+            "--rw-gain-scale" => {
+                let scale: f64 = parse_finite(iter.next(), "--rw-gain-scale")?;
+                if scenario.conditions.is_none() {
+                    scenario = Scenario::stage2();
+                }
+                scenario.options.gain_scale = scale;
+            }
+            "--rw-flare-speed" => {
+                let speed: f64 = parse_finite(iter.next(), "--rw-flare-speed")?;
+                if scenario.conditions.is_none() {
+                    scenario = Scenario::stage2();
+                }
+                scenario.options.flare_speed_override_mps = Some(speed);
+            }
+            "--rw-no-guard-release" => {
+                if scenario.conditions.is_none() {
+                    scenario = Scenario::stage2();
+                }
+                scenario.options.alpha_guard_release = false;
+            }
+            "--backlash-scale" => {
+                // Servo linkage backlash scale (1.0 = nominal
+                // 0.5 deg half-width, 0 = no play). Without an
+                // explicit scenario it selects stage1 (servo
+                // layer under ideal observation), so the play
+                // can be priced with and without sensor errors.
+                let scale: f64 = parse_finite(iter.next(), "--backlash-scale")?;
+                if scenario.conditions.is_none() {
+                    scenario = Scenario::preset("stage1").expect("stage1 preset exists");
+                }
+                if let Some(conditions) = &mut scenario.conditions {
+                    conditions.backlash_scale = scale;
+                }
+            }
+            "--trim-drag-k" => {
+                let k: f64 = parse_finite(iter.next(), "--trim-drag-k")?;
+                if scenario.conditions.is_none() {
+                    scenario = Scenario::preset("stage1").expect("stage1 preset exists");
+                }
+                if let Some(conditions) = &mut scenario.conditions {
+                    conditions.trim_drag_k_tail = k;
+                }
+            }
+            other => return Err(format!("unknown argument: {other}").into()),
+        }
+    }
+    // Cross-option validation: options that only apply to one mode
+    // must not be silently ignored in another.
+    if monte_carlo.is_some() && !custom_exit {
+        return Err("--monte-carlo requires --custom-exit".into());
+    }
+    if !mc_save_runs.is_empty() && monte_carlo.is_none() {
+        return Err("--mc-save-runs requires --monte-carlo".into());
+    }
+    if seed_set.is_some() && monte_carlo.is_none() {
+        return Err("--seed-set requires --monte-carlo".into());
+    }
+    if seed_set.is_some() && rw_seed_explicit {
+        return Err(
+            "--seed-set and --rw-seed are mutually exclusive (the set defines the seed base)"
+                .into(),
+        );
+    }
+    if monte_carlo_lhs && monte_carlo.is_none() {
+        return Err("--monte-carlo-lhs requires --monte-carlo".into());
+    }
+    if error_sensitivity && !custom_exit {
+        return Err("--error-sensitivity requires --custom-exit".into());
+    }
+    if error_sensitivity && monte_carlo.is_some() {
+        return Err("--error-sensitivity and --monte-carlo are mutually exclusive".into());
+    }
+    if scenario.conditions.is_some() && !custom_exit {
+        return Err("--realworld/--rw-* require --custom-exit".into());
+    }
+    if headwind != 0.0 && !custom_exit {
+        return Err("--headwind requires --custom-exit".into());
+    }
+    if !tune.is_empty() && !custom_exit {
+        return Err("--tune requires --custom-exit".into());
+    }
+    if estimator_kind.is_some() && !custom_exit {
+        return Err("--estimator requires --custom-exit".into());
+    }
+    if custom_exit && log_file.is_some() {
+        return Err("--custom-exit and --log-file are mutually exclusive".into());
+    }
+    if custom_exit && hands_off && controller_explicit {
+        return Err("--hands-off and --controller are mutually exclusive".into());
+    }
+    if custom_exit && cg_only {
+        return Err(
+            "--cg-only does not apply to --custom-exit (the controller selects the division)"
+                .into(),
+        );
+    }
+    // The comparison and log-file modes fly fixed masks (combined
+    // for the auto comparison, CG-only for the log comparison)
+    // under their established labels, so laws whose home mask is
+    // neither are rejected there rather than flown under a label
+    // that does not describe them. In --custom-exit any law may
+    // fly under any mask.
+    if !custom_exit
+        && matches!(
+            controller_kind,
+            ControllerKind::ElevatorOnly
+                | ControllerKind::Combined
+                | ControllerKind::ElevatorAutopilot
+                | ControllerKind::ElevatorIdealTuned
+                | ControllerKind::CombinedSeparated
+                | ControllerKind::CgHumanDamper
+        )
+    {
+        return Err(format!(
+            "--controller {} requires --custom-exit (the comparison and --log-file modes fly the combined/CG-only masks)",
+            controller_kind.name()
+        )
+        .into());
+    }
+    // Orthogonal axes: --division (which channels may move),
+    // --controller (which law), --sensors (what data it may
+    // obtain). No axis restricts another: any law may fly under
+    // any mask, and the runner enforces the mask. The defaults
+    // only fill in what the command line left open — a division
+    // without a controller selects the established law for that
+    // mask, a controller without a division flies its home mask.
+    if division.is_some() && !custom_exit {
+        return Err("--division requires --custom-exit".into());
+    }
+    if sensors.is_some() && !custom_exit {
+        return Err("--sensors requires --custom-exit".into());
+    }
+    if let Some(realistic) = sensors {
+        if scenario.conditions.is_some() {
+            return Err("--sensors and --realworld/--rw-* are mutually exclusive".into());
+        }
+        scenario = if realistic {
+            Scenario::stage2()
+        } else {
+            Scenario::preset("ideal").expect("ideal preset exists")
+        };
+    }
+    if hands_off && custom_exit {
+        division = Some(ActuatorMask::UNCONTROLLED);
+        controller_kind = ControllerKind::NoOp;
+    }
+    if let Some(mask) = division
+        && !controller_explicit
+        && !hands_off
+    {
+        controller_kind = match mask {
+            ActuatorMask::CG_ONLY => ControllerKind::default(),
+            ActuatorMask::ELEVATOR_ONLY => ControllerKind::ElevatorOnly,
+            ActuatorMask::COMBINED => ControllerKind::Combined,
+            ActuatorMask::UNCONTROLLED => ControllerKind::NoOp,
+            _ => controller_kind,
+        };
+        if mask == ActuatorMask::UNCONTROLLED {
+            hands_off = true;
+        }
+    }
+    if custom_exit {
+        return Ok(Mode::CustomExit(Box::new(CustomExitArgs {
+            out_dir,
+            exit_speed,
+            exit_altitude,
+            exit_pitch_deg,
+            target_speed,
+            headwind_mps: headwind,
+            controller_kind,
+            mask: division,
+            hands_off,
+            scenario: {
+                let mut scenario = scenario;
+                if let Some(conditions) = &mut scenario.conditions {
+                    conditions.seed = rw_seed;
+                }
+                scenario
+            },
+            estimator_kind,
+            monte_carlo,
+            monte_carlo_lhs,
+            mc_save_runs,
+            error_sensitivity,
+            // Monte Carlo run seeds start here: the seed
+            // set's base when named, else the explicit
+            // --rw-seed, else the training base (historical
+            // 1000).
+            mc_seed_base: seed_set.map_or_else(
+                || {
+                    if rw_seed_explicit {
+                        rw_seed
+                    } else {
+                        SeedSet::Training.seed_base()
+                    }
+                },
+                SeedSet::seed_base,
+            ),
+            seed_set: seed_set.unwrap_or_default(),
+            tune,
+        })));
+    }
+    if let Some(log_file) = log_file {
+        return Ok(Mode::LogFile(LogFileArgs {
+            log_file,
+            out_dir,
+            exit_speed,
+            exit_altitude,
+            exit_pitch_deg,
+            target_speed,
+            also_target_speed,
+            controller_kind,
+        }));
+    }
+    Ok(Mode::Comparison(ComparisonArgs {
+        data_dir,
+        out_dir,
+        hands_off,
+        cg_only,
+        controller_kind,
+    }))
+}

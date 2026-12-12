@@ -2,6 +2,8 @@
 //! and overlay chart rendering. Nothing here flies the aircraft.
 
 pub mod chart;
+pub mod damped_oscillation;
+pub mod derivative_sensitivity;
 pub mod linearization;
 pub mod measured;
 pub mod metrics;

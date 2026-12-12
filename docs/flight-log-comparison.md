@@ -31,6 +31,16 @@ the follow-up below (`../results/sim-hands-off-best-glide.csv`,
 a transient section — dip-and-recovery and phugoid-band oscillation for
 every series, ending with a factual summary generated from the computed
 values (no causal verdict is generated) — to `../results/metrics.md`.
+The transient and log-file tables report two oscillation estimators
+side by side on the same 5–30 s airspeed window: the extrema-based
+phugoid detector (period, amplitude) and a damped-oscillation fit
+`V(t) = V0 + a*tau + A exp(-lambda tau) cos(omega tau + phi)`
+(`../src/analysis/damped_oscillation.rs`), which additionally
+estimates the decay rate `lambda`. The fit uses the detector's
+noise floor (amplitude below 0.04 m/s is "below threshold"); on a
+settling transient it can report a strongly damped fit where the
+detector reports below threshold, and that disagreement is left
+visible rather than reconciled.
 With both flags it also writes `../results/ryukai-control-modes.png`: the
 measured flight against the three best-glide configurations (auto,
 hands-off, CG-only), the chart form of that follow-up.
@@ -159,4 +169,8 @@ from the same exit state answer it (full table in `../results/metrics.md`):
   and amplitude up to 0.55 m/s, against the measured 4.5–4.9 s and
   0.18 m/s (same detector). Either active law damps it below the detector threshold (reported as below threshold, not as zero amplitude).
   Matching the measured phugoid's period and size remains a model
-  question, separate from the controller.
+  question, separate from the controller. Derivative
+  mis-identification does not explain it: no single stability
+  derivative, no physically correlated group, and no combination
+  inside a factor-two box reaches the measured period
+  ([derivative-sensitivity.md](derivative-sensitivity.md)).

@@ -71,6 +71,25 @@ fn polar_coefficients(alpha_rad: f64) -> (f64, f64, f64) {
     )
 }
 
+/// The stability derivatives entering the linearization, as one
+/// value so a sensitivity study can substitute a perturbed set
+/// and reassemble the state matrix at the same trim point
+/// (trim state, geometry and mass held fixed: the question is
+/// what derivative error alone does to the modes, not where a
+/// different aircraft would trim). `CD_alpha` rides along
+/// because the speed row needs it, although the sensitivity
+/// study does not vary it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StabilityDerivatives {
+    pub cl_alpha: f64,
+    pub cd_alpha: f64,
+    pub cm_alpha: f64,
+    pub cl_q: f64,
+    pub cm_q: f64,
+    pub cm_alpha_dot: f64,
+    pub cm_delta_e: f64,
+}
+
 /// Stability derivatives and longitudinal modes at one trim.
 #[derive(Clone, Copy, Debug)]
 pub struct Linearization {
@@ -86,6 +105,13 @@ pub struct Linearization {
     pub cm_q: f64,
     pub cm_alpha_dot: f64,
     pub cm_delta_e: f64,
+    /// Trim pitch-moment coefficient (the `Cm_u` term uses it).
+    pub cm: f64,
+    /// Reference area and mean chord the state matrix was
+    /// assembled with; kept so [`Self::with_derivatives`] can
+    /// reassemble at the identical trim point.
+    pub area_m2: f64,
+    pub chord_m: f64,
     /// State matrix for [u (m/s), alpha (rad), q (rad/s),
     /// theta (rad)].
     pub a_matrix: [[f64; 4]; 4],
@@ -98,6 +124,74 @@ impl Linearization {
     /// Oscillation period (s) of a complex eigenvalue pair.
     pub fn period_s(eigenvalue: (f64, f64)) -> Option<f64> {
         (eigenvalue.1.abs() > 1e-9).then(|| std::f64::consts::TAU / eigenvalue.1.abs())
+    }
+
+    /// The derivative set this linearization was assembled from.
+    pub fn derivatives(&self) -> StabilityDerivatives {
+        StabilityDerivatives {
+            cl_alpha: self.cl_alpha,
+            cd_alpha: self.cd_alpha,
+            cm_alpha: self.cm_alpha,
+            cl_q: self.cl_q,
+            cm_q: self.cm_q,
+            cm_alpha_dot: self.cm_alpha_dot,
+            cm_delta_e: self.cm_delta_e,
+        }
+    }
+
+    /// The same trim point reassembled with a substituted
+    /// derivative set. Trim state, geometry, mass and inertia
+    /// are unchanged; only the derivatives (and therefore the
+    /// state matrix and eigenvalues) move. `Cm_delta_e` does
+    /// not enter the open-loop state matrix at all (the tail
+    /// incidence is held at trim), so substituting it alone
+    /// returns identical eigenvalues — a fact the sensitivity
+    /// study relies on rather than assumes.
+    pub fn with_derivatives(&self, derivatives: StabilityDerivatives) -> Linearization {
+        let a_matrix = assemble_state_matrix(
+            self.speed_mps,
+            self.trim_pitch_rad - self.trim_alpha_rad,
+            self.cl,
+            self.cd,
+            self.cm,
+            self.area_m2,
+            self.chord_m,
+            derivatives,
+        );
+        let mut eigenvalues = eigenvalues_4x4(&a_matrix);
+        eigenvalues.sort_by(|a, b| {
+            b.1.abs()
+                .total_cmp(&a.1.abs())
+                .then_with(|| b.0.total_cmp(&a.0))
+        });
+        Linearization {
+            cl_alpha: derivatives.cl_alpha,
+            cd_alpha: derivatives.cd_alpha,
+            cm_alpha: derivatives.cm_alpha,
+            cl_q: derivatives.cl_q,
+            cm_q: derivatives.cm_q,
+            cm_alpha_dot: derivatives.cm_alpha_dot,
+            cm_delta_e: derivatives.cm_delta_e,
+            a_matrix,
+            eigenvalues,
+            ..*self
+        }
+    }
+
+    /// The phugoid (long-period) eigenvalue: the oscillatory
+    /// pair with the smaller |imag|, as named in [`report`].
+    /// `None` when fewer than two oscillatory pairs exist, so a
+    /// lone short-period pair is never misread as the phugoid.
+    pub fn phugoid_eigenvalue(&self) -> Option<(f64, f64)> {
+        let mut oscillatory = self.eigenvalues.iter().filter(|e| e.1 > 1e-9);
+        let first = oscillatory.next()?;
+        let second = oscillatory.next()?;
+        Some(if first.1 <= second.1 { *first } else { *second })
+    }
+
+    /// Phugoid period (s), when the phugoid pair exists.
+    pub fn phugoid_period_s(&self) -> Option<f64> {
+        self.phugoid_eigenvalue().and_then(Linearization::period_s)
     }
 
     /// Damping ratio of a complex eigenvalue.
@@ -155,47 +249,25 @@ pub fn linearize(speed_mps: f64) -> Linearization {
     // tail lift slope as the incidence effectiveness.
     let cm_delta_e = -tail_lift_slope * area_ratio * arm_ratio;
 
-    // Dimensional state matrix. Equations (gamma = theta -
-    // alpha, trim lift = weight):
-    //   V_dot     = (-D - m g sin gamma) / m
-    //   alpha_dot = q - (L - m g cos gamma) / (m V)
-    //   q_dot     = qbar S c (Cm_alpha alpha + Cm_q q_hat
-    //               + Cm_alpha_dot alpha_dot_hat + Cm_u u) / Iyy
-    //   theta_dot = q
-    let v = speed_mps;
-    let qbar = 0.5 * AIR_DENSITY_KG_M3 * v * v;
-    let gamma0 = theta0 - alpha0;
-    let lift_n = qbar * area_m2 * cl;
-    let drag_n = qbar * area_m2 * cd;
-    // alpha_dot row first (q_dot substitutes it for the
-    // Cm_alpha_dot term).
-    let a_alpha_u = -(2.0 * lift_n / v) / (TOTAL_MASS_KG * v);
-    // Gravity enters through gamma = theta - alpha in both
-    // rows: d(-g sin gamma)/d alpha = +g cos gamma in the
-    // speed row, d(g cos gamma / V)/d alpha = +g sin gamma / V
-    // in the alpha row (the theta partials are the negatives).
-    let a_alpha_alpha =
-        -(qbar * area_m2 * cl_alpha) / (TOTAL_MASS_KG * v) + GRAVITY_MPS2 * gamma0.sin() / v;
-    let a_alpha_q = 1.0 - (qbar * area_m2 * cl_q * chord_m / (2.0 * v)) / (TOTAL_MASS_KG * v);
-    let a_alpha_theta = -(GRAVITY_MPS2 * gamma0.sin()) / v;
-    let moment_scale = qbar * area_m2 * chord_m / IYY_KG_M2;
-    let cm_alpha_dot_dim = cm_alpha_dot * chord_m / (2.0 * v);
-    let a_matrix = [
-        [
-            -(2.0 * drag_n / v) / TOTAL_MASS_KG,
-            -(qbar * area_m2 * cd_alpha) / TOTAL_MASS_KG + GRAVITY_MPS2 * gamma0.cos(),
-            0.0,
-            -GRAVITY_MPS2 * gamma0.cos(),
-        ],
-        [a_alpha_u, a_alpha_alpha, a_alpha_q, a_alpha_theta],
-        [
-            moment_scale * (2.0 * cm / v + cm_alpha_dot_dim * a_alpha_u),
-            moment_scale * (cm_alpha + cm_alpha_dot_dim * a_alpha_alpha),
-            moment_scale * (cm_q * chord_m / (2.0 * v) + cm_alpha_dot_dim * a_alpha_q),
-            moment_scale * cm_alpha_dot_dim * a_alpha_theta,
-        ],
-        [0.0, 0.0, 1.0, 0.0],
-    ];
+    let derivatives = StabilityDerivatives {
+        cl_alpha,
+        cd_alpha,
+        cm_alpha,
+        cl_q,
+        cm_q,
+        cm_alpha_dot,
+        cm_delta_e,
+    };
+    let a_matrix = assemble_state_matrix(
+        speed_mps,
+        theta0 - alpha0,
+        cl,
+        cd,
+        cm,
+        area_m2,
+        chord_m,
+        derivatives,
+    );
     let mut eigenvalues = eigenvalues_4x4(&a_matrix);
     // Fastest oscillation first, real modes last.
     eigenvalues.sort_by(|a, b| {
@@ -216,9 +288,71 @@ pub fn linearize(speed_mps: f64) -> Linearization {
         cm_q,
         cm_alpha_dot,
         cm_delta_e,
+        cm,
+        area_m2,
+        chord_m,
         a_matrix,
         eigenvalues,
     }
+}
+
+/// Assembles the dimensional state matrix at one trim point
+/// from a derivative set. Split out of [`linearize`] so the
+/// sensitivity study reassembles the identical matrix with
+/// substituted derivatives; the arithmetic is unchanged.
+#[allow(clippy::too_many_arguments)]
+fn assemble_state_matrix(
+    speed_mps: f64,
+    gamma0_rad: f64,
+    cl: f64,
+    cd: f64,
+    cm: f64,
+    area_m2: f64,
+    chord_m: f64,
+    derivatives: StabilityDerivatives,
+) -> [[f64; 4]; 4] {
+    // Dimensional state matrix. Equations (gamma = theta -
+    // alpha, trim lift = weight):
+    //   V_dot     = (-D - m g sin gamma) / m
+    //   alpha_dot = q - (L - m g cos gamma) / (m V)
+    //   q_dot     = qbar S c (Cm_alpha alpha + Cm_q q_hat
+    //               + Cm_alpha_dot alpha_dot_hat + Cm_u u) / Iyy
+    //   theta_dot = q
+    let v = speed_mps;
+    let qbar = 0.5 * AIR_DENSITY_KG_M3 * v * v;
+    let gamma0 = gamma0_rad;
+    let lift_n = qbar * area_m2 * cl;
+    let drag_n = qbar * area_m2 * cd;
+    // alpha_dot row first (q_dot substitutes it for the
+    // Cm_alpha_dot term).
+    let a_alpha_u = -(2.0 * lift_n / v) / (TOTAL_MASS_KG * v);
+    // Gravity enters through gamma = theta - alpha in both
+    // rows: d(-g sin gamma)/d alpha = +g cos gamma in the
+    // speed row, d(g cos gamma / V)/d alpha = +g sin gamma / V
+    // in the alpha row (the theta partials are the negatives).
+    let a_alpha_alpha = -(qbar * area_m2 * derivatives.cl_alpha) / (TOTAL_MASS_KG * v)
+        + GRAVITY_MPS2 * gamma0.sin() / v;
+    let a_alpha_q =
+        1.0 - (qbar * area_m2 * derivatives.cl_q * chord_m / (2.0 * v)) / (TOTAL_MASS_KG * v);
+    let a_alpha_theta = -(GRAVITY_MPS2 * gamma0.sin()) / v;
+    let moment_scale = qbar * area_m2 * chord_m / IYY_KG_M2;
+    let cm_alpha_dot_dim = derivatives.cm_alpha_dot * chord_m / (2.0 * v);
+    [
+        [
+            -(2.0 * drag_n / v) / TOTAL_MASS_KG,
+            -(qbar * area_m2 * derivatives.cd_alpha) / TOTAL_MASS_KG + GRAVITY_MPS2 * gamma0.cos(),
+            0.0,
+            -GRAVITY_MPS2 * gamma0.cos(),
+        ],
+        [a_alpha_u, a_alpha_alpha, a_alpha_q, a_alpha_theta],
+        [
+            moment_scale * (2.0 * cm / v + cm_alpha_dot_dim * a_alpha_u),
+            moment_scale * (derivatives.cm_alpha + cm_alpha_dot_dim * a_alpha_alpha),
+            moment_scale * (derivatives.cm_q * chord_m / (2.0 * v) + cm_alpha_dot_dim * a_alpha_q),
+            moment_scale * cm_alpha_dot_dim * a_alpha_theta,
+        ],
+        [0.0, 0.0, 1.0, 0.0],
+    ]
 }
 
 /// Eigenvalues of a real 4x4 matrix via its characteristic

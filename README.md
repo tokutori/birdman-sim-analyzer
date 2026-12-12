@@ -106,6 +106,7 @@ cargo run --release -- --custom-exit --exit-speed 8.0 \
   --exit-altitude 11.0 --exit-pitch-deg -5 --headwind 2 \
   --controller elevator-autopilot --monte-carlo 60
 cargo run --release -- --linearize      # 線形化・安定微係数・固有値
+cargo run --release -- --derivative-sensitivity  # 微係数同定感度（フゴイド周期）
 cargo test                              # スモーク試験
 ```
 
@@ -140,6 +141,9 @@ seed は `--seed-set training|validation|test` で区分し、
   改訂履歴（sf-v1〜v5、棄却案、autopilot の調整根拠）。
 - [docs/realworld-model.md](docs/realworld-model.md) — stage1〜3 の
   制約モデル、センサ・推定器、モンテカルロ誤差と感度解析。
+- [docs/derivative-sensitivity.md](docs/derivative-sensitivity.md) —
+  安定微係数の同定感度。実測フゴイド周期との差を微係数誤差で
+  説明できるかの判定。
 - [docs/flight-log-comparison.md](docs/flight-log-comparison.md) —
   TORICA 実測ログ比較、距離3定義、過渡応答とフゴイド
   （速度と高度が周期的に入れ替わる振動）の切り分け。
