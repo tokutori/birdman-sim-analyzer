@@ -22,7 +22,7 @@
 //!   chattering the command across the play.
 //! - Flare gain scheduling by altitude: raw-q damping also
 //!   opposes the intentional flare pull-up. Below the flare
-//!   altitude the gain is scaled down (to zero by default),
+//!   altitude the gain is scaled down (to a quarter by default),
 //!   ramping linearly over the metre above it so the
 //!   transition does not step the command. Altitude is used
 //!   rather than a pilot cut-off switch because the
