@@ -155,12 +155,17 @@ controller holds, no flare).
 
 ### Controller variants (same-model comparison)
 
-The controller is not replaced destructively: both CG speed laws are kept
-as selectable variants so the same physics model, exit state and flight
-mode can be flown under either law. `--controller` selects the variant
-for the auto/CG-only runs (comparison, second-test and custom-exit
-modes); hands-off flight has no controller and is unaffected. The
-elevator attitude hold and rudder heading hold are shared.
+Controllers are not replaced destructively: every law is kept as a
+selectable variant so the same physics model and exit state can be
+flown under any of them. `--controller` selects the law;
+`--division` selects the actuator mask (which channels may move) and
+`--sensors` / `--realworld` the observation condition — three
+orthogonal axes. A division constrains only the data the controller
+may obtain and the actuators it may move; it does not reach into
+controller internals, and any law may fly under any mask (the runner
+overwrites disallowed channels with fixed values). Each law has a
+home mask used when `--division` is not given, and `--division`
+without `--controller` selects the established law for that mask.
 
 - `state-feedback` (default) — the distance-strategy law above:
   state-feedback CG speed control around a cruise-plus-flare schedule.
@@ -235,13 +240,14 @@ exit-speed trim the controlled revisions start from, so the initial
 state matches and only the control is absent. It writes
 `sim-hands-off-custom.csv`.
 
-Control divisions — the same sf-v5 law allocated between the pitch
-channels, selectable with `--controller` (rudder heading hold is
-common to the elevator divisions):
+Control divisions are actuator masks, not laws. The established
+allocations of the sf-v5 law between the pitch channels are
+selectable as laws (rudder heading hold is common to the elevator
+masks):
 
-- CG only (`state-feedback` / `sf-*`): the whole law drives pilot
-  movement, tail fixed at trim. Custom exit 369.1 m (sf-v5),
-  Ryukai exit 490.7 m.
+- CG only (`state-feedback` / `sf-*`, home mask `cg-only`): the
+  whole law drives pilot movement, tail fixed at trim by the mask.
+  Custom exit 369.1 m (sf-v5), Ryukai exit 490.7 m.
 - `elevator-only`: pilot fixed at the exit-speed trim, the whole
   law drives the elevator through an equivalent gain of
   0.90 rad per metre of pilot-equivalent deviation (moment
@@ -260,10 +266,75 @@ common to the elevator divisions):
 
 The pre-existing auto mode (CG full law plus a separate elevator
 attitude hold plus rudder, Ryukai exit 483.3 m with sf-v5 gains)
-is not the combined division: its elevator holds attitude around
-trim pitch independently of the CG law, which fights the CG
-channel; the combined division instead allocates one law's terms
-between the channels with no double-counting.
+is the sf-v5 law under the `combined` mask (`--division auto`);
+its elevator holds attitude around trim pitch independently of
+the CG law, which fights the CG channel. It is not the combined
+allocation above, which splits one law's terms between the
+channels with no double-counting.
+
+Newer laws, by division and purpose (2026-12-12; custom / Ryukai
+exit, ideal / stage2 / stage3):
+
+- `elevator-autopilot` (elevator-only, real aircraft): a cascade
+  law designed for estimator delay instead of the CG law allocated
+  to the elevator. Outer loop: commanded-speed schedule and
+  exponential flare sink command become a low-passed pitch
+  command, so the noisy altitude/sink estimate never reaches the
+  elevator at high gain. Inner loop: pitch-attitude/pitch-rate
+  damper with trim feedforward and a command slew limit. A
+  low-bandwidth trim integral (cruise band only, anti-windup)
+  absorbs steady trim error from mass/CG/rigging/drag against the
+  nominal trim table; a speed-floor guard drives the pitch
+  command down below 8.2 m/s in cruise, covering the stall a
+  theta bias hides from the alpha proxy; the alpha-proxy guard
+  has no flare release (robust flare: lower tail before mean).
+  It defaults to the vertical-acceleration fusion estimator
+  (`--estimator vertical`; see below). Ideal 363.4 / 479.3 m,
+  stage2 348.1 / 462.3 m, stage3 314.9 / 365.4 m. Monte Carlo
+  (60 runs, stage-3 draws): custom mean 303.3 m, p50 310.6,
+  p10 157.4, p5 121.3, min 86.4, stall-break exceedance 4/60 —
+  against the allocated law's 285.4 / 285.3 / 129.5 / 107.7 /
+  79.0 / 1. Ryukai mean 399.6, p10 212.8, p5 157.0 (allocated:
+  396.0 / 202.1 / 156.7). Error sensitivity (custom, design-exact
+  benchmark 317.9 m): worst single-item loss is profile drag
+  -17.9 m at +2 sigma and altitude bias -16.0 m; command delay
+  costs only -1.4 m and tail rigging / CG offset under 1.5 m
+  (trim integral absorption), against -40.6 / -33.5 / -33.6 m
+  for the allocated law. The remaining Monte Carlo tail is
+  early-flight collapse under combined gust + bias draws, not
+  flare oscillation.
+- `elevator-ideal-tuned` (elevator-only, ideal observation): the
+  allocated law with elevator-specific gains from a
+  coordinate-descent sweep on both exits, max alpha constrained
+  to 8.50 deg (unconstrained sweeps buy ~6 m more by contacting
+  beyond the 8.55 deg stall break). Equivalent gain 0.80 rad/m,
+  sink damping x4, pitch-rate x0.25, pitch x0.2, flare speed
+  7.0 m/s. Ideal 373.9 / 491.2 m — the theoretical ceiling is
+  only ~1.3 m past the CG gains carried over. Under stage2 it
+  collapses (217.7 m): it is a yardstick, not a flight law.
+- `cg-human` (CG-only, human pilot): sf-v5 through a pilot model
+  — 0.30 s reaction delay, 0.25 s decision refresh, altitude /
+  airspeed perception quantization 0.25 m / 0.5 m/s, stepped
+  body movement (0.02 m steps at 0.10 m/s). Ideal 276.2 /
+  393.7 m, stage3 268.0 / 361.2 m; Monte Carlo custom mean
+  229.9, p10 111.0, p5 98.1, stall exceedance 18/60 (sf-v5
+  ideal-law reference: mean 252.1, p10 137.8, 7/60). Human
+  limits cost about 90 m of the CG-only distance; slower body
+  movement (0.05 m/s) recovers part of it (288.4 / 422.8 m
+  ideal), faster movement loses more — guidance for the pilot
+  is small, slow shifts, started early.
+- `combined-separated` (combined, fully separated roles): CG
+  flies the sf-v5 trim/speed law; the elevator is only a
+  high-pass pitch-rate damper (gain 0.6 rad per rad/s, 1.0 s
+  corner) plus the alpha-proxy stall guard, with no steady trim
+  to fight the CG channel or pay trim drag. Ideal 365.6 /
+  485.7 m, stage2 327.7 / 461.0 m, stage3 267.9 / 363.3 m;
+  Monte Carlo custom mean 269.1, p10 126.9, p5 107.9,
+  exceedance 3/60. Better than the frequency-split allocation
+  under delay (stage2 303.8 m, MC mean 270.5 / p10 137.2) on
+  stage2 distance, still behind elevator-only in the tail: the
+  delayed CG channel is the weak element in every combined
+  form.
 
 Each run writes `sim-cg-only-custom.csv` under its `--out-dir`, including
 `alpha_deg`, `drag_n` (total aerodynamic drag from the wrench
@@ -273,11 +344,19 @@ factor applied to the induced part only).
 
 ### Real-world constraint layers (actuator / observation / estimator)
 
-The elevator divisions above fly on true state with zero delay.
-`--realworld <preset>` inserts the constraint layers of
-`src/sim/` (actuator, sensor, estimator layers) between the physics model and the controller,
-in four separable layers: aircraft/actuator, observation model,
-state estimator, controller. The physics crate is unchanged.
+The divisions above fly on true state with zero delay.
+`--realworld <preset>` selects the plant/actuator/sensor/
+environment conditions and pairs them with the realistic-sensors
+observation spec and the controller's estimator preset. The
+estimator and the 50 Hz sampled update are controller internals
+(`src/control/estimator/`), as are the alpha-free form, gain
+scale, flare-speed override and guard-release switch
+(`--rw-gain-scale`, `--rw-flare-speed`, `--rw-no-guard-release`
+are controller-preset overrides despite the historical prefix);
+none of them are plant conditions or division properties. Under
+realistic sensors the controller receives a raw sensor frame
+with no sink-rate or angle-of-attack field, so those quantities
+exist only as its own estimates. The physics crate is unchanged.
 Presets (custom-exit mode; `--rw-seed` sets the noise seed):
 
 - `ideal` — pass-through observation, no actuator constraints.
@@ -309,11 +388,18 @@ Presets (custom-exit mode; `--rw-seed` sets the noise seed):
   0.25 s; rangefinder altitude bias 0.05 m, noise 0.03 m (doubled
   below 2.5 m), spikes, 2% dropouts, slant error `h / cos(theta)`;
   headwind from GNSS with 0.3 s delay and 1 s estimate lag.
-  Estimator: complementary filter (gyro integration corrected to
-  measured attitude, low-passed q/V, spike-gated complementary
-  altitude with filtered-derivative sink) with 0.10 s forward
-  prediction compensating the loop delay — without prediction
-  the flare pitch loop oscillates under estimator lag.
+  Estimator (controller-internal, `--estimator`): the legacy
+  complementary filter (gyro integration corrected to measured
+  attitude, low-passed q/V, spike-gated complementary altitude
+  with filtered-derivative sink) with 0.10 s forward prediction
+  compensating the loop delay — without prediction the flare
+  pitch loop oscillates under estimator lag. The alternative
+  `vertical` estimator fuses the IMU vertical specific force
+  (alpha-beta / steady-state Kalman form) so sink changes appear
+  within a tick instead of after the differentiation lag; the
+  rangefinder only bounds drift. With the allocated law it is
+  slightly worse (custom stage2 339.7 m — the law was tuned
+  around the lag); the cascade autopilot defaults to it.
   Elevator-only: 352.2 m custom / 466.7 m Ryukai exit, about
   21 m behind stage 1; contact alpha 6.51 / 6.97 deg (margin
   about 2.0 deg to the 8.55 deg stall break, against about
@@ -510,38 +596,58 @@ Blocked or missing:
 
 ## Layout
 
-The four orthogonal axes — division (which channels move), control
-law, observation condition, scenario — are separate types/modules
-and meet only in `sim::RunSpec`.
+A division constrains only the data a controller may obtain and
+the actuators it may move. The four axes — division, control
+law, observation condition, scenario — are separate types and
+meet only in `sim::RunSpec`, which receives the controller as a
+`Box<dyn FlightController>` assembled by the factory.
 
-- `src/aircraft/` — REWRITE aircraft reconstruction from the public
-  API (`mod.rs`) and transcribed document values (`data.rs`,
-  provenance noted in the file header). Airframe constants
-  (contact altitude, stall break, pilot travel) live here and are
-  handed to the control layer as `AirframeLimits`.
+- `src/division.rs` — `Division` = `ActuatorMask`
+  (allow_cg / allow_elevator / allow_rudder) + `ObservationSpec`
+  (Ideal / RealisticSensors), and nothing else; no reference to
+  any law.
 - `src/control/` — pure-Rust control layer (no physics-crate
-  dependency; primitive types only, liftable into a `no_std` crate):
-  `common.rs` (input/command types, limits), `cg_only/`
-  (state-feedback revisions sf-v1..sf-v5 and the preserved legacy
-  PI), `elevator_only/` and `combined/` (division entry points
-  owning the channel allocation). `FlightController` is the trait
-  every law implements; `Division` names the channel division.
-- `src/sim/` — flight runner (`mod.rs`, `RunSpec`), actuator layer
-  (`actuator.rs`: servo limits, trim drag), observation model
-  (`sensor.rs`), state estimator (`estimator.rs`), real-world
-  presets/environment (`realworld.rs`), sign probe (`probe.rs`).
+  dependency; primitive types only, liftable into a `no_std`
+  crate): `mod.rs` (the `FlightController` / `ControlLaw`
+  traits, `Observation` = `Ideal(IdealState)` /
+  `Sensors(SensorFrame)` — the frame has no sink-rate or alpha
+  field — `ActuatorCommand` with optional channels,
+  `NominalAircraftInfo`), `estimator/` (legacy complementary
+  and vertical-fusion estimators, sampled-update wrapper),
+  `laws/` (state-feedback revisions, legacy PI, cascade
+  autopilot, human pilot model, separated combined, NoOp; no
+  division-named folders).
+- `src/factory.rs` — the law catalogue (`--controller` names,
+  home masks), controller presets (`ControllerOptions`:
+  estimator, sample period, alpha-free, gain scale, flare
+  override, guard release), `--tune` experiment overrides, and
+  nominal-aircraft info assembly. The one place that knows
+  which law flies.
+- `src/sim/` — the runner loop (`mod.rs`: plant, delay queue,
+  mask enforcement — disallowed channels overwritten with fixed
+  values unconditionally), `plant.rs` (drag record quantities),
+  `actuator.rs` (servo limits, trim drag), `sensor.rs` (sensor
+  error model), `environment.rs` (shear, gusts, RNG),
+  `realworld.rs` (plant/actuator/sensor/environment presets and
+  the error model — no controller parameters), `probe.rs`.
+- `src/aircraft/` — REWRITE aircraft reconstruction from the
+  public API (`mod.rs`) and transcribed document values
+  (`data.rs`, provenance noted in the file header). Airframe
+  constants (contact altitude, stall break, pilot travel) live
+  here and reach the control layer as `AirframeLimits` inside
+  `NominalAircraftInfo`.
 - `src/analysis/` — measured-log loading, shared metric
   definitions, overlay chart rendering.
 - `src/main.rs` — CLI parsing and scenario dispatch.
 
 CLI axes are orthogonal in `--custom-exit` mode:
-`--division cg-only|elevator-only|combined|hands-off`,
-`--controller <law>` (`state-feedback`, a `sf-*` revision name, or
-`legacy-pi`), and `--sensors ideal|realistic` (ideal observation,
-or the stage-2 sensor-error/estimator preset; `--realworld`
-presets remain for finer control). Incompatible division/law
-combinations are startup errors. The legacy forms
-`--controller elevator-only` and `--controller cg-plus-elevator`
-remain accepted and name the division, as before.
+`--division cg-only|elevator-only|combined|hands-off|auto`
+(mask only; `auto` is the combined mask), `--controller <law>`
+(any law under any mask), and `--sensors ideal|realistic`
+(observation spec; `--realworld` presets remain for finer
+control of plant conditions). Defaults fill only what is left
+open: a division without a controller selects the established
+law for that mask, a controller without a division flies its
+home mask.
 
 - `results/` — generated outputs of the current comparison.

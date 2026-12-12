@@ -1,11 +1,19 @@
-//! Flight runner: initializes the physics model at the measured
-//! platform-exit state and flies it with the external automatic controller
-//! until water contact.
+//! Flight runner (the simulation loop): initializes the physics
+//! model at the platform-exit state and flies it until water
+//! contact. The runner owns the plant, the environment, the
+//! sensor model, the actuator layer, the command delay queue and
+//! the division mask enforcement. It does not know which control
+//! law flies: the controller arrives as a
+//! `Box<dyn FlightController>` assembled by the factory, receives
+//! the observation the division spec allows, and its demands on
+//! mask-disallowed channels are overwritten with fixed values
+//! unconditionally.
 
 use std::error::Error;
 
 pub mod actuator;
-pub mod estimator;
+pub mod environment;
+pub mod plant;
 pub mod probe;
 pub mod realworld;
 pub mod sensor;
@@ -22,17 +30,15 @@ use birdman_sim_physics::{
 };
 
 use crate::aircraft::{
-    AIR_DENSITY_KG_M3, CONTACT_ALTITUDE_M, GRAVITY_MPS2, PILOT_TRAVEL_LIMIT_M, RewriteAircraft,
-    STALL_ALPHA_RAD, contact_points,
+    AIR_DENSITY_KG_M3, GRAVITY_MPS2, PILOT_TRAVEL_LIMIT_M, RewriteAircraft, contact_points,
 };
-use crate::control::{
-    AirframeLimits, AutoController, Command, ControllerKind, Division, FlightController, Gains,
-    LegacyPiController, Sensors, StateFeedbackRevision, TrimPoint,
-};
-use crate::sim::realworld::{
-    Estimator, GustState, ObservationModel, RealWorldConfig, Rng, ServoModel, ServoParams,
-    TrimDrag, TrueState,
-};
+use crate::control::{ActuatorCommand, FlightController, IdealState, Observation};
+use crate::division::{Division, ObservationSpec};
+use crate::sim::actuator::{ServoModel, ServoParams, TrimDrag};
+use crate::sim::environment::{GustState, Rng};
+use crate::sim::plant::{drag_n, polar_drag_breakdown};
+use crate::sim::realworld::RealWorldConfig;
+use crate::sim::sensor::{ObservationModel, TrueState};
 
 /// Measured platform-exit state (TORICA 2025 flight, log t = 3.7 s):
 /// airspeed about 7.6 m/s, CG altitude about 11.9 m, pitch about 0 deg.
@@ -42,6 +48,12 @@ pub const EXIT_ALTITUDE_M: f64 = 11.9;
 /// Longest simulated flight (s); a run that has not touched water by then
 /// is reported as unterminated instead of looping forever.
 pub const MAX_FLIGHT_SECONDS: f64 = 150.0;
+
+/// Tail incidence at trim (rad). The whole-aircraft static polar — and
+/// therefore the `SteadyGlideTrim` solution — is defined at neutral tail
+/// incidence; in the tick, incidence is a deviation from that baseline,
+/// so the trim value of both surfaces' incidence is zero.
+const TRIM_INCIDENCE_RAD: f64 = 0.0;
 
 /// One recorded sample of a simulated flight, at composite-CG reference.
 #[derive(Clone, Copy, Debug)]
@@ -100,62 +112,6 @@ pub struct FlightRun {
     pub contact_time_s: Option<f64>,
 }
 
-/// How a simulated flight is controlled after initialization at the
-/// measured exit state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FlightMode {
-    /// Full automatic controller: CG speed hold, elevator attitude hold
-    /// with its angle-of-attack guard, and rudder heading hold.
-    Auto,
-    /// CG state-feedback speed law only, with the same gains and schedule
-    /// as [`FlightMode::Auto`]: the tail incidence is fixed at its trim value
-    /// for the whole flight (no elevator control, no attitude hold, no
-    /// guard unloading from the controller) and the rudder stays neutral.
-    /// This mirrors the real aircraft, whose pitch control is weight
-    /// shift alone.
-    CgOnly,
-    /// Hands-off: pilot position and tail incidence are fixed at the trim
-    /// values solved for the target speed, and no control update is made
-    /// after t = 0. The rudder stays neutral.
-    HandsOff,
-    /// Hands-off from the exit state: like [`FlightMode::HandsOff`], but
-    /// the pilot position is fixed at the exit-speed trim position the
-    /// controlled modes start from, so a custom-exit comparison differs
-    /// from the controlled revisions only by the absence of control.
-    HandsOffFromExit,
-    /// Elevator-only division: pilot position fixed at the
-    /// exit-speed trim, the whole state-feedback law allocated to
-    /// the elevator; rudder heading hold as in [`FlightMode::Auto`].
-    ElevatorOnly,
-    /// Combined division: CG movement and elevator share the
-    /// state-feedback law by frequency; rudder heading hold as in
-    /// [`FlightMode::Auto`].
-    Combined,
-}
-
-impl FlightMode {
-    /// The control division this mode flies (see
-    /// [`crate::control::Division`]): the mode additionally fixes
-    /// where the initial pilot position comes from (hands-off
-    /// variants) and whether the elevator attitude hold runs
-    /// (auto).
-    pub const fn division(self) -> Division {
-        match self {
-            Self::Auto => Division::Auto,
-            Self::CgOnly => Division::CgOnly,
-            Self::HandsOff | Self::HandsOffFromExit => Division::HandsOff,
-            Self::ElevatorOnly => Division::ElevatorOnly,
-            Self::Combined => Division::Combined,
-        }
-    }
-}
-
-/// Tail incidence at trim (rad). The whole-aircraft static polar — and
-/// therefore the `SteadyGlideTrim` solution — is defined at neutral tail
-/// incidence; in the tick, incidence is a deviation from that baseline,
-/// so the trim value of both surfaces' incidence is zero.
-const TRIM_INCIDENCE_RAD: f64 = 0.0;
-
 /// Initial state of a simulated flight at platform exit.
 #[derive(Clone, Copy, Debug)]
 pub struct ExitState {
@@ -177,159 +133,56 @@ pub const RYUKAI_EXIT_STATE: ExitState = ExitState {
     pitch_rad: 0.0,
 };
 
-/// Flies the rebuilt aircraft from the measured Ryukai exit state,
-/// holding `target_speed_mps` under the given control mode. In
-/// [`FlightMode::HandsOff`] the target speed only selects which trim
-/// solution the fixed pilot position and incidence come from.
-pub fn run_flight_mode(
-    target_speed_mps: f64,
-    mode: FlightMode,
-) -> Result<FlightRun, Box<dyn Error>> {
-    run_flight_mode_from(target_speed_mps, mode, RYUKAI_EXIT_STATE)
-}
-
-/// Flies the rebuilt aircraft from an arbitrary measured exit state,
-/// holding `target_speed_mps` under the given control mode.
-pub fn run_flight_mode_from(
-    target_speed_mps: f64,
-    mode: FlightMode,
-    exit: ExitState,
-) -> Result<FlightRun, Box<dyn Error>> {
-    let gains = Gains::default().with_cruise_speed(target_speed_mps + Gains::CRUISE_OFFSET_MPS);
-    run_flight_mode_gains(target_speed_mps, mode, exit, gains, 0.0)
-}
-
-/// Flies from an arbitrary exit state in a uniform headwind (exit
-/// airspeed as given; initial ground speed is the exit airspeed minus
-/// `headwind_mps`) with an explicit controller
-/// variant, so the same exit state and physics model can be flown
-/// under either CG speed law for comparison. The legacy PI variant
-/// holds `target_speed_mps` itself (no cruise offset, no flare
-/// schedule), as it did originally.
-pub fn run_flight_mode_from_headwind_controller(
-    target_speed_mps: f64,
-    mode: FlightMode,
-    exit: ExitState,
-    headwind_mps: f64,
-    controller_kind: ControllerKind,
-) -> Result<FlightRun, Box<dyn Error>> {
-    let gains = Gains::default().with_cruise_speed(target_speed_mps + Gains::CRUISE_OFFSET_MPS);
-    run_flight_mode_gains_controller(
-        target_speed_mps,
-        mode,
-        exit,
-        gains,
-        headwind_mps,
-        controller_kind,
-    )
-}
-
-/// As [`run_flight_mode_from`] with explicit controller gains; the cruise
-/// commanded speed in the gains overrides `target_speed_mps` for the
-/// controller schedule (the target still selects trim references).
-pub fn run_flight_mode_gains(
-    target_speed_mps: f64,
-    mode: FlightMode,
-    exit: ExitState,
-    gains: Gains,
-    headwind_mps: f64,
-) -> Result<FlightRun, Box<dyn Error>> {
-    run_flight_mode_gains_controller(
-        target_speed_mps,
-        mode,
-        exit,
-        gains,
-        headwind_mps,
-        ControllerKind::default(),
-    )
-}
-
-/// As [`run_flight_mode_gains`] with an explicit controller variant.
-/// `gains` apply to the state-feedback variant; the legacy PI variant
-/// uses its preserved original gains and holds `target_speed_mps`.
-pub fn run_flight_mode_gains_controller(
-    target_speed_mps: f64,
-    mode: FlightMode,
-    exit: ExitState,
-    gains: Gains,
-    headwind_mps: f64,
-    controller_kind: ControllerKind,
-) -> Result<FlightRun, Box<dyn Error>> {
-    run_flight(RunSpec {
-        target_speed_mps,
-        mode,
-        exit,
-        gains,
-        headwind_mps,
-        controller_kind,
-        realworld: None,
-    })
-}
-
-/// One flight to run: exit state, wind, division (flight mode),
-/// control law, gains and the observation condition
-/// (`realworld: None` is the ideal-observation loop). The four
-/// orthogonal axes — division, law, observation, scenario — meet
-/// only here; the `run_flight_mode_*` wrappers below build a
-/// `RunSpec` for the established call sites.
+/// One flight to run. The division (mask + observation spec),
+/// the assembled controller, and the scenario (exit state, wind,
+/// plant/actuator/sensor/environment conditions) meet only here;
+/// no field names a control law or a controller parameter.
 pub struct RunSpec {
-    /// Commanded/trim reference speed (m/s); selects trim
-    /// references and the legacy PI hold speed.
-    pub target_speed_mps: f64,
-    /// Division and initial-fixing variant.
-    pub mode: FlightMode,
+    /// Actuator mask and observation spec for this flight.
+    pub division: Division,
+    /// The controller, assembled by the factory with its law,
+    /// estimator and presets. Boxed: the runner cannot see, and
+    /// must not need, which law it is.
+    pub controller: Box<dyn FlightController>,
     /// Platform-exit state.
     pub exit: ExitState,
-    /// State-feedback parameter set (the legacy PI ignores it).
-    pub gains: Gains,
     /// Uniform headwind (m/s, positive = headwind).
     pub headwind_mps: f64,
-    /// Control law variant.
-    pub controller_kind: ControllerKind,
-    /// Real-world constraint layers, or `None` for ideal
-    /// observation.
-    pub realworld: Option<RealWorldConfig>,
+    /// Trim reference speed (m/s): selects the nominal trim the
+    /// pilot-position mapping is centred on.
+    pub target_speed_mps: f64,
+    /// Pilot position (m) the flight starts from and the CG
+    /// channel is held at when the mask disallows CG movement
+    /// (or the law makes no CG demand). `None` is the exit-speed
+    /// trim position the controlled flights start from, falling
+    /// back to the target trim when the exit speed has no usable
+    /// static solution; the uncontrolled comparison runs pass the
+    /// target-speed trim explicitly.
+    pub fixed_pilot_position_m: Option<f64>,
+    /// Plant/actuator/sensor/environment conditions
+    /// (`RealWorldConfig::ideal()` is the unconstrained plant).
+    pub conditions: RealWorldConfig,
 }
 
 /// Runs one flight from its [`RunSpec`].
 pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     let RunSpec {
-        target_speed_mps,
-        mode,
+        division,
+        mut controller,
         exit,
-        gains,
         headwind_mps,
-        controller_kind,
-        realworld,
+        target_speed_mps,
+        fixed_pilot_position_m,
+        conditions,
     } = spec;
-    // FlightMode and ControllerKind must agree on the division:
-    // silently flying a mismatched pair (elevator-only law under
-    // CgOnly mode, whose runner discards the elevator channel, or
-    // a CG law under ElevatorOnly mode) produces a flight that is
-    // neither division while wearing its label.
-    let compatible = match mode.division() {
-        Division::HandsOff => true,
-        Division::Auto | Division::CgOnly => controller_kind.division() == Division::CgOnly,
-        Division::ElevatorOnly => controller_kind == ControllerKind::ElevatorOnly,
-        Division::Combined => controller_kind == ControllerKind::Combined,
-    };
-    if !compatible {
-        return Err(format!(
-            "flight mode {mode:?} does not match controller {}",
-            controller_kind.name()
-        )
-        .into());
-    }
     // Plant vs controller knowledge: the physics flies the
-    // variations-applied aircraft, but every trim reference the
-    // controller (or the fixed pilot position) is built from comes
-    // from the nominal design aircraft. A controller that knew the
-    // as-built mass/CG/drag trim table would erase exactly the
-    // design/manufacturing error the evaluation is meant to price.
-    let rewrite = match &realworld {
-        Some(config) => RewriteAircraft::with_variations(&config.variations),
-        None => RewriteAircraft::new(),
-    };
+    // variations-applied aircraft, but the trim references (the
+    // mapping neutral, the fixed pilot position) come from the
+    // nominal design aircraft, as does every trim reference the
+    // factory built the controller from. A controller that knew
+    // the as-built mass/CG/drag trim table would erase exactly
+    // the design/manufacturing error the evaluation prices.
+    let rewrite = RewriteAircraft::with_variations(&conditions.variations);
     let nominal = RewriteAircraft::new();
     let aircraft = rewrite.aircraft();
     let surfaces = rewrite.surfaces();
@@ -340,29 +193,18 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         WindField::uniform(NedVector::try_new(-headwind_mps, 0.0, 0.0)?),
     )?;
 
-    // Trim references: at the commanded speed (controller feedforward and
-    // pilot-position mapping neutral) and at the exit speed (initial pilot
-    // position, so the flight starts near longitudinal trim for its speed).
-    // The exit speed sits close to the stall, so its static solution may
-    // not exist or may demand a pilot position outside the physical travel;
-    // in that case the flight starts from the commanded-speed trim position.
     let trim = nominal.trim_at(target_speed_mps);
-    // Hands-off fixes the pilot at the target speed's trim position from
-    // t = 0; the controlled modes start at the exit speed's trim position
-    // (falling back to the target trim when the exit speed has no usable
-    // static solution), as the established auto runs do.
-    let initial_pilot_position_m = match mode {
-        FlightMode::HandsOff => trim.pilot_position_m(),
-        FlightMode::Auto
-        | FlightMode::CgOnly
-        | FlightMode::HandsOffFromExit
-        | FlightMode::ElevatorOnly
-        | FlightMode::Combined => nominal
+    // The exit speed sits close to the stall, so its static
+    // solution may not exist or may demand a pilot position
+    // outside the physical travel; then the flight starts from
+    // the target trim position.
+    let initial_pilot_position_m = fixed_pilot_position_m.unwrap_or_else(|| {
+        nominal
             .try_trim_at(exit.airspeed_mps)
             .map(|exit_trim| exit_trim.pilot_position_m())
             .filter(|position| (-PILOT_TRAVEL_LIMIT_M..=PILOT_TRAVEL_LIMIT_M).contains(position))
-            .unwrap_or_else(|| trim.pilot_position_m()),
-    };
+            .unwrap_or_else(|| trim.pilot_position_m())
+    });
     let mapping =
         birdman_sim_physics::TailPilotPositionMapping::try_new(&aircraft, trim.pilot_position_m())?;
 
@@ -404,113 +246,26 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     let points = contact_points();
     let geometry = WaterContactGeometry::try_new(&points)?;
 
-    let trim_table: Vec<TrimPoint> = [7.2, 7.6, 8.0, 8.6, 9.25, 10.0, 10.6, 11.2]
-        .iter()
-        .filter_map(|&speed| {
-            nominal.try_trim_at(speed).map(|t| TrimPoint {
-                speed_mps: speed,
-                pilot_position_m: t.pilot_position_m(),
-                pitch_rad: t.theta_rad(),
-                alpha_rad: t.alpha_rad(),
-            })
-        })
-        .collect();
-    // Real-world adjustments apply on top of the revision's
-    // parameter set, never underneath it: revision.apply rebuilds
-    // the schedule and revision-dependent feedback terms, so
-    // tweaks applied before it (gain scaling of the sink damping,
-    // guard-release suppression) would be silently overwritten.
-    let apply_realworld_tweaks = |mut gains: Gains| {
-        if let Some(config) = &realworld {
-            gains.feedback.alpha_free = config.alpha_free;
-            gains.feedback.cg_derivative_m_per_mps2 *= config.gain_scale;
-            gains.feedback.cg_pitch_rate_m_per_rad_s *= config.gain_scale;
-            gains.feedback.sink_damping_m_per_mps *= config.gain_scale;
-            gains.allocation.elevator_equivalent_gain_rad_per_m *= config.gain_scale;
-            if config.flare_speed_override_mps > 0.0 {
-                gains.schedule.flare_speed_mps = config.flare_speed_override_mps;
-            }
-            if !config.alpha_guard_release {
-                gains.feedback.alpha_guard_release_band_m = 0.0;
-            }
-        }
-        gains
-    };
-    // Airframe limits from the aircraft data, handed to the
-    // control layer so it needs no aircraft/physics dependency.
-    let limits = AirframeLimits {
-        contact_altitude_m: CONTACT_ALTITUDE_M,
-        stall_alpha_rad: STALL_ALPHA_RAD,
-        pilot_travel_limit_m: PILOT_TRAVEL_LIMIT_M,
-    };
-    let mut controller: Option<Box<dyn FlightController>> = match mode {
-        FlightMode::HandsOff | FlightMode::HandsOffFromExit => None,
-        FlightMode::Auto | FlightMode::CgOnly | FlightMode::ElevatorOnly | FlightMode::Combined => {
-            Some(match controller_kind {
-                ControllerKind::StateFeedback(revision) => Box::new(
-                    AutoController::with_gains(
-                        trim_table,
-                        0.0,
-                        apply_realworld_tweaks(revision.apply(gains)),
-                    )
-                    .with_limits(limits),
-                )
-                    as Box<dyn FlightController>,
-                ControllerKind::LegacyPi => Box::new(LegacyPiController::new(
-                    target_speed_mps,
-                    trim.pilot_position_m(),
-                    trim.theta_rad(),
-                    0.0,
-                )) as Box<dyn FlightController>,
-                // The elevator-only and combined divisions fly the
-                // current state-feedback law with its output allocated
-                // to the elevator (entirely, or the damping terms);
-                // the division entry points own the allocation.
-                ControllerKind::ElevatorOnly => Box::new(
-                    crate::control::elevator_only::controller(
-                        trim_table,
-                        0.0,
-                        apply_realworld_tweaks(StateFeedbackRevision::default().apply(gains)),
-                        initial_pilot_position_m,
-                    )
-                    .with_limits(limits),
-                ) as Box<dyn FlightController>,
-                ControllerKind::Combined => Box::new(
-                    crate::control::combined::controller(
-                        trim_table,
-                        0.0,
-                        apply_realworld_tweaks(StateFeedbackRevision::default().apply(gains)),
-                    )
-                    .with_limits(limits),
-                ) as Box<dyn FlightController>,
-            })
-        }
-    };
-
-    // Real-world constraint layer state (inert when `realworld` is
-    // None): observation model, estimator, servos, gust process,
-    // sampled/delayed command queue.
-    let mut rw_rng = Rng::new(realworld.map_or(1, |config| config.seed));
-    let mut rw_observation = realworld.map(|config| ObservationModel::new(config.observation));
-    let mut rw_estimator = Estimator::new();
-    let backlash_scale = realworld.map_or(1.0, |config| config.backlash_scale);
-    let mut rw_elevator_servo = ServoModel::new(ServoParams {
-        backlash_rad: ServoParams::ELEVATOR.backlash_rad * backlash_scale,
+    // Interface/actuator layer state: sensor model, servos, gust
+    // process, delayed command queue.
+    let mut rng = Rng::new(conditions.seed);
+    let mut observation_model = ObservationModel::new(conditions.observation);
+    let mut elevator_servo = ServoModel::new(ServoParams {
+        backlash_rad: ServoParams::ELEVATOR.backlash_rad * conditions.backlash_scale,
         ..ServoParams::ELEVATOR
     });
-    let mut rw_rudder_servo = ServoModel::new(ServoParams {
-        backlash_rad: ServoParams::RUDDER.backlash_rad * backlash_scale,
+    let mut rudder_servo = ServoModel::new(ServoParams {
+        backlash_rad: ServoParams::RUDDER.backlash_rad * conditions.backlash_scale,
         ..ServoParams::RUDDER
     });
-    let mut rw_gust = GustState::default();
+    let mut gust = GustState::default();
     // Delayed commands are released by integer tick, not by a
     // floating-point time comparison: `now + delay <= later_now`
     // can miss by one ulp and hold a command a whole tick (10 ms)
     // longer than the configured delay.
-    let mut rw_command_queue: Vec<(u64, Command)> = Vec::new();
-    let mut rw_held_command: Option<Command> = None;
-    let mut rw_next_sample_s = 0.0;
-    let mut rw_effective_headwind_mps = headwind_mps;
+    let mut command_queue: Vec<(u64, ActuatorCommand)> = Vec::new();
+    let mut held_command = ActuatorCommand::none();
+    let mut effective_headwind_mps = headwind_mps;
 
     let max_ticks = (MAX_FLIGHT_SECONDS / PHYSICS_DT_SECONDS) as u64;
     let mut samples = Vec::new();
@@ -523,13 +278,8 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         let cg = telemetry.composite_cg_position_ned_m.components();
         let origin = *origin.get_or_insert([cg[0], cg[1]]);
         let tick = state.tick_index();
-        let (induced_drag_n, profile_drag_n) = polar_drag_breakdown(
-            &rewrite,
-            &surfaces,
-            state,
-            &sensors,
-            rw_effective_headwind_mps,
-        );
+        let (induced_drag_n, profile_drag_n) =
+            polar_drag_breakdown(&rewrite, &surfaces, state, &sensors, effective_headwind_mps);
         samples.push(SimSample {
             t_s: tick as f64 * PHYSICS_DT_SECONDS,
             altitude_m: telemetry.altitude_m,
@@ -558,15 +308,13 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         // this tick. The shear is a linear gradient field matched
         // to the shear factor at the CG altitude; gusts shift the
         // reference wind.
-        if let Some(config) = &realworld
-            && !config.environment.is_calm()
-        {
-            rw_gust.step(&config.environment, PHYSICS_DT_SECONDS, &mut rw_rng);
-            let shear = config.environment.shear_factor(telemetry.altitude_m);
-            rw_effective_headwind_mps = headwind_mps * shear + rw_gust.headwind_mps;
-            let slope = if config.environment.shear_surface_fraction < 1.0 {
-                headwind_mps * (1.0 - config.environment.shear_surface_fraction)
-                    / config.environment.shear_reference_height_m
+        if !conditions.environment.is_calm() {
+            gust.step(&conditions.environment, PHYSICS_DT_SECONDS, &mut rng);
+            let shear = conditions.environment.shear_factor(telemetry.altitude_m);
+            effective_headwind_mps = headwind_mps * shear + gust.headwind_mps;
+            let slope = if conditions.environment.shear_surface_fraction < 1.0 {
+                headwind_mps * (1.0 - conditions.environment.shear_surface_fraction)
+                    / conditions.environment.shear_reference_height_m
             } else {
                 0.0
             };
@@ -576,154 +324,100 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
             let reference = NedPoint::try_new(0.0, 0.0, -telemetry.altitude_m)?;
             let wind = WindField::linear_gradient(
                 reference,
-                NedVector::try_new(-rw_effective_headwind_mps, 0.0, rw_gust.vertical_mps)?,
+                NedVector::try_new(-effective_headwind_mps, 0.0, gust.vertical_mps)?,
                 [[0.0, 0.0, slope], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
             )?;
             load = HybridAerodynamicLoad::try_new(model, AIR_DENSITY_KG_M3, wind)?;
         }
-        // Per-mode command: Auto uses every channel of the controller;
-        // CgOnly keeps only its CG control output and fixes the tail at
-        // the trim incidence with a neutral rudder; HandsOff issues no
-        // control update at all and holds the trim pilot position.
-        // With a real-world config the controller instead consumes
-        // the estimated state at the sampled period, its command
-        // passes the lumped delay and the servo layer.
-        let (pilot_position_m, elevator_rad, rudder_rad) = if let Some(config) = &realworld {
-            let truth = TrueState {
+
+        // Observation: exactly what the division spec allows.
+        let observation = match division.observation {
+            ObservationSpec::Ideal => Observation::Ideal(IdealState {
                 airspeed_mps: telemetry.airspeed_mps,
                 altitude_m: telemetry.altitude_m,
                 pitch_rad: telemetry.pitch_rad,
+                heading_rad: telemetry.heading_rad,
                 pitch_rate_rad_s: body[1],
+                yaw_rate_rad_s: body[2],
+                alpha_rad: sensors.datum_alpha_rad,
                 sink_mps: sensors.composite_cg_velocity_ned_mps.components()[2],
-                headwind_mps: rw_effective_headwind_mps,
-            };
-            let measurements = rw_observation
-                .as_mut()
-                .expect("observation model exists with a real-world config")
-                .measure(&truth, PHYSICS_DT_SECONDS, &mut rw_rng);
-            let estimate = if config.estimator {
-                rw_estimator.step(&measurements, PHYSICS_DT_SECONDS)
-            } else {
-                crate::sim::realworld::Estimate {
-                    pitch_rate_rad_s: measurements.pitch_rate_rad_s,
-                    pitch_rad: measurements.pitch_rad,
-                    airspeed_mps: measurements.airspeed_mps,
-                    altitude_m: measurements.altitude_m,
-                    sink_mps: truth.sink_mps,
-                    headwind_mps: measurements.headwind_mps,
-                }
-            };
-            let now_s = tick as f64 * PHYSICS_DT_SECONDS;
-            let sample_due = config.sample_period_s <= 0.0 || now_s >= rw_next_sample_s - 1e-9;
-            if let Some(controller) = &mut controller
-                && sample_due
-            {
-                rw_next_sample_s = now_s + config.sample_period_s.max(PHYSICS_DT_SECONDS);
-                let command = controller.step(
-                    &Sensors {
-                        airspeed_mps: estimate.airspeed_mps,
-                        altitude_m: estimate.altitude_m,
-                        pitch_rad: estimate.pitch_rad,
-                        // Heading/yaw stay true: the rudder channel
-                        // is not the subject of the constraint
-                        // evaluation.
-                        heading_rad: telemetry.heading_rad,
-                        pitch_rate_rad_s: estimate.pitch_rate_rad_s,
-                        yaw_rate_rad_s: body[2],
-                        alpha_rad: if config.alpha_free {
-                            None
-                        } else {
-                            sensors.datum_alpha_rad
-                        },
-                        sink_mps: estimate.sink_mps,
-                        // The schedule corrects for the estimated
-                        // headwind; without the estimator layer the
-                        // true wind is the estimate, as before.
-                        headwind_mps: if config.estimator {
-                            estimate.headwind_mps
-                        } else {
-                            headwind_mps
-                        },
+                // The pre-launch headwind measurement; ideal
+                // observation of the aircraft state does not
+                // reveal the gust field.
+                headwind_mps,
+            }),
+            ObservationSpec::RealisticSensors => {
+                let truth = TrueState {
+                    airspeed_mps: telemetry.airspeed_mps,
+                    altitude_m: telemetry.altitude_m,
+                    pitch_rad: telemetry.pitch_rad,
+                    pitch_rate_rad_s: body[1],
+                    headwind_mps: effective_headwind_mps,
+                    // Vertical specific force (down positive) from
+                    // the body FRD specific force rotated by pitch
+                    // (roll is near zero in these longitudinal
+                    // runs): what the IMU accelerometer measures.
+                    specific_force_down_mps2: {
+                        let [fx, _fy, fz] = sensors.specific_force_frd_mps2.components();
+                        -fx * telemetry.pitch_rad.sin() + fz * telemetry.pitch_rad.cos()
                     },
-                    config.sample_period_s.max(PHYSICS_DT_SECONDS),
-                );
-                let delay_ticks = (config.command_delay_s / PHYSICS_DT_SECONDS).round() as u64;
-                rw_command_queue.push((tick + delay_ticks, command));
+                    heading_rad: telemetry.heading_rad,
+                    yaw_rate_rad_s: body[2],
+                };
+                Observation::Sensors(observation_model.measure(
+                    &truth,
+                    PHYSICS_DT_SECONDS,
+                    &mut rng,
+                ))
             }
-            while rw_command_queue
-                .first()
-                .is_some_and(|(release_tick, _)| *release_tick <= tick)
-            {
-                rw_held_command = Some(rw_command_queue.remove(0).1);
-            }
-            let held = rw_held_command.unwrap_or(Command {
-                pilot_position_m: initial_pilot_position_m,
-                elevator_rad: TRIM_INCIDENCE_RAD,
-                rudder_rad: 0.0,
-            });
-            let (elevator_rad, rudder_rad) = if config.servo {
-                (
-                    rw_elevator_servo.step(held.elevator_rad, PHYSICS_DT_SECONDS),
-                    rw_rudder_servo.step(held.rudder_rad, PHYSICS_DT_SECONDS),
-                )
-            } else {
-                (held.elevator_rad, held.rudder_rad)
-            };
-            match mode {
-                FlightMode::Auto | FlightMode::ElevatorOnly | FlightMode::Combined => {
-                    (held.pilot_position_m, elevator_rad, rudder_rad)
-                }
-                FlightMode::CgOnly | FlightMode::HandsOff | FlightMode::HandsOffFromExit => {
-                    (held.pilot_position_m, TRIM_INCIDENCE_RAD, 0.0)
-                }
-            }
+        };
+        if let Some(command) = controller.step(&observation, PHYSICS_DT_SECONDS) {
+            let delay_ticks = (conditions.command_delay_s / PHYSICS_DT_SECONDS).round() as u64;
+            command_queue.push((tick + delay_ticks, command));
+        }
+        while command_queue
+            .first()
+            .is_some_and(|(release_tick, _)| *release_tick <= tick)
+        {
+            held_command = command_queue.remove(0).1;
+        }
+
+        // Division mask enforcement: a disallowed channel is
+        // overwritten with its fixed value unconditionally,
+        // whatever the law demanded; an allowed channel with no
+        // demand holds its fixed value too.
+        let mask = division.mask;
+        let pilot_position_m = if mask.allow_cg {
+            held_command
+                .pilot_position_m
+                .unwrap_or(initial_pilot_position_m)
         } else {
-            match &mut controller {
-                Some(controller) => {
-                    let command = controller.step(
-                        &Sensors {
-                            airspeed_mps: telemetry.airspeed_mps,
-                            altitude_m: telemetry.altitude_m,
-                            pitch_rad: telemetry.pitch_rad,
-                            heading_rad: telemetry.heading_rad,
-                            pitch_rate_rad_s: body[1],
-                            yaw_rate_rad_s: body[2],
-                            alpha_rad: sensors.datum_alpha_rad,
-                            sink_mps: sensors.composite_cg_velocity_ned_mps.components()[2],
-                            headwind_mps,
-                        },
-                        PHYSICS_DT_SECONDS,
-                    );
-                    match mode {
-                        FlightMode::Auto | FlightMode::ElevatorOnly | FlightMode::Combined => (
-                            command.pilot_position_m,
-                            command.elevator_rad,
-                            command.rudder_rad,
-                        ),
-                        FlightMode::CgOnly
-                        | FlightMode::HandsOff
-                        | FlightMode::HandsOffFromExit => {
-                            (command.pilot_position_m, TRIM_INCIDENCE_RAD, 0.0)
-                        }
-                    }
-                }
-                None => (
-                    match mode {
-                        FlightMode::HandsOffFromExit => initial_pilot_position_m,
-                        _ => trim.pilot_position_m(),
-                    },
-                    TRIM_INCIDENCE_RAD,
-                    0.0,
-                ),
-            }
+            initial_pilot_position_m
+        };
+        let elevator_demand_rad = if mask.allow_elevator {
+            held_command.elevator_rad.unwrap_or(TRIM_INCIDENCE_RAD)
+        } else {
+            TRIM_INCIDENCE_RAD
+        };
+        let rudder_demand_rad = if mask.allow_rudder {
+            held_command.rudder_rad.unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let (elevator_rad, rudder_rad) = if conditions.servo {
+            (
+                elevator_servo.step(elevator_demand_rad, PHYSICS_DT_SECONDS),
+                rudder_servo.step(rudder_demand_rad, PHYSICS_DT_SECONDS),
+            )
+        } else {
+            (elevator_demand_rad, rudder_demand_rad)
         };
         // Tail rigging offset (manufacturing error): the physical
         // surface sits this far from the servo zero, so it adds to
         // every applied elevator incidence — including the fixed
-        // trim incidence of the CG-only / hands-off divisions —
+        // trim incidence of the CG-only / uncontrolled divisions —
         // and the controller does not know it.
-        let elevator_rad = elevator_rad
-            + realworld.map_or(0.0, |config| config.variations.tail_incidence_offset_rad);
+        let elevator_rad = elevator_rad + conditions.variations.tail_incidence_offset_rad;
         let pilot_target = PilotPositionTarget::try_new(&aircraft, pilot_position_m)?;
         let intent = mapping.normalized_target(pilot_target)?;
         let input = TailFlightTickInput::new(
@@ -747,20 +441,14 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
                 // internal controller history (inert in external
                 // mode); `force_trim_drag_machinery` runs the same
                 // reconstruction at zero coefficient as the control.
-                if let Some(rw) = &realworld
-                    && (rw.trim_drag_k_tail > 0.0 || rw.force_trim_drag_machinery)
-                {
+                if conditions.trim_drag_k_tail > 0.0 || conditions.force_trim_drag_machinery {
                     let trim_drag = TrimDrag {
-                        k_tail: rw.trim_drag_k_tail,
+                        k_tail: conditions.trim_drag_k_tail,
                         ..TrimDrag::DEFAULT
                     };
                     let flight = state.flight_state();
                     let [vx, vy, vz] = flight.datum_velocity_ned().components();
-                    let air_velocity = [
-                        vx + rw_effective_headwind_mps,
-                        vy,
-                        vz - rw_gust.vertical_mps,
-                    ];
+                    let air_velocity = [vx + effective_headwind_mps, vy, vz - gust.vertical_mps];
                     let airspeed = air_velocity[0]
                         .hypot(air_velocity[1])
                         .hypot(air_velocity[2]);
@@ -811,7 +499,7 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
                     &surfaces,
                     terminal,
                     &sensors,
-                    rw_effective_headwind_mps,
+                    effective_headwind_mps,
                 );
                 samples.push(SimSample {
                     t_s: t_contact,
@@ -843,63 +531,66 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     })
 }
 
-/// Aerodynamic drag (N) from the controller sensors: specific force
-/// (total aerodynamic wrench force over total mass, body FRD) scaled
-/// back to force and projected opposite the air-relative velocity
-/// direction (cos alpha, 0, sin alpha); sideslip neglected.
-fn drag_n(
-    aircraft: &birdman_sim_physics::AircraftModel,
-    sensors: &birdman_sim_physics::TailControllerSensors,
-) -> f64 {
-    let total_mass_kg = aircraft.airframe_mass_kg() + aircraft.pilot_mass_kg();
-    let [fx, _fy, fz] = sensors.specific_force_frd_mps2.components();
-    let Some(alpha) = sensors.datum_alpha_rad else {
-        return f64::NAN;
-    };
-    -(fx * alpha.cos() + fz * alpha.sin()) * total_mass_kg
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::Observation;
+    use crate::division::{ActuatorMask, ObservationSpec};
 
-/// Induced/profile drag split (N) from the whole-aircraft static polar
-/// alone, at the datum angle of attack and datum air-relative speed:
-/// `q S CDi` with the ground-effect factor applied to the induced part
-/// only, and `q S CDv` unscaled. The ground-effect factor is derived
-/// exactly as the hybrid load derives it (height of the main wing's
-/// quarter-chord centroid above the water plane, polar reference span).
-/// The bundled polar has no height levels, so the free-air coefficients
-/// at the datum alpha are the ones the static load uses. Returns NaNs
-/// when the datum flow angle is undefined.
-fn polar_drag_breakdown(
-    rewrite: &RewriteAircraft,
-    surfaces: &[birdman_sim_physics::HybridSurface<'_>; 3],
-    state: TailFlightTickState,
-    sensors: &birdman_sim_physics::TailControllerSensors,
-    headwind_mps: f64,
-) -> (f64, f64) {
-    let Some(alpha) = sensors.datum_alpha_rad else {
-        return (f64::NAN, f64::NAN);
-    };
-    let polar = rewrite.polar();
-    let Ok(coefficients) = polar.coefficients_at(alpha) else {
-        return (f64::NAN, f64::NAN);
-    };
-    let flight_state = state.flight_state();
-    let Ok(ground_effect) = polar.ground_effect_at(
-        &flight_state,
-        surfaces[0].geometry().quarter_chord_centroid(),
-    ) else {
-        return (f64::NAN, f64::NAN);
-    };
-    // Datum air-relative speed: ground velocity less the uniform wind
-    // (-headwind, 0, 0) in NED.
-    let [vx, vy, vz] = flight_state.datum_velocity_ned().components();
-    let datum_speed_mps = (vx + headwind_mps).hypot(vy).hypot(vz);
-    let dynamic_pressure_area = 0.5
-        * AIR_DENSITY_KG_M3
-        * datum_speed_mps
-        * datum_speed_mps
-        * polar.reference().area_square_meters();
-    (
-        dynamic_pressure_area * coefficients.induced_drag() * ground_effect.factor(),
-        dynamic_pressure_area * coefficients.profile_drag(),
-    )
+    /// A law demanding every channel hard over, to prove the
+    /// runner mask — not the law — decides what moves.
+    struct FullDemand;
+
+    impl FlightController for FullDemand {
+        fn step(&mut self, _observation: &Observation, _dt_s: f64) -> Option<ActuatorCommand> {
+            Some(ActuatorCommand::all(0.38, 0.19, 0.06))
+        }
+    }
+
+    #[test]
+    fn mask_overwrites_disallowed_channels() {
+        let run = run_flight(RunSpec {
+            division: Division::new(ActuatorMask::CG_ONLY, ObservationSpec::Ideal),
+            controller: Box::new(FullDemand),
+            exit: RYUKAI_EXIT_STATE,
+            headwind_mps: 0.0,
+            target_speed_mps: 9.25,
+            fixed_pilot_position_m: None,
+            conditions: RealWorldConfig::ideal(),
+        })
+        .expect("flight runs");
+        assert!(run.samples.len() > 100);
+        for sample in &run.samples[1..] {
+            assert_eq!(
+                sample.elevator_deg, 0.0,
+                "elevator moved under CG-only mask"
+            );
+            assert_eq!(sample.rudder_deg, 0.0, "rudder moved under CG-only mask");
+        }
+        // The allowed CG channel did move toward the demand.
+        assert!(
+            run.samples.iter().any(|s| s.pilot_position_m > 0.1),
+            "pilot position never followed the allowed demand"
+        );
+    }
+
+    #[test]
+    fn uncontrolled_mask_fixes_every_channel() {
+        let run = run_flight(RunSpec {
+            division: Division::new(ActuatorMask::UNCONTROLLED, ObservationSpec::Ideal),
+            controller: Box::new(FullDemand),
+            exit: RYUKAI_EXIT_STATE,
+            headwind_mps: 0.0,
+            target_speed_mps: 9.25,
+            fixed_pilot_position_m: None,
+            conditions: RealWorldConfig::ideal(),
+        })
+        .expect("flight runs");
+        let pilot = run.samples[0].pilot_position_m;
+        for sample in &run.samples {
+            assert_eq!(sample.pilot_position_m, pilot);
+            assert_eq!(sample.elevator_deg, 0.0);
+            assert_eq!(sample.rudder_deg, 0.0);
+        }
+    }
 }

@@ -1,0 +1,448 @@
+//! Controller factory: the one place that knows the catalogue of
+//! control laws, their names, their home division mask, and how
+//! a scenario preset (ideal / stage 1-3 / single error channel)
+//! maps to controller configuration — estimator choice, sampled
+//! update period, alpha-free form, gain scale, flare-speed
+//! override, guard-release switch. Those are controller presets,
+//! not plant conditions and not division properties: the
+//! division constrains only the observation spec and the
+//! actuator mask, and the runner receives the finished
+//! controller as a `Box<dyn FlightController>`.
+
+use crate::aircraft::{CONTACT_ALTITUDE_M, PILOT_TRAVEL_LIMIT_M, RewriteAircraft, STALL_ALPHA_RAD};
+use crate::control::estimator::{DirectController, EstimatingController, EstimatorKind};
+use crate::control::laws::autopilot::{AutopilotParams, ElevatorAutopilot};
+use crate::control::laws::human::{HumanCgController, HumanParams};
+use crate::control::laws::legacy_pi::LegacyPiController;
+use crate::control::laws::separated::{CombinedSeparatedController, SeparatedParams};
+use crate::control::laws::state_feedback::{AutoController, Gains, StateFeedbackRevision};
+use crate::control::laws::{
+    NoOpLaw, combined_allocated_controller, elevator_allocated_controller, ideal_tuned_controller,
+};
+use crate::control::{
+    AirframeLimits, ControlLaw, FlightController, NominalAircraftInfo, TrimPoint,
+};
+use crate::division::{ActuatorMask, ObservationSpec};
+use crate::sim::ExitState;
+
+/// Which control law flies. Names are the `--controller` values;
+/// every law may fly under any division mask (the mask, not the
+/// law, decides what moves), but each has a home mask used when
+/// the command line does not name a division.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControllerKind {
+    /// State-feedback distance-strategy law at one revision
+    /// (sf-v1..sf-v5 and the rejected alternatives), speed by CG
+    /// with an elevator attitude-hold demand.
+    StateFeedback(StateFeedbackRevision),
+    /// Previous PI speed hold, preserved for same-model
+    /// comparison (387.4 m from the Ryukai exit under the CG-only
+    /// mask, against 490.7 m for sf-v5).
+    LegacyPi,
+    /// The current state-feedback law allocated entirely to the
+    /// elevator (pilot position assumed fixed at the exit trim).
+    ElevatorOnly,
+    /// The current state-feedback law split by frequency between
+    /// CG (trim/proportional) and elevator (damping).
+    Combined,
+    /// Cascade elevator autopilot for the real aircraft: outer
+    /// speed/flare loop to a low-passed pitch command, inner
+    /// attitude/rate damper, low-bandwidth trim integral,
+    /// speed-floor stall protection. Designed for estimator
+    /// delay; defaults to the vertical-fusion estimator.
+    ElevatorAutopilot,
+    /// Elevator-allocated state-feedback law with
+    /// elevator-specific tuned gains: the ideal-observation
+    /// theoretical-ceiling baseline.
+    ElevatorIdealTuned,
+    /// sf-v5 flown through a human pilot model (reaction delay,
+    /// decision refresh, perception quantization, stepped
+    /// movement).
+    CgHuman,
+    /// Fully separated combined law: CG trim/speed, elevator
+    /// high-pass pitch-rate damper plus stall guard, no steady
+    /// elevator trim.
+    CombinedSeparated,
+    /// No demand on any channel (the uncontrolled division).
+    NoOp,
+}
+
+impl Default for ControllerKind {
+    fn default() -> Self {
+        Self::StateFeedback(StateFeedbackRevision::default())
+    }
+}
+
+impl ControllerKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "legacy-pi" => Some(Self::LegacyPi),
+            "elevator-only" => Some(Self::ElevatorOnly),
+            "cg-plus-elevator" => Some(Self::Combined),
+            "elevator-autopilot" => Some(Self::ElevatorAutopilot),
+            "elevator-ideal-tuned" => Some(Self::ElevatorIdealTuned),
+            "cg-human" => Some(Self::CgHuman),
+            "combined-separated" => Some(Self::CombinedSeparated),
+            "hands-off" | "noop" => Some(Self::NoOp),
+            _ => StateFeedbackRevision::parse(value).map(Self::StateFeedback),
+        }
+    }
+
+    /// The `--controller` command-line value naming this law.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::StateFeedback(revision) => revision.name(),
+            Self::LegacyPi => "legacy-pi",
+            Self::ElevatorOnly => "elevator-only",
+            Self::Combined => "cg-plus-elevator",
+            Self::ElevatorAutopilot => "elevator-autopilot",
+            Self::ElevatorIdealTuned => "elevator-ideal-tuned",
+            Self::CgHuman => "cg-human",
+            Self::CombinedSeparated => "combined-separated",
+            Self::NoOp => "hands-off",
+        }
+    }
+
+    /// The mask this law is normally flown under, used when the
+    /// command line names no division. A default, not a
+    /// restriction: `--division` overrides it for any law.
+    pub const fn home_mask(self) -> ActuatorMask {
+        match self {
+            Self::StateFeedback(_) | Self::LegacyPi | Self::CgHuman => ActuatorMask::CG_ONLY,
+            Self::ElevatorOnly | Self::ElevatorAutopilot | Self::ElevatorIdealTuned => {
+                ActuatorMask::ELEVATOR_ONLY
+            }
+            Self::Combined | Self::CombinedSeparated => ActuatorMask::COMBINED,
+            Self::NoOp => ActuatorMask::UNCONTROLLED,
+        }
+    }
+
+    /// The estimator this law's realistic-sensors preset uses
+    /// when `--estimator` does not choose one. The cascade
+    /// autopilot was tuned around the vertical-fusion estimator;
+    /// the established laws keep the legacy complementary filter
+    /// so their stage-2/3 numbers reproduce.
+    const fn default_estimator(self) -> EstimatorKind {
+        match self {
+            Self::ElevatorAutopilot => EstimatorKind::VerticalFusion,
+            _ => EstimatorKind::Legacy,
+        }
+    }
+}
+
+/// Controller preset options: everything about how the controller
+/// is configured for a scenario, separated from the plant
+/// conditions (`RealWorldConfig`) and the division. The stage
+/// presets in `main` fill these in; `--rw-gain-scale`,
+/// `--rw-flare-speed`, `--rw-no-guard-release` and `--estimator`
+/// override single fields.
+#[derive(Clone, Copy, Debug)]
+pub struct ControllerOptions {
+    /// Estimator choice; `None` is the law's preset default.
+    pub estimator_kind: Option<EstimatorKind>,
+    /// Sampled law-update period (s); `None` updates every tick.
+    /// The realistic preset is 0.02 s (50 Hz).
+    pub sample_period_s: Option<f64>,
+    /// Alpha-free form: guard terms use the theta-gamma proxy
+    /// instead of true alpha. Implied by realistic sensors (no
+    /// alpha field exists there); set explicitly for the
+    /// alpha-free single channel under ideal observation.
+    pub alpha_free: bool,
+    /// Scale on the state-feedback damping gains and elevator
+    /// equivalent gain (delay-robustness retune).
+    pub gain_scale: f64,
+    /// Flare commanded-speed override (m/s) for the
+    /// state-feedback schedule; `None` keeps the schedule.
+    pub flare_speed_override_mps: Option<f64>,
+    /// Keep the sf-v4/v5 angle-of-attack guard release.
+    pub alpha_guard_release: bool,
+}
+
+impl Default for ControllerOptions {
+    fn default() -> Self {
+        Self {
+            estimator_kind: None,
+            sample_period_s: None,
+            alpha_free: false,
+            gain_scale: 1.0,
+            flare_speed_override_mps: None,
+            alpha_guard_release: true,
+        }
+    }
+}
+
+impl ControllerOptions {
+    /// The established realistic-sensors preset: 50 Hz sampled
+    /// update and the alpha-free law form. Estimator choice
+    /// stays with the law's default unless overridden.
+    pub fn realistic() -> Self {
+        Self {
+            sample_period_s: Some(0.02),
+            alpha_free: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// `--tune` keys the factory understands: state-feedback gain
+/// scales (`sf-*`, also the ideal-tuned sweep axes), autopilot
+/// (`ap-*`), human pilot model (`human-*`) and separated
+/// combined (`sep-*`). Experiment overrides, applied last, on
+/// top of the law's preset.
+pub const TUNE_KEYS: &[&str] = &[
+    "sf-eq-gain",
+    "sf-prop-scale",
+    "sf-deriv-scale",
+    "sf-q-scale",
+    "sf-pitch-scale",
+    "sf-sink-scale",
+    "sf-cruise-speed",
+    "sf-flare-speed",
+    "ap-kv",
+    "ap-ksink",
+    "ap-theta-tau",
+    "ap-ktheta",
+    "ap-kq",
+    "ap-kff",
+    "ap-ki",
+    "ap-slew",
+    "ap-flare-speed",
+    "ap-sink-k",
+    "ap-flare-start",
+    "ap-guard-release",
+    "ap-vfloor",
+    "ap-vfloor-gain",
+    "human-delay",
+    "human-decision",
+    "human-alt-step",
+    "human-speed-step",
+    "human-step",
+    "human-rate",
+    "sep-kq",
+    "sep-hp-tau",
+];
+
+/// Nominal aircraft knowledge for one scenario, assembled from
+/// the design aircraft (never the variations-applied plant).
+pub fn nominal_info(target_speed_mps: f64, exit: ExitState) -> NominalAircraftInfo {
+    let nominal = RewriteAircraft::new();
+    let trim = nominal.trim_at(target_speed_mps);
+    let trim_table: Vec<TrimPoint> = [7.2, 7.6, 8.0, 8.6, 9.25, 10.0, 10.6, 11.2]
+        .iter()
+        .filter_map(|&speed| {
+            nominal.try_trim_at(speed).map(|t| TrimPoint {
+                speed_mps: speed,
+                pilot_position_m: t.pilot_position_m(),
+                pitch_rad: t.theta_rad(),
+                alpha_rad: t.alpha_rad(),
+            })
+        })
+        .collect();
+    let initial_pilot_position_m = nominal
+        .try_trim_at(exit.airspeed_mps)
+        .map(|exit_trim| exit_trim.pilot_position_m())
+        .filter(|position| (-PILOT_TRAVEL_LIMIT_M..=PILOT_TRAVEL_LIMIT_M).contains(position))
+        .unwrap_or_else(|| trim.pilot_position_m());
+    NominalAircraftInfo {
+        trim_table,
+        limits: AirframeLimits {
+            contact_altitude_m: CONTACT_ALTITUDE_M,
+            stall_alpha_rad: STALL_ALPHA_RAD,
+            pilot_travel_limit_m: PILOT_TRAVEL_LIMIT_M,
+        },
+        target_trim: TrimPoint {
+            speed_mps: target_speed_mps,
+            pilot_position_m: trim.pilot_position_m(),
+            pitch_rad: trim.theta_rad(),
+            alpha_rad: trim.alpha_rad(),
+        },
+        initial_pilot_position_m,
+        launch_heading_rad: 0.0,
+    }
+}
+
+/// Everything needed to assemble one controller.
+pub struct BuildSpec<'a> {
+    pub kind: ControllerKind,
+    /// Commanded/trim reference speed (m/s).
+    pub target_speed_mps: f64,
+    /// Constant-speed form (no flare schedule, no wind
+    /// correction): the trim run representing the game's
+    /// built-in controller. `None` is the distance-strategy
+    /// schedule cruising at target plus the cruise offset.
+    pub constant_speed_mps: Option<f64>,
+    pub exit: ExitState,
+    pub observation: ObservationSpec,
+    pub options: ControllerOptions,
+    pub tune: &'a [(String, f64)],
+}
+
+/// Assembles the controller for one flight: law + preset +
+/// observation adapter. Fresh state every call, so Monte Carlo
+/// runs each build their own.
+pub fn build_controller(spec: &BuildSpec<'_>) -> Box<dyn FlightController> {
+    let info = nominal_info(spec.target_speed_mps, spec.exit);
+    let law = build_law(spec, &info);
+    match spec.observation {
+        ObservationSpec::RealisticSensors => Box::new(EstimatingController::new(
+            law,
+            spec.options
+                .estimator_kind
+                .unwrap_or_else(|| spec.kind.default_estimator()),
+            spec.options.sample_period_s.unwrap_or(0.02),
+        )),
+        ObservationSpec::Ideal => match spec.options.sample_period_s {
+            // Sampled law under true state (the delay channel).
+            Some(period) => Box::new(EstimatingController::new(
+                law,
+                spec.options
+                    .estimator_kind
+                    .unwrap_or_else(|| spec.kind.default_estimator()),
+                period,
+            )),
+            None => Box::new(DirectController::new(law)),
+        },
+    }
+}
+
+fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn ControlLaw> {
+    let options = &spec.options;
+    // State-feedback parameter set: revision first, then the
+    // controller preset (alpha-free, gain scale, flare override,
+    // guard release), then experiment tune overrides. Revision
+    // application rebuilds schedule/feedback terms, so preset
+    // adjustments must land after it, never underneath.
+    let sf_gains = |revision: StateFeedbackRevision| {
+        let mut gains = match spec.constant_speed_mps {
+            Some(speed) => Gains::constant_speed(speed),
+            None => revision.apply(
+                Gains::default()
+                    .with_cruise_speed(spec.target_speed_mps + Gains::CRUISE_OFFSET_MPS),
+            ),
+        };
+        gains.feedback.alpha_free = options.alpha_free;
+        gains.feedback.cg_derivative_m_per_mps2 *= options.gain_scale;
+        gains.feedback.cg_pitch_rate_m_per_rad_s *= options.gain_scale;
+        gains.feedback.sink_damping_m_per_mps *= options.gain_scale;
+        gains.allocation.elevator_equivalent_gain_rad_per_m *= options.gain_scale;
+        if let Some(flare) = options.flare_speed_override_mps {
+            gains.schedule.flare_speed_mps = flare;
+        }
+        if !options.alpha_guard_release {
+            gains.feedback.alpha_guard_release_band_m = 0.0;
+        }
+        gains
+    };
+    let tune_sf_gains = |mut gains: Gains| {
+        for (key, value) in spec.tune {
+            match key.as_str() {
+                "sf-eq-gain" => gains.allocation.elevator_equivalent_gain_rad_per_m = *value,
+                "sf-prop-scale" => gains.feedback.cg_proportional_m_per_mps *= value,
+                "sf-deriv-scale" => gains.feedback.cg_derivative_m_per_mps2 *= value,
+                "sf-q-scale" => gains.feedback.cg_pitch_rate_m_per_rad_s *= value,
+                "sf-pitch-scale" => gains.feedback.cg_pitch_m_per_rad *= value,
+                "sf-sink-scale" => gains.feedback.sink_damping_m_per_mps *= value,
+                "sf-cruise-speed" => gains.schedule.cruise_speed_mps = *value,
+                "sf-flare-speed" => gains.schedule.flare_speed_mps = *value,
+                _ => {}
+            }
+        }
+        gains
+    };
+    let current = StateFeedbackRevision::default();
+    match spec.kind {
+        ControllerKind::StateFeedback(revision) => Box::new(
+            AutoController::with_gains(
+                info.trim_table.clone(),
+                info.launch_heading_rad,
+                tune_sf_gains(sf_gains(revision)),
+            )
+            .with_limits(info.limits),
+        ),
+        ControllerKind::LegacyPi => Box::new(LegacyPiController::new(
+            spec.target_speed_mps,
+            info.target_trim.pilot_position_m,
+            info.target_trim.pitch_rad,
+            info.launch_heading_rad,
+        )),
+        ControllerKind::ElevatorOnly => Box::new(
+            elevator_allocated_controller(
+                info.trim_table.clone(),
+                info.launch_heading_rad,
+                tune_sf_gains(sf_gains(current)),
+                info.initial_pilot_position_m,
+            )
+            .with_limits(info.limits),
+        ),
+        ControllerKind::Combined => Box::new(
+            combined_allocated_controller(
+                info.trim_table.clone(),
+                info.launch_heading_rad,
+                tune_sf_gains(sf_gains(current)),
+            )
+            .with_limits(info.limits),
+        ),
+        ControllerKind::ElevatorIdealTuned => Box::new(
+            ideal_tuned_controller(
+                info.trim_table.clone(),
+                info.launch_heading_rad,
+                sf_gains(current),
+                info.initial_pilot_position_m,
+                // Tune lands after the tuned constants, so the
+                // equivalent-gain sweep axis actually moves it.
+                &|gains| tune_sf_gains(gains),
+            )
+            .with_limits(info.limits),
+        ),
+        ControllerKind::ElevatorAutopilot => {
+            let mut params = AutopilotParams::default();
+            for (key, value) in spec.tune {
+                params.apply_tune(key, *value);
+            }
+            Box::new(
+                ElevatorAutopilot::new(
+                    info.trim_table.clone(),
+                    info.launch_heading_rad,
+                    sf_gains(current).schedule,
+                    info.initial_pilot_position_m,
+                    params,
+                )
+                .with_limits(info.limits),
+            )
+        }
+        ControllerKind::CgHuman => {
+            let mut params = HumanParams::default();
+            for (key, value) in spec.tune {
+                params.apply_tune(key, *value);
+            }
+            Box::new(HumanCgController::new(
+                AutoController::with_gains(
+                    info.trim_table.clone(),
+                    info.launch_heading_rad,
+                    tune_sf_gains(sf_gains(current)),
+                )
+                .with_limits(info.limits),
+                params,
+            ))
+        }
+        ControllerKind::CombinedSeparated => {
+            let mut params = SeparatedParams::default();
+            for (key, value) in spec.tune {
+                params.apply_tune(key, *value);
+            }
+            Box::new(
+                CombinedSeparatedController::new(
+                    AutoController::with_gains(
+                        info.trim_table.clone(),
+                        info.launch_heading_rad,
+                        tune_sf_gains(sf_gains(current)),
+                    )
+                    .with_limits(info.limits),
+                    params,
+                )
+                .with_limits(info.limits),
+            )
+        }
+        ControllerKind::NoOp => Box::new(NoOpLaw),
+    }
+}

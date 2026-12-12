@@ -1,0 +1,315 @@
+//! Elevator-only autopilot for the real aircraft: a cascade law
+//! designed for the delay and estimation errors of the stage-2/3
+//! observation layers, instead of the CG state-feedback law
+//! allocated to the elevator (which connects the noisy, lagged
+//! altitude/sink estimate to the elevator at high gain and
+//! collapses in the Monte Carlo lower tail: flare oscillation
+//! and early water contact under gust plus estimator delay).
+//!
+//! Structure:
+//! - **Outer loop (slow)**: the distance-strategy commanded-speed
+//!   schedule (headwind cruise correction, ease-out flare ramp,
+//!   launch ramp) plus, in the flare band, an exponential sink
+//!   command. Speed and sink errors become a *pitch command*,
+//!   low-passed so altitude/sink noise cannot reach the elevator
+//!   at high gain.
+//! - **Inner loop (fast)**: pitch-attitude / pitch-rate damper
+//!   around the pitch command, with trim feedforward deflection
+//!   from the nominal trim table and a command slew limit. Only
+//!   the IMU channels (q, theta) enter at high gain; they are
+//!   the low-latency, trustworthy measurements.
+//! - **Trim-error absorption**: a low-bandwidth integral on
+//!   cruise speed error, active only above the flare band, with
+//!   anti-windup (conditional integration and a tight clamp).
+//!   It absorbs the steady trim offset from mass / CG / tail
+//!   rigging / drag manufacturing error against the nominal trim
+//!   table. The bandwidth is far below the phugoid, unlike the
+//!   legacy PI whose integral excited it.
+//! - **Stall protection**: the alpha-proxy guard floor, with no
+//!   guard release in the flare by default — the robust flare
+//!   trades a little mean distance for lower-tail margin.
+//!
+//! The law consumes only estimated `q, theta, V, h, h_dot` and
+//! the estimated headwind; it never reads true alpha.
+
+use crate::control::ControlLaw;
+use crate::control::laws::state_feedback::Schedule;
+use crate::control::{
+    ALPHA_GUARD_RAD, ActuatorCommand, AirframeLimits, ELEVATOR_LIMIT_RAD, EstimatedState,
+    TrimPoint, alpha_guard_floor_rad, alpha_proxy_rad, rudder_heading_hold, trim_at,
+};
+
+/// Autopilot parameters. Defaults are tuned on the stage-2
+/// deterministic runs and the stage-3 Monte Carlo lower tail
+/// (p5/p10 first, mean second); `--tune ap-*` overrides single
+/// values for sweeps.
+#[derive(Clone, Copy, Debug)]
+pub struct AutopilotParams {
+    /// Outer speed loop: pitch command change per m/s of speed
+    /// error (rad per m/s; too slow pitches down).
+    pub speed_pitch_gain_rad_per_mps: f64,
+    /// Outer flare loop: pitch command change per m/s of sink
+    /// excess over the exponential sink command (rad per m/s).
+    pub sink_pitch_gain_rad_per_mps: f64,
+    /// Pitch-command low-pass time constant (s): the barrier
+    /// between the noisy outer signals and the elevator.
+    pub pitch_command_tau_s: f64,
+    /// Inner pitch-attitude gain (rad incidence per rad error).
+    pub pitch_gain: f64,
+    /// Inner pitch-rate damping (rad incidence per rad/s).
+    pub pitch_rate_gain: f64,
+    /// Trim feedforward: elevator incidence per metre of trim
+    /// pilot-position deviation from the fixed pilot position
+    /// (moment equivalence is about 0.47 rad/m).
+    pub trim_feedforward_rad_per_m: f64,
+    /// Trim integral rate (rad incidence per (m/s) per s of
+    /// cruise speed error).
+    pub trim_integral_rad_per_mps_s: f64,
+    /// Trim integral clamp (rad incidence).
+    pub trim_integral_limit_rad: f64,
+    /// Elevator command slew limit (rad/s) inside the controller,
+    /// below the servo/physics limits so the command itself is
+    /// smooth under noise.
+    pub command_slew_rad_s: f64,
+    /// Flare commanded speed at contact (m/s). Slightly above
+    /// the ideal law's 6.95 m/s: stall margin under estimation
+    /// error and gusts.
+    pub flare_speed_mps: f64,
+    /// Exponential flare sink coefficient k (1/s) toward the
+    /// floor altitude.
+    pub flare_sink_rate_gain_per_s: f64,
+    /// Flare floor altitude (m); the contact altitude, not below
+    /// it — the robust flare does not aim under the water.
+    pub flare_floor_altitude_m: f64,
+    /// Altitude (m) where the flare schedule starts.
+    pub flare_start_altitude_m: f64,
+    /// Guard-release band (m above contact) over which the
+    /// alpha guard threshold relaxes to the stall break. 0
+    /// (default) keeps full stall margin to contact.
+    pub alpha_guard_release_band_m: f64,
+    /// Speed-floor protection: below this airspeed (m/s) in the
+    /// cruise band the pitch command is driven down regardless
+    /// of attitude estimate — the guard that still works when
+    /// the theta bias hides a stall from the alpha proxy.
+    pub speed_floor_mps: f64,
+    /// Pitch-command reduction per m/s below the speed floor.
+    pub speed_floor_gain_rad_per_mps: f64,
+}
+
+impl Default for AutopilotParams {
+    fn default() -> Self {
+        Self {
+            speed_pitch_gain_rad_per_mps: 0.025,
+            sink_pitch_gain_rad_per_mps: 0.20,
+            pitch_command_tau_s: 0.25,
+            pitch_gain: 0.70,
+            pitch_rate_gain: 0.75,
+            trim_feedforward_rad_per_m: 0.55,
+            trim_integral_rad_per_mps_s: 0.008,
+            trim_integral_limit_rad: 0.04,
+            command_slew_rad_s: 0.6,
+            flare_speed_mps: 7.15,
+            flare_sink_rate_gain_per_s: 0.35,
+            flare_floor_altitude_m: 1.32,
+            flare_start_altitude_m: 2.00,
+            alpha_guard_release_band_m: 0.0,
+            speed_floor_mps: 8.2,
+            speed_floor_gain_rad_per_mps: 0.06,
+        }
+    }
+}
+
+impl AutopilotParams {
+    /// Applies one `--tune ap-*` override; false if unknown.
+    pub fn apply_tune(&mut self, key: &str, value: f64) -> bool {
+        match key {
+            "ap-kv" => self.speed_pitch_gain_rad_per_mps = value,
+            "ap-ksink" => self.sink_pitch_gain_rad_per_mps = value,
+            "ap-theta-tau" => self.pitch_command_tau_s = value,
+            "ap-ktheta" => self.pitch_gain = value,
+            "ap-kq" => self.pitch_rate_gain = value,
+            "ap-kff" => self.trim_feedforward_rad_per_m = value,
+            "ap-ki" => self.trim_integral_rad_per_mps_s = value,
+            "ap-slew" => self.command_slew_rad_s = value,
+            "ap-flare-speed" => self.flare_speed_mps = value,
+            "ap-sink-k" => self.flare_sink_rate_gain_per_s = value,
+            "ap-flare-start" => self.flare_start_altitude_m = value,
+            "ap-guard-release" => self.alpha_guard_release_band_m = value,
+            "ap-vfloor" => self.speed_floor_mps = value,
+            "ap-vfloor-gain" => self.speed_floor_gain_rad_per_mps = value,
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Cascade elevator autopilot (see module docs).
+pub struct ElevatorAutopilot {
+    params: AutopilotParams,
+    schedule: Schedule,
+    limits: AirframeLimits,
+    trim_table: Vec<TrimPoint>,
+    launch_heading_rad: f64,
+    fixed_pilot_position_m: f64,
+    /// Low-passed pitch command (rad).
+    pitch_command_rad: Option<f64>,
+    /// Lagged commanded speed of the launch ramp (m/s).
+    ramped_commanded_speed_mps: Option<f64>,
+    /// Sink rate captured at flare-band entry, capping the
+    /// exponential sink command (entry-step removal, as sf-v5).
+    flare_entry_sink_mps: Option<f64>,
+    /// Low-bandwidth trim integral state (rad incidence).
+    trim_integral_rad: f64,
+    /// Previous elevator command, for the slew limit.
+    previous_elevator_rad: f64,
+}
+
+impl ElevatorAutopilot {
+    pub fn new(
+        trim_table: Vec<TrimPoint>,
+        launch_heading_rad: f64,
+        schedule: Schedule,
+        fixed_pilot_position_m: f64,
+        params: AutopilotParams,
+    ) -> Self {
+        Self {
+            params,
+            schedule,
+            limits: AirframeLimits::default(),
+            trim_table,
+            launch_heading_rad,
+            fixed_pilot_position_m,
+            pitch_command_rad: None,
+            ramped_commanded_speed_mps: None,
+            flare_entry_sink_mps: None,
+            trim_integral_rad: 0.0,
+            previous_elevator_rad: 0.0,
+        }
+    }
+
+    pub fn with_limits(mut self, limits: AirframeLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Commanded airspeed: headwind-corrected cruise, ease-out
+    /// flare ramp to the robust flare speed.
+    fn commanded_speed_mps(&self, altitude_m: f64, headwind_mps: f64) -> f64 {
+        let cruise = self.schedule.effective_cruise_speed_mps(headwind_mps);
+        let start = self.params.flare_start_altitude_m;
+        if altitude_m >= start {
+            cruise
+        } else {
+            let f = ((altitude_m - self.limits.contact_altitude_m)
+                / (start - self.limits.contact_altitude_m))
+                .clamp(0.0, 1.0);
+            let fraction = f * (2.0 - f);
+            self.params.flare_speed_mps + fraction * (cruise - self.params.flare_speed_mps)
+        }
+    }
+}
+
+impl ControlLaw for ElevatorAutopilot {
+    fn step(&mut self, input: &EstimatedState, dt_s: f64) -> ActuatorCommand {
+        let scheduled_speed = self.commanded_speed_mps(input.altitude_m, input.headwind_mps);
+        // Launch ramp on the commanded speed (cruise phase only),
+        // as sf-v5: no step speed error at t = 0.
+        let commanded_speed = if input.altitude_m >= self.params.flare_start_altitude_m {
+            let ramped = self
+                .ramped_commanded_speed_mps
+                .get_or_insert(input.airspeed_mps);
+            let alpha = dt_s / (0.3 + dt_s);
+            *ramped += alpha * (scheduled_speed - *ramped);
+            *ramped
+        } else {
+            self.ramped_commanded_speed_mps = Some(scheduled_speed);
+            scheduled_speed
+        };
+        let (trim_pilot_position_m, trim_pitch_rad, _trim_alpha_rad) =
+            trim_at(&self.trim_table, commanded_speed);
+        let speed_error = commanded_speed - input.airspeed_mps;
+
+        // Outer loop: speed (and flare sink) errors to a pitch
+        // command. Too slow pitches down; sinking faster than
+        // the exponential flare command pitches up.
+        let in_flare = input.altitude_m < self.params.flare_start_altitude_m + 0.5;
+        let mut pitch_command_raw =
+            trim_pitch_rad - self.params.speed_pitch_gain_rad_per_mps * speed_error;
+        if in_flare {
+            let mut sink_command_mps = (self.params.flare_sink_rate_gain_per_s
+                * (input.altitude_m - self.params.flare_floor_altitude_m))
+                .clamp(0.0, 0.35);
+            let entry_sink_mps = *self
+                .flare_entry_sink_mps
+                .get_or_insert(input.sink_mps.max(0.0));
+            sink_command_mps = sink_command_mps.min(entry_sink_mps);
+            pitch_command_raw +=
+                self.params.sink_pitch_gain_rad_per_mps * (input.sink_mps - sink_command_mps);
+        }
+        // Speed-floor protection (cruise band): a theta bias can
+        // hide a stall from both the attitude loop and the alpha
+        // proxy; airspeed cannot be hidden the same way.
+        if !in_flare && input.airspeed_mps < self.params.speed_floor_mps {
+            pitch_command_raw -= self.params.speed_floor_gain_rad_per_mps
+                * (self.params.speed_floor_mps - input.airspeed_mps);
+        }
+        let pitch_command_raw = pitch_command_raw.clamp(-0.12, 0.16);
+        // Pitch-command low-pass: outer-loop noise and estimation
+        // steps reach the elevator only through this filter.
+        let pitch_command = self.pitch_command_rad.get_or_insert(pitch_command_raw);
+        let alpha = dt_s / (self.params.pitch_command_tau_s + dt_s);
+        *pitch_command += alpha * (pitch_command_raw - *pitch_command);
+        let pitch_command = *pitch_command;
+
+        // Trim integral: cruise band only, small errors only,
+        // conditional integration against saturation.
+        let cruise_band = input.altitude_m > self.params.flare_start_altitude_m + 1.0;
+        if cruise_band && speed_error.abs() < 1.5 {
+            let candidate = self.trim_integral_rad
+                + self.params.trim_integral_rad_per_mps_s * speed_error * dt_s;
+            let clamped = candidate.clamp(
+                -self.params.trim_integral_limit_rad,
+                self.params.trim_integral_limit_rad,
+            );
+            // Anti-windup: accept the step only if it does not
+            // push further into the clamp.
+            if clamped == candidate || (candidate - clamped).signum() != speed_error.signum() {
+                self.trim_integral_rad = clamped;
+            }
+        }
+
+        // Inner loop: attitude/rate damper plus trim feedforward
+        // and the absorbed trim offset.
+        let feedforward_rad = self.params.trim_feedforward_rad_per_m
+            * (trim_pilot_position_m - self.fixed_pilot_position_m);
+        let mut elevator_rad = feedforward_rad
+            + self.trim_integral_rad
+            + self.params.pitch_gain * (input.pitch_rad - pitch_command)
+            + self.params.pitch_rate_gain * input.pitch_rate_rad_s;
+        // Stall protection floor on the alpha proxy.
+        let band = self.params.alpha_guard_release_band_m;
+        let guard_threshold = if band > 0.0 {
+            let fraction =
+                ((self.limits.contact_altitude_m + band - input.altitude_m) / band).clamp(0.0, 1.0);
+            ALPHA_GUARD_RAD + fraction * (self.limits.stall_alpha_rad - ALPHA_GUARD_RAD)
+        } else {
+            ALPHA_GUARD_RAD
+        };
+        elevator_rad = elevator_rad.max(alpha_guard_floor_rad(
+            alpha_proxy_rad(input),
+            guard_threshold,
+        ));
+        elevator_rad = elevator_rad.clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD);
+        // ActuatorCommand slew limit.
+        let max_step = self.params.command_slew_rad_s * dt_s;
+        elevator_rad = self.previous_elevator_rad
+            + (elevator_rad - self.previous_elevator_rad).clamp(-max_step, max_step);
+        self.previous_elevator_rad = elevator_rad;
+
+        ActuatorCommand::all(
+            self.fixed_pilot_position_m,
+            elevator_rad,
+            rudder_heading_hold(input, self.launch_heading_rad),
+        )
+    }
+}

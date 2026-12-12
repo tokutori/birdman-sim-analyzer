@@ -848,3 +848,103 @@ fn error_sensitivity_runs() {
         "error sensitivity CSV missing"
     );
 }
+
+#[test]
+fn custom_exit_new_controller_family_runs() {
+    // The 2026-12-12 controller family, custom exit condition:
+    // cascade elevator autopilot (ideal 363.4 m; stage2 with its
+    // default vertical-fusion estimator 348.1 m, close behind the
+    // allocated law's 352.2 m but with a far better Monte Carlo
+    // tail), ideal-tuned ceiling baseline (373.9 m), human-
+    // constrained CG (276.2 m) and fully separated combined
+    // (365.6 m).
+    for (controller, extra, expected) in [
+        ("elevator-autopilot", vec![], "distance (ground): 363.4 m"),
+        (
+            "elevator-autopilot",
+            vec!["--realworld", "stage2"],
+            "distance (ground): 348.1 m",
+        ),
+        ("elevator-ideal-tuned", vec![], "distance (ground): 373.9 m"),
+        ("cg-human", vec![], "distance (ground): 276.2 m"),
+        ("combined-separated", vec![], "distance (ground): 365.6 m"),
+    ] {
+        let out_dir = temp_dir(&format!("out-{controller}-{}", extra.len()));
+        let output = binary()
+            .args([
+                "--custom-exit",
+                "--exit-speed",
+                "8.0",
+                "--exit-altitude",
+                "11.0",
+                "--exit-pitch-deg",
+                "-5",
+                "--headwind",
+                "2",
+                "--controller",
+                controller,
+            ])
+            .args(&extra)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .output()
+            .expect("binary runs");
+        assert!(
+            output.status.success(),
+            "{controller} {extra:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected),
+            "{controller} {extra:?}: expected {expected} in {stdout}"
+        );
+    }
+}
+
+#[test]
+fn division_mask_constrains_any_law() {
+    // Division = actuator mask + observation spec only: the
+    // cascade autopilot under the CG-only mask cannot move the
+    // elevator, so it flies the hands-off trajectory (its CG
+    // demand is the fixed pilot position), and the sf-v5 law
+    // under the combined mask is the former auto mode.
+    let out_dir = temp_dir("out-mask-orthogonal");
+    let output = binary()
+        .args([
+            "--custom-exit",
+            "--exit-speed",
+            "8.0",
+            "--exit-altitude",
+            "11.0",
+            "--exit-pitch-deg",
+            "-5",
+            "--headwind",
+            "2",
+            "--division",
+            "cg-only",
+            "--controller",
+            "elevator-autopilot",
+            "--out-dir",
+        ])
+        .arg(&out_dir)
+        .output()
+        .expect("binary runs");
+    assert!(
+        output.status.success(),
+        "masked autopilot failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("distance (ground): 294.2 m"),
+        "autopilot under CG-only mask should equal hands-off: {stdout}"
+    );
+    let csv = std::fs::read_to_string(out_dir.join("sim-elevator-autopilot-custom.csv"))
+        .expect("read masked autopilot CSV");
+    for line in csv.lines().skip(1) {
+        let fields: Vec<&str> = line.split(',').collect();
+        assert_eq!(fields[7], "0.00", "elevator moved under CG-only mask");
+        assert_eq!(fields[8], "0.00", "rudder moved under CG-only mask");
+    }
+}

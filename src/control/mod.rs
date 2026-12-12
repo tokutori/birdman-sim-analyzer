@@ -1,169 +1,338 @@
-//! External automatic controller flying the physics model through the same
-//! channels the real aircraft offers, mirroring how the measured flight was
-//! flown:
+//! Control layer: the controller contract and the laws behind it.
 //!
-//! - **CG movement** (pilot longitudinal position) is the primary pitch and
-//!   speed channel: a state-feedback speed law around the trim pilot
-//!   position of a commanded-speed schedule (cruise speed raised in a
-//!   headwind for ground-glide range, flaring to a lower speed near the
-//!   water with an ease-out ramp entry). The law is proportional on speed error
-//!   with phase lead from the filtered speed derivative, pitch rate and
-//!   pitch-attitude error, plus an angle-of-attack guard term. There is no
-//!   integral term: pilot position sets the trim speed directly, so
-//!   proportional feedback alone has no steady-state speed error, and the
-//!   integral only added phase lag that excited the phugoid through the
-//!   pilot travel speed/acceleration limits.
-//! - **Elevator** (tail incidence) is available in the physics tick as an
-//!   external final-angle request: a pitch-attitude hold with pitch-rate
-//!   damping around the trim pitch of the commanded speed, plus an
-//!   angle-of-attack guard that unloads the wing near the stall.
-//! - **Rudder**: heading hold around the launch heading. In the measured
-//!   flight the rudder servo channel stayed fixed within about ±0.1°, so
-//!   this law is expected to stay near neutral in calm air.
+//! The division (see [`crate::division`]) constrains only the data
+//! a controller may obtain and the actuators it may move; it does
+//! not reach into controller internals. Accordingly:
 //!
-//! Two controller variants are kept selectable (`--controller`) so the
-//! same physics model can be flown under either law for comparison:
-//! [`ControllerKind::StateFeedback`] (the current distance-strategy law
-//! described above, the default) and [`ControllerKind::LegacyPi`] (the
-//! previous PI speed hold, preserved verbatim in gains and structure).
-//! Hands-off flight (no controller) is a flight mode, not a variant.
+//! - A controller receives an [`Observation`]: either the true
+//!   state ([`IdealState`], including sink rate and angle of
+//!   attack) or a raw [`SensorFrame`], in which sink rate and
+//!   angle of attack do not exist as fields. Estimating them is
+//!   the controller's own work (see [`estimator`]).
+//! - A controller returns an [`ActuatorCommand`] whose channels
+//!   are optional: `None` is "no demand on this channel". The
+//!   runner overwrites channels the division mask disallows with
+//!   fixed values unconditionally, so a law cannot move a channel
+//!   outside its division even by commanding it.
+//! - Laws ([`laws`]) are pure state machines from
+//!   [`EstimatedState`] to [`ActuatorCommand`]; the wrappers in
+//!   [`estimator`] adapt them to the observation spec. Which law
+//!   flies, with what parameters and presets, is decided by the
+//!   factory in `main`, never by the division or the runner.
 //!
-//! Sign conventions were verified against the physics model itself (see
-//! `docs` in README): a forward (positive) pilot position lowers the trim
-//! angle of attack and raises the trim speed; the elevator and rudder signs
-//! are those measured by the `--probe` mode of this crate.
+//! Pure Rust (primitive types only, no physics-crate dependency),
+//! so the control layer can be lifted into a `no_std` crate for
+//! the real aircraft or the simulator ABI.
 
-pub mod cg_only;
-pub mod combined;
-pub mod common;
-pub mod elevator_only;
+pub mod estimator;
+pub mod laws;
 
-#[allow(unused_imports)]
-pub use cg_only::legacy_pi::LegacyPiController;
-#[allow(unused_imports)]
-pub use cg_only::state_feedback::{
-    Allocation, AllocationParams, AutoController, Feedback, FlareShape, Gains, Schedule,
-    StateFeedbackRevision,
-};
-#[allow(unused_imports)]
-pub use common::{AirframeLimits, Command, ControllerInput, Sensors, TrimPoint, wrap_pi};
-
-/// Which pitch channels a flight may move: the control division,
-/// orthogonal to the control law and to the observation condition.
-/// The runner (actuator layer) enforces the division by locking
-/// the fixed channels; the law only allocates its output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Division {
-    /// CG movement only; tail fixed at trim.
-    CgOnly,
-    /// Elevator only; pilot position fixed.
-    ElevatorOnly,
-    /// CG movement and elevator together.
-    Combined,
-    /// No control: pilot and tail fixed.
-    HandsOff,
-    /// Full automatic: CG law plus elevator attitude hold and
-    /// rudder heading hold (the comparison-mode division).
-    Auto,
+/// Estimated state consumed by a control law once per update: the
+/// output of the controller's own estimation (true values under
+/// ideal observation, sensor-fusion estimates otherwise). The law
+/// reads nothing else about the world; in particular the headwind
+/// the schedule corrects for is an estimate carried here, not a
+/// gain, and `alpha_rad` is `None` whenever no angle-of-attack
+/// sensor exists.
+#[derive(Clone, Copy, Debug)]
+pub struct EstimatedState {
+    /// Air-relative speed at the composite CG (m/s).
+    pub airspeed_mps: f64,
+    /// Composite-CG altitude above the water plane (m).
+    pub altitude_m: f64,
+    /// Body pitch angle (rad, nose-up positive).
+    pub pitch_rad: f64,
+    /// Body heading angle (rad).
+    pub heading_rad: f64,
+    /// Body pitch rate q (rad/s).
+    pub pitch_rate_rad_s: f64,
+    /// Body yaw rate r (rad/s).
+    pub yaw_rate_rad_s: f64,
+    /// Datum angle of attack (rad), when measured/known.
+    pub alpha_rad: Option<f64>,
+    /// Composite-CG sink rate (m/s, positive = descending),
+    /// estimated where it is not directly known.
+    pub sink_mps: f64,
+    /// Estimated uniform headwind (m/s, positive = headwind) the
+    /// cruise schedule corrects for.
+    pub headwind_mps: f64,
 }
 
-impl Division {
-    /// Parses the `--division` command-line value.
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "cg-only" => Some(Self::CgOnly),
-            "elevator-only" => Some(Self::ElevatorOnly),
-            "combined" | "cg-plus-elevator" => Some(Self::Combined),
-            "hands-off" => Some(Self::HandsOff),
-            "auto" => Some(Self::Auto),
-            _ => None,
-        }
-    }
+/// True state handed to the controller under ideal observation:
+/// everything in [`EstimatedState`], known exactly.
+#[derive(Clone, Copy, Debug)]
+pub struct IdealState {
+    pub airspeed_mps: f64,
+    pub altitude_m: f64,
+    pub pitch_rad: f64,
+    pub heading_rad: f64,
+    pub pitch_rate_rad_s: f64,
+    pub yaw_rate_rad_s: f64,
+    pub alpha_rad: Option<f64>,
+    pub sink_mps: f64,
+    pub headwind_mps: f64,
+}
 
-    /// The `--division` command-line value naming this division.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::CgOnly => "cg-only",
-            Self::ElevatorOnly => "elevator-only",
-            Self::Combined => "combined",
-            Self::HandsOff => "hands-off",
-            Self::Auto => "auto",
+impl IdealState {
+    pub fn to_estimated(self) -> EstimatedState {
+        EstimatedState {
+            airspeed_mps: self.airspeed_mps,
+            altitude_m: self.altitude_m,
+            pitch_rad: self.pitch_rad,
+            heading_rad: self.heading_rad,
+            pitch_rate_rad_s: self.pitch_rate_rad_s,
+            yaw_rate_rad_s: self.yaw_rate_rad_s,
+            alpha_rad: self.alpha_rad,
+            sink_mps: self.sink_mps,
+            headwind_mps: self.headwind_mps,
         }
     }
 }
 
-/// A flight controller: estimated state in, channel command out.
-/// Pure computation; observation, estimation and actuation live in
-/// the simulation layers around it, so the same controller runs
-/// under ideal and realistic observation unchanged.
+/// One raw sensor frame: what the real aircraft's instruments
+/// report. There is deliberately no sink-rate or angle-of-attack
+/// field — no sensor measures them, so they cannot leak into a
+/// controller as truth; the controller's estimator derives them.
+#[derive(Clone, Copy, Debug)]
+pub struct SensorFrame {
+    /// Gyro pitch rate q (rad/s), with bias and vibration noise.
+    pub pitch_rate_rad_s: f64,
+    /// Attitude pitch (rad), with bias and noise.
+    pub pitch_rad: f64,
+    /// Pitot airspeed (m/s), lagged, with zero drift and noise.
+    pub airspeed_mps: f64,
+    /// Rangefinder altitude (m), with bias, noise, spikes,
+    /// dropouts and slant-range error.
+    pub altitude_m: f64,
+    /// Headwind estimate input (m/s): pitot airspeed minus
+    /// delayed GNSS ground speed, as reported to the controller.
+    pub headwind_mps: f64,
+    /// Vertical specific force (m/s², down positive) from the IMU
+    /// accelerometer, with bias and vibration noise.
+    pub specific_force_down_mps2: f64,
+    /// Heading (rad). The rudder channel is not the subject of
+    /// the constraint evaluation, so heading/yaw are reported
+    /// exactly, as before.
+    pub heading_rad: f64,
+    /// Yaw rate r (rad/s), reported exactly (see heading).
+    pub yaw_rate_rad_s: f64,
+}
+
+/// What the division's observation spec delivers to the
+/// controller each tick.
+#[derive(Clone, Copy, Debug)]
+pub enum Observation {
+    Ideal(IdealState),
+    Sensors(SensorFrame),
+}
+
+/// One controller output. Each channel is optional: `None` makes
+/// no demand, and the runner holds the channel at its fixed
+/// value. Channels the division mask disallows are overwritten
+/// with the fixed values by the runner regardless of the demand.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ActuatorCommand {
+    /// Desired pilot (CG) position (m).
+    pub pilot_position_m: Option<f64>,
+    /// Elevator incidence request (rad).
+    pub elevator_rad: Option<f64>,
+    /// Rudder incidence request (rad).
+    pub rudder_rad: Option<f64>,
+}
+
+impl ActuatorCommand {
+    /// Demand on every channel.
+    pub const fn all(pilot_position_m: f64, elevator_rad: f64, rudder_rad: f64) -> Self {
+        Self {
+            pilot_position_m: Some(pilot_position_m),
+            elevator_rad: Some(elevator_rad),
+            rudder_rad: Some(rudder_rad),
+        }
+    }
+
+    /// No demand on any channel.
+    pub const fn none() -> Self {
+        Self {
+            pilot_position_m: None,
+            elevator_rad: None,
+            rudder_rad: None,
+        }
+    }
+}
+
+/// A flight controller as the runner sees it: an observation in,
+/// optionally a new command out. `None` means "no new command
+/// this tick" (a sampled controller between updates); the runner
+/// holds the previous command through its delay queue. The
+/// controller owns its estimation, sampling and law; the runner
+/// owns the plant, the sensors, the actuator layer and the
+/// division mask.
 pub trait FlightController {
-    /// Advances the controller by one step of `dt_s` seconds.
-    fn step(&mut self, input: &ControllerInput, dt_s: f64) -> Command;
+    fn step(&mut self, observation: &Observation, dt_s: f64) -> Option<ActuatorCommand>;
 }
 
-/// Which CG speed law flies the aircraft. Both variants share the
-/// elevator attitude hold and rudder heading hold; they differ only in
-/// the CG channel and the commanded-speed schedule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ControllerKind {
-    /// State-feedback CG speed control around a commanded-speed
-    /// schedule (cruise, flaring near the water), at one revision.
-    StateFeedback(StateFeedbackRevision),
-    /// Previous law, preserved for same-model comparison: PI speed hold
-    /// at one fixed commanded airspeed around that speed's trim pilot
-    /// position, with no flare schedule. Its integral term's phase lag
-    /// excited the phugoid (airspeed std-dev about 0.36 m/s in cruise,
-    /// 387 m from the Ryukai exit in CG-only mode, against 486 m and
-    /// below 0.01 m/s for the state-feedback law).
-    LegacyPi,
-    /// Elevator-only division: the current state-feedback law
-    /// (sf-v5 schedule and gains) allocated entirely to the
-    /// elevator, pilot position fixed at the exit-speed trim.
-    ElevatorOnly,
-    /// Combined division: the current state-feedback law split by
-    /// frequency — trim feedforward and proportional speed term
-    /// on the CG, damping terms on the elevator.
-    Combined,
+/// A control law: estimated state in, channel demand out. Pure
+/// computation; observation handling and estimation live in the
+/// wrappers around it, so the same law runs under ideal and
+/// realistic observation unchanged.
+pub trait ControlLaw {
+    fn step(&mut self, state: &EstimatedState, dt_s: f64) -> ActuatorCommand;
 }
 
-impl Default for ControllerKind {
+impl ControlLaw for Box<dyn ControlLaw> {
+    fn step(&mut self, state: &EstimatedState, dt_s: f64) -> ActuatorCommand {
+        (**self).step(state, dt_s)
+    }
+}
+
+/// Nominal (design) aircraft knowledge a controller may be built
+/// with: the trim table and airframe limits of the design
+/// aircraft, never of the as-built plant the runner flies. The
+/// factory assembles it from the nominal aircraft data; error
+/// draws perturb the plant only, so manufacturing error shows up
+/// as trim error the law must absorb.
+#[derive(Clone, Debug)]
+pub struct NominalAircraftInfo {
+    /// Trim table sorted by speed, for feedforward interpolation.
+    pub trim_table: Vec<TrimPoint>,
+    /// Airframe limits (contact altitude, stall break, travel).
+    pub limits: AirframeLimits,
+    /// Trim point at the commanded/target speed.
+    pub target_trim: TrimPoint,
+    /// Pilot position (m) the flight starts from: the exit-speed
+    /// trim position (falling back to the target trim when the
+    /// exit speed has no usable static solution). Also the fixed
+    /// value the runner holds the CG channel at when the mask
+    /// disallows CG movement, unless the scenario overrides it.
+    pub initial_pilot_position_m: f64,
+    /// Launch heading (rad) for the rudder heading hold.
+    pub launch_heading_rad: f64,
+}
+
+/// Angle-of-attack guard threshold (rad). The bundled polar stalls at
+/// the bundled polar stall break (see [`AirframeLimits::stall_alpha_rad`]); the guard starts unloading
+/// at 0.130 rad.
+pub(crate) const ALPHA_GUARD_RAD: f64 = 0.130;
+/// Elevator angle-of-attack guard floor gain (rad of incidence per
+/// rad of alpha beyond the threshold): an independent stall
+/// protection floor on the elevator channel, deliberately much
+/// stronger than the law's allocated guard term (equivalent gain
+/// 0.90 rad/m times CG guard 0.30 m/rad = 0.27 rad/rad). The
+/// asymmetry is measured, not accidental: in the ideal divisions
+/// the floor never binds (removing it leaves elevator-only
+/// 372.6 m and combined 368.9 m unchanged), while under estimator
+/// errors (real-world stage 2) removing it costs about 10 m
+/// (351.9 m to 341.7 m). Unifying the guard into the allocation
+/// would trade that protection for channel symmetry.
+pub(crate) const ELEVATOR_ALPHA_GUARD_FLOOR_GAIN: f64 = 6.0;
+/// Elevator request clamp, inside the ±0.2 rad structural stop (rad).
+pub(crate) const ELEVATOR_LIMIT_RAD: f64 = 0.19;
+/// Rudder request clamp for the heading hold (rad). Deliberately small: the
+/// measured rudder channel stayed near its neutral throughout the flight.
+pub(crate) const RUDDER_LIMIT_RAD: f64 = 0.06;
+/// Pilot-position command clamp (m), inside the physical travel
+/// the physical travel (see [`AirframeLimits::pilot_travel_limit_m`]).
+pub(crate) const PILOT_COMMAND_LIMIT_M: f64 = 0.38;
+/// Time constant (s) of the airspeed-derivative low-pass filter.
+pub(crate) const SPEED_DERIVATIVE_TAU_S: f64 = 0.30;
+
+/// One trim-table row: commanded speed, trim pilot position, trim pitch.
+#[derive(Clone, Copy, Debug)]
+pub struct TrimPoint {
+    pub speed_mps: f64,
+    pub pilot_position_m: f64,
+    pub pitch_rad: f64,
+    /// Trim datum angle of attack (rad) at this speed.
+    pub alpha_rad: f64,
+}
+
+/// Airframe limits the control law needs, supplied by the runner
+/// from the aircraft data so this layer stays independent of the
+/// aircraft and physics crates. The default is the bundled
+/// REWRITE aircraft.
+#[derive(Clone, Copy, Debug)]
+pub struct AirframeLimits {
+    /// Composite-CG altitude at water contact (m).
+    pub contact_altitude_m: f64,
+    /// Stall-break datum angle of attack (rad).
+    pub stall_alpha_rad: f64,
+    /// Physical pilot travel limit (m, symmetric).
+    pub pilot_travel_limit_m: f64,
+}
+
+impl Default for AirframeLimits {
     fn default() -> Self {
-        Self::StateFeedback(StateFeedbackRevision::default())
+        Self {
+            contact_altitude_m: 1.32,
+            stall_alpha_rad: 0.14921760787408836,
+            pilot_travel_limit_m: 0.4,
+        }
     }
 }
 
-impl ControllerKind {
-    /// Parses the `--controller` command-line value: `legacy-pi`, or
-    /// `state-feedback` / a state-feedback revision name.
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "legacy-pi" => Some(Self::LegacyPi),
-            "elevator-only" => Some(Self::ElevatorOnly),
-            "cg-plus-elevator" => Some(Self::Combined),
-            _ => StateFeedbackRevision::parse(value).map(Self::StateFeedback),
+/// Wraps an angle to [-pi, pi].
+pub fn wrap_pi(angle: f64) -> f64 {
+    let mut wrapped = angle % std::f64::consts::TAU;
+    if wrapped > std::f64::consts::PI {
+        wrapped -= std::f64::consts::TAU;
+    } else if wrapped < -std::f64::consts::PI {
+        wrapped += std::f64::consts::TAU;
+    }
+    wrapped
+}
+
+/// Feedforward trim pilot position, pitch and alpha at a commanded
+/// speed, linearly interpolated over the trim table (clamped at
+/// the ends). Shared by the newer division controllers; the
+/// state-feedback law keeps its own copy so its established
+/// numbers cannot drift through this helper.
+pub fn trim_at(table: &[TrimPoint], speed_mps: f64) -> (f64, f64, f64) {
+    if speed_mps <= table[0].speed_mps {
+        return (
+            table[0].pilot_position_m,
+            table[0].pitch_rad,
+            table[0].alpha_rad,
+        );
+    }
+    for pair in table.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if speed_mps <= b.speed_mps {
+            let f = (speed_mps - a.speed_mps) / (b.speed_mps - a.speed_mps);
+            return (
+                a.pilot_position_m + f * (b.pilot_position_m - a.pilot_position_m),
+                a.pitch_rad + f * (b.pitch_rad - a.pitch_rad),
+                a.alpha_rad + f * (b.alpha_rad - a.alpha_rad),
+            );
         }
     }
+    let last = table[table.len() - 1];
+    (last.pilot_position_m, last.pitch_rad, last.alpha_rad)
+}
 
-    /// The division this law flies in the custom-exit comparison.
-    /// State-feedback revisions and the legacy PI are CG laws (the
-    /// runner may also fly them in the auto division); the
-    /// elevator-only and combined entries are divisions of the
-    /// current state-feedback law.
-    pub const fn division(self) -> Division {
-        match self {
-            Self::StateFeedback(_) | Self::LegacyPi => Division::CgOnly,
-            Self::ElevatorOnly => Division::ElevatorOnly,
-            Self::Combined => Division::Combined,
-        }
-    }
+/// Rudder heading hold shared by the division controllers
+/// (probe-verified sign: positive rudder turns left).
+pub fn rudder_heading_hold(input: &EstimatedState, launch_heading_rad: f64) -> f64 {
+    let heading_error = wrap_pi(launch_heading_rad - input.heading_rad);
+    (-0.6 * heading_error + 0.4 * input.yaw_rate_rad_s).clamp(-RUDDER_LIMIT_RAD, RUDDER_LIMIT_RAD)
+}
 
-    /// The `--controller` command-line value naming this variant.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::StateFeedback(revision) => revision.name(),
-            Self::LegacyPi => "legacy-pi",
-            Self::ElevatorOnly => "elevator-only",
-            Self::Combined => "cg-plus-elevator",
-        }
+/// Alpha proxy from estimated pitch, sink and airspeed
+/// (`alpha ~= theta - gamma`): the only angle-of-attack estimate
+/// the real aircraft's sensor set supports.
+pub fn alpha_proxy_rad(input: &EstimatedState) -> f64 {
+    let horizontal = (input.airspeed_mps * input.airspeed_mps - input.sink_mps * input.sink_mps)
+        .max(0.0)
+        .sqrt();
+    input.pitch_rad - (-input.sink_mps).atan2(horizontal.max(1.0))
+}
+
+/// Independent elevator stall-protection floor: beyond the guard
+/// threshold the elevator request is at least the unload
+/// deflection. Same floor the state-feedback law applies.
+pub fn alpha_guard_floor_rad(alpha_rad: f64, threshold_rad: f64) -> f64 {
+    if alpha_rad > threshold_rad {
+        (ELEVATOR_ALPHA_GUARD_FLOOR_GAIN * (alpha_rad - threshold_rad)).min(ELEVATOR_LIMIT_RAD)
+    } else {
+        -ELEVATOR_LIMIT_RAD
     }
 }

@@ -5,6 +5,8 @@
 mod aircraft;
 mod analysis;
 mod control;
+mod division;
+mod factory;
 mod sim;
 
 use std::error::Error;
@@ -16,13 +18,124 @@ use analysis::measured::{load_measured, load_measured_csv};
 use analysis::metrics::{
     FlightMetrics, SeriesPoint, TransientAnalysis, analyze_transient, compute_metrics,
 };
-use control::{ControllerKind, Division, Gains};
-use sim::realworld::{ERROR_ITEMS, RealWorldConfig, RwChannel, error_draws};
-use sim::{
-    ExitState, FlightMode, FlightRun, RYUKAI_EXIT_STATE, RunSpec, run_flight, run_flight_mode,
-    run_flight_mode_from_headwind_controller, run_flight_mode_gains,
-    run_flight_mode_gains_controller,
+use control::estimator::EstimatorKind;
+use division::{ActuatorMask, Division, ObservationSpec};
+use factory::{
+    BuildSpec, ControllerKind, ControllerOptions, TUNE_KEYS, build_controller, nominal_info,
 };
+use sim::realworld::{ERROR_ITEMS, RealWorldConfig, RwChannel, error_draws};
+use sim::{ExitState, FlightRun, RYUKAI_EXIT_STATE, RunSpec, run_flight};
+
+/// One scenario selection from the command line: plant
+/// conditions, the division's observation spec, and the
+/// controller preset paired with them. The three are separate
+/// axes (conditions / data / controller configuration); the
+/// stage presets set them together as established.
+#[derive(Clone, Copy)]
+struct Scenario {
+    conditions: Option<RealWorldConfig>,
+    observation: ObservationSpec,
+    options: ControllerOptions,
+}
+
+impl Scenario {
+    fn none() -> Self {
+        Self {
+            conditions: None,
+            observation: ObservationSpec::Ideal,
+            options: ControllerOptions::default(),
+        }
+    }
+
+    fn preset(name: &str) -> Option<Self> {
+        let conditions = RealWorldConfig::preset(name)?;
+        let realistic = matches!(name, "stage2" | "stage3");
+        Some(Self {
+            conditions: Some(conditions),
+            observation: if realistic {
+                ObservationSpec::RealisticSensors
+            } else {
+                ObservationSpec::Ideal
+            },
+            options: if realistic {
+                ControllerOptions::realistic()
+            } else {
+                ControllerOptions::default()
+            },
+        })
+    }
+
+    fn stage2() -> Self {
+        Self::preset("stage2").expect("stage2 preset exists")
+    }
+
+    fn stage3() -> Self {
+        Self::preset("stage3").expect("stage3 preset exists")
+    }
+
+    fn only_channel(channel: RwChannel) -> Self {
+        let conditions = Some(RealWorldConfig::only_channel(channel));
+        match channel {
+            // Sensor channels: realistic observation, estimator
+            // on, law updated every tick (as established for the
+            // single-channel diagnostics).
+            RwChannel::Imu | RwChannel::Airspeed | RwChannel::Altitude | RwChannel::Wind => Self {
+                conditions,
+                observation: ObservationSpec::RealisticSensors,
+                options: ControllerOptions::default(),
+            },
+            // Delay channel: true state, 50 Hz sampled law.
+            RwChannel::Delay => Self {
+                conditions,
+                observation: ObservationSpec::Ideal,
+                options: ControllerOptions {
+                    sample_period_s: Some(0.02),
+                    ..ControllerOptions::default()
+                },
+            },
+            // Alpha-free is a controller preset under ideal
+            // observation; the plant stays stage 1.
+            RwChannel::AlphaFree => Self {
+                conditions,
+                observation: ObservationSpec::Ideal,
+                options: ControllerOptions {
+                    alpha_free: true,
+                    ..ControllerOptions::default()
+                },
+            },
+        }
+    }
+}
+
+/// Flies one ideal-conditions flight with the given law under
+/// the given mask (the comparison and log-file modes).
+#[allow(clippy::too_many_arguments)]
+fn fly_ideal(
+    kind: ControllerKind,
+    mask: ActuatorMask,
+    target_speed_mps: f64,
+    constant_speed_mps: Option<f64>,
+    exit: ExitState,
+    fixed_pilot_position_m: Option<f64>,
+) -> Result<FlightRun, Box<dyn Error>> {
+    run_flight(RunSpec {
+        division: Division::new(mask, ObservationSpec::Ideal),
+        controller: build_controller(&BuildSpec {
+            kind,
+            target_speed_mps,
+            constant_speed_mps,
+            exit,
+            observation: ObservationSpec::Ideal,
+            options: ControllerOptions::default(),
+            tune: &[],
+        }),
+        exit,
+        headwind_mps: 0.0,
+        target_speed_mps,
+        fixed_pilot_position_m,
+        conditions: RealWorldConfig::ideal(),
+    })
+}
 
 /// Commanded airspeed of the best-glide run (m/s): the rebuilt aircraft's
 /// best-glide speed from its steady-glide polar.
@@ -79,14 +192,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut custom_exit = false;
     let mut controller_kind = ControllerKind::default();
     let mut controller_explicit = false;
-    let mut division: Option<Division> = None;
+    let mut division: Option<ActuatorMask> = None;
     let mut sensors: Option<bool> = None; // Some(true) = realistic
-    let mut realworld: Option<RealWorldConfig> = None;
+    let mut scenario = Scenario::none();
     let mut monte_carlo: Option<usize> = None;
     let mut monte_carlo_lhs = false;
     let mut error_sensitivity = false;
     let mut rw_seed: u64 = 1;
     let mut rw_seed_explicit = false;
+    let mut tune: Vec<(String, f64)> = Vec::new();
+    let mut estimator_kind: Option<EstimatorKind> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -131,12 +246,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let value = iter.next().ok_or("--controller needs a value")?;
                 controller_explicit = true;
                 controller_kind = ControllerKind::parse(value).ok_or_else(|| {
-                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, or cg-plus-elevator)")
+                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, cg-plus-elevator, elevator-autopilot, elevator-ideal-tuned, cg-human, or combined-separated)")
                 })?;
             }
             "--division" => {
                 let value = iter.next().ok_or("--division needs a value")?;
-                division = Some(Division::parse(value).ok_or_else(|| {
+                division = Some(ActuatorMask::parse(value).ok_or_else(|| {
                     format!("unknown division: {value} (cg-only, elevator-only, combined, hands-off, or auto)")
                 })?);
             }
@@ -152,16 +267,23 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             "--realworld" => {
                 let value = iter.next().ok_or("--realworld needs a value")?;
-                realworld = Some(RealWorldConfig::preset(value).ok_or_else(|| {
+                scenario = Scenario::preset(value).ok_or_else(|| {
                     format!("unknown realworld preset: {value} (ideal, stage1, stage2, or stage3)")
-                })?);
+                })?;
             }
             "--rw-only" => {
                 let value = iter.next().ok_or("--rw-only needs a value")?;
                 let channel = RwChannel::parse(value).ok_or_else(|| {
                     format!("unknown rw channel: {value} (imu, airspeed, altitude, wind, delay, or alpha-free)")
                 })?;
-                realworld = Some(RealWorldConfig::only_channel(channel));
+                scenario = Scenario::only_channel(channel);
+            }
+            "--estimator" => {
+                let value = iter.next().ok_or("--estimator needs a value")?;
+                estimator_kind =
+                    Some(EstimatorKind::parse(value).ok_or_else(|| {
+                        format!("unknown estimator: {value} (legacy or vertical)")
+                    })?);
             }
             "--rw-seed" => {
                 rw_seed = iter
@@ -169,6 +291,24 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .and_then(|v| v.parse().ok())
                     .ok_or("--rw-seed needs an integer value")?;
                 rw_seed_explicit = true;
+            }
+            "--tune" => {
+                let value = iter.next().ok_or("--tune needs key=value")?;
+                let (key, raw) = value.split_once('=').ok_or("--tune needs key=value")?;
+                if !TUNE_KEYS.contains(&key) {
+                    return Err(format!(
+                        "unknown tune key: {key} (one of {})",
+                        TUNE_KEYS.join(", ")
+                    )
+                    .into());
+                }
+                let parsed: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("--tune {key} needs a numeric value, got: {raw}"))?;
+                if !parsed.is_finite() {
+                    return Err(format!("--tune {key} needs a finite value").into());
+                }
+                tune.push((key.to_string(), parsed));
             }
             "--monte-carlo-lhs" => monte_carlo_lhs = true,
             "--error-sensitivity" => error_sensitivity = true,
@@ -183,28 +323,38 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 monte_carlo = Some(count);
             }
+            // Controller-preset overrides (the --rw- prefix is
+            // historical: these tune the controller, not the
+            // plant). Without an explicit scenario they select
+            // the stage-2 base, as established.
             "--rw-gain-scale" => {
                 let scale: f64 = parse_finite(iter.next(), "--rw-gain-scale")?;
-                let mut config = realworld.unwrap_or_else(RealWorldConfig::stage2);
-                config.gain_scale = scale;
-                realworld = Some(config);
+                if scenario.conditions.is_none() {
+                    scenario = Scenario::stage2();
+                }
+                scenario.options.gain_scale = scale;
             }
             "--rw-flare-speed" => {
                 let speed: f64 = parse_finite(iter.next(), "--rw-flare-speed")?;
-                let mut config = realworld.unwrap_or_else(RealWorldConfig::stage2);
-                config.flare_speed_override_mps = speed;
-                realworld = Some(config);
+                if scenario.conditions.is_none() {
+                    scenario = Scenario::stage2();
+                }
+                scenario.options.flare_speed_override_mps = Some(speed);
             }
             "--rw-no-guard-release" => {
-                let mut config = realworld.unwrap_or_else(RealWorldConfig::stage2);
-                config.alpha_guard_release = false;
-                realworld = Some(config);
+                if scenario.conditions.is_none() {
+                    scenario = Scenario::stage2();
+                }
+                scenario.options.alpha_guard_release = false;
             }
             "--trim-drag-k" => {
                 let k: f64 = parse_finite(iter.next(), "--trim-drag-k")?;
-                let mut config = realworld.unwrap_or_else(RealWorldConfig::stage1);
-                config.trim_drag_k_tail = k;
-                realworld = Some(config);
+                if scenario.conditions.is_none() {
+                    scenario = Scenario::preset("stage1").expect("stage1 preset exists");
+                }
+                if let Some(conditions) = &mut scenario.conditions {
+                    conditions.trim_drag_k_tail = k;
+                }
             }
             other => return Err(format!("unknown argument: {other}").into()),
         }
@@ -223,11 +373,17 @@ fn run() -> Result<(), Box<dyn Error>> {
     if error_sensitivity && monte_carlo.is_some() {
         return Err("--error-sensitivity and --monte-carlo are mutually exclusive".into());
     }
-    if realworld.is_some() && !custom_exit {
+    if scenario.conditions.is_some() && !custom_exit {
         return Err("--realworld/--rw-* require --custom-exit".into());
     }
     if headwind != 0.0 && !custom_exit {
         return Err("--headwind requires --custom-exit".into());
+    }
+    if !tune.is_empty() && !custom_exit {
+        return Err("--tune requires --custom-exit".into());
+    }
+    if estimator_kind.is_some() && !custom_exit {
+        return Err("--estimator requires --custom-exit".into());
     }
     if custom_exit && log_file.is_some() {
         return Err("--custom-exit and --log-file are mutually exclusive".into());
@@ -241,28 +397,35 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .into(),
         );
     }
-    // The elevator/combined divisions exist only in --custom-exit:
-    // the comparison and log-file modes fly fixed Auto/CgOnly flight
-    // modes, whose runner discards the elevator channel, so accepting
-    // a division controller there would silently fly hands-off under
-    // the division's label. Reject before any data is loaded; the
-    // simulate-side combination check remains as a second guard.
+    // The comparison and log-file modes fly fixed masks (combined
+    // for the auto comparison, CG-only for the log comparison)
+    // under their established labels, so laws whose home mask is
+    // neither are rejected there rather than flown under a label
+    // that does not describe them. In --custom-exit any law may
+    // fly under any mask.
     if !custom_exit
         && matches!(
             controller_kind,
-            ControllerKind::ElevatorOnly | ControllerKind::Combined
+            ControllerKind::ElevatorOnly
+                | ControllerKind::Combined
+                | ControllerKind::ElevatorAutopilot
+                | ControllerKind::ElevatorIdealTuned
+                | ControllerKind::CombinedSeparated
         )
     {
         return Err(format!(
-            "--controller {} requires --custom-exit (the comparison and --log-file modes fly the auto/CG-only divisions)",
+            "--controller {} requires --custom-exit (the comparison and --log-file modes fly the combined/CG-only masks)",
             controller_kind.name()
         )
         .into());
     }
-    // Orthogonal axes: --division (which channels move),
-    // --controller (which law), --sensors (observation condition).
-    // The legacy --controller elevator-only / cg-plus-elevator
-    // forms remain accepted and name the division, as before.
+    // Orthogonal axes: --division (which channels may move),
+    // --controller (which law), --sensors (what data it may
+    // obtain). No axis restricts another: any law may fly under
+    // any mask, and the runner enforces the mask. The defaults
+    // only fill in what the command line left open — a division
+    // without a controller selects the established law for that
+    // mask, a controller without a division flies its home mask.
     if division.is_some() && !custom_exit {
         return Err("--division requires --custom-exit".into());
     }
@@ -270,65 +433,32 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("--sensors requires --custom-exit".into());
     }
     if let Some(realistic) = sensors {
-        if realworld.is_some() {
+        if scenario.conditions.is_some() {
             return Err("--sensors and --realworld/--rw-* are mutually exclusive".into());
         }
-        realworld = Some(if realistic {
-            RealWorldConfig::stage2()
+        scenario = if realistic {
+            Scenario::stage2()
         } else {
-            RealWorldConfig::ideal()
-        });
+            Scenario::preset("ideal").expect("ideal preset exists")
+        };
     }
-    if let Some(division) = division {
-        match division {
-            Division::HandsOff => {
-                if controller_explicit {
-                    return Err(
-                        "--division hands-off and --controller are mutually exclusive".into(),
-                    );
-                }
-                hands_off = true;
-            }
-            Division::ElevatorOnly | Division::Combined => {
-                // The divisions fly the current state-feedback law;
-                // a named CG revision or the legacy PI does not
-                // combine with them.
-                if controller_explicit
-                    && !matches!(
-                        controller_kind,
-                        ControllerKind::StateFeedback(
-                            crate::control::StateFeedbackRevision::V5TransientSmoothing
-                        ) | ControllerKind::ElevatorOnly
-                            | ControllerKind::Combined
-                    )
-                {
-                    return Err(format!(
-                        "--controller {} does not combine with --division {} (the division flies the current state-feedback law)",
-                        controller_kind.name(),
-                        division.name()
-                    )
-                    .into());
-                }
-                controller_kind = match division {
-                    Division::ElevatorOnly => ControllerKind::ElevatorOnly,
-                    _ => ControllerKind::Combined,
-                };
-            }
-            Division::CgOnly => {
-                if controller_kind.division() != Division::CgOnly {
-                    return Err(format!(
-                        "--controller {} does not combine with --division cg-only",
-                        controller_kind.name()
-                    )
-                    .into());
-                }
-            }
-            Division::Auto => {
-                return Err(
-                    "--division auto is the comparison mode; it does not apply to --custom-exit"
-                        .into(),
-                );
-            }
+    if hands_off && custom_exit {
+        division = Some(ActuatorMask::UNCONTROLLED);
+        controller_kind = ControllerKind::NoOp;
+    }
+    if let Some(mask) = division
+        && !controller_explicit
+        && !hands_off
+    {
+        controller_kind = match mask {
+            ActuatorMask::CG_ONLY => ControllerKind::default(),
+            ActuatorMask::ELEVATOR_ONLY => ControllerKind::ElevatorOnly,
+            ActuatorMask::COMBINED => ControllerKind::Combined,
+            ActuatorMask::UNCONTROLLED => ControllerKind::NoOp,
+            _ => controller_kind,
+        };
+        if mask == ActuatorMask::UNCONTROLLED {
+            hands_off = true;
         }
     }
     if custom_exit {
@@ -340,17 +470,23 @@ fn run() -> Result<(), Box<dyn Error>> {
             target_speed,
             headwind_mps: headwind,
             controller_kind,
+            mask: division,
             hands_off,
-            realworld: realworld.map(|mut config| {
-                config.seed = rw_seed;
-                config
-            }),
+            scenario: {
+                let mut scenario = scenario;
+                if let Some(conditions) = &mut scenario.conditions {
+                    conditions.seed = rw_seed;
+                }
+                scenario
+            },
+            estimator_kind,
             monte_carlo,
             monte_carlo_lhs,
             error_sensitivity,
             // Monte Carlo run seeds start here: the explicit
             // --rw-seed when given, else the historical 1000.
             mc_seed_base: if rw_seed_explicit { rw_seed } else { 1000 },
+            tune,
         });
     }
     if let Some(log_file) = log_file {
@@ -380,22 +516,24 @@ fn run() -> Result<(), Box<dyn Error>> {
         })
         .collect();
 
-    let best_glide = run_flight_mode_gains_controller(
-        BEST_GLIDE_SPEED_MPS,
-        FlightMode::Auto,
-        RYUKAI_EXIT_STATE,
-        Gains::default().with_cruise_speed(BEST_GLIDE_SPEED_MPS + Gains::CRUISE_OFFSET_MPS),
-        0.0,
+    // The auto comparison: the law under the combined mask.
+    let best_glide = fly_ideal(
         controller_kind,
+        ActuatorMask::COMBINED,
+        BEST_GLIDE_SPEED_MPS,
+        None,
+        RYUKAI_EXIT_STATE,
+        None,
     )?;
     // The trim run holds one constant speed, as the game's built-in
     // controller does; the distance strategy's flare does not apply.
-    let trim = run_flight_mode_gains(
+    let trim = fly_ideal(
+        ControllerKind::default(),
+        ActuatorMask::COMBINED,
         TRIM_SPEED_MPS,
-        FlightMode::Auto,
+        Some(TRIM_SPEED_MPS),
         RYUKAI_EXIT_STATE,
-        Gains::constant_speed(TRIM_SPEED_MPS),
-        0.0,
+        None,
     )?;
 
     std::fs::create_dir_all(&out_dir)?;
@@ -410,7 +548,18 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut hands_off_best_points: Option<Vec<SeriesPoint>> = None;
     let mut cg_only_points: Option<Vec<SeriesPoint>> = None;
     if hands_off {
-        let hands_off_best = run_flight_mode(BEST_GLIDE_SPEED_MPS, FlightMode::HandsOff)?;
+        let hands_off_best = fly_ideal(
+            ControllerKind::NoOp,
+            ActuatorMask::UNCONTROLLED,
+            BEST_GLIDE_SPEED_MPS,
+            None,
+            RYUKAI_EXIT_STATE,
+            Some(
+                nominal_info(BEST_GLIDE_SPEED_MPS, RYUKAI_EXIT_STATE)
+                    .target_trim
+                    .pilot_position_m,
+            ),
+        )?;
         write_sim_csv(
             &out_dir.join("sim-hands-off-best-glide.csv"),
             &hands_off_best,
@@ -420,7 +569,18 @@ fn run() -> Result<(), Box<dyn Error>> {
             "Simulated, hands-off @ 9.25 m/s trim fixing",
             hands_off_best,
         ));
-        let hands_off_trim = run_flight_mode(TRIM_SPEED_MPS, FlightMode::HandsOff)?;
+        let hands_off_trim = fly_ideal(
+            ControllerKind::NoOp,
+            ActuatorMask::UNCONTROLLED,
+            TRIM_SPEED_MPS,
+            None,
+            RYUKAI_EXIT_STATE,
+            Some(
+                nominal_info(TRIM_SPEED_MPS, RYUKAI_EXIT_STATE)
+                    .target_trim
+                    .pilot_position_m,
+            ),
+        )?;
         write_sim_csv(&out_dir.join("sim-hands-off-trim.csv"), &hands_off_trim)?;
         extra_runs.push((
             "Simulated, hands-off @ 10.60 m/s trim fixing",
@@ -428,13 +588,13 @@ fn run() -> Result<(), Box<dyn Error>> {
         ));
     }
     if cg_only {
-        let cg_only_run = run_flight_mode_gains_controller(
-            BEST_GLIDE_SPEED_MPS,
-            FlightMode::CgOnly,
-            RYUKAI_EXIT_STATE,
-            Gains::default().with_cruise_speed(BEST_GLIDE_SPEED_MPS + Gains::CRUISE_OFFSET_MPS),
-            0.0,
+        let cg_only_run = fly_ideal(
             controller_kind,
+            ActuatorMask::CG_ONLY,
+            BEST_GLIDE_SPEED_MPS,
+            None,
+            RYUKAI_EXIT_STATE,
+            None,
         )?;
         write_sim_csv(&out_dir.join("sim-cg-only.csv"), &cg_only_run)?;
         cg_only_points = Some(sim_points(&cg_only_run));
@@ -627,12 +787,13 @@ fn run_second_test(
     };
     let primary_target = target_speed.unwrap_or(measured_metrics.steady_speed_mps);
 
-    let primary = run_flight_mode_from_headwind_controller(
-        primary_target,
-        FlightMode::CgOnly,
-        exit,
-        0.0,
+    let primary = fly_ideal(
         controller_kind,
+        ActuatorMask::CG_ONLY,
+        primary_target,
+        None,
+        exit,
+        None,
     )?;
     std::fs::create_dir_all(out_dir)?;
     write_sim_csv(&out_dir.join("sim-cg-only-logfile.csv"), &primary)?;
@@ -641,12 +802,13 @@ fn run_second_test(
         primary,
     )];
     if let Some(also) = also_target_speed {
-        let extra = run_flight_mode_from_headwind_controller(
-            also,
-            FlightMode::CgOnly,
-            exit,
-            0.0,
+        let extra = fly_ideal(
             controller_kind,
+            ActuatorMask::CG_ONLY,
+            also,
+            None,
+            exit,
+            None,
         )?;
         write_sim_csv(&out_dir.join("sim-cg-only-logfile-alt.csv"), &extra)?;
         runs.push((format!("Simulated, CG-only @ {also:.2} m/s"), extra));
@@ -724,16 +886,17 @@ fn run_second_test(
     Ok(())
 }
 
-/// Custom-exit mode (`--custom-exit`): one CG-only distance-strategy
-/// flight from the exit state given by `--exit-speed` (airspeed, m/s),
+/// Custom-exit mode (`--custom-exit`): one flight from the exit
+/// state given by `--exit-speed` (airspeed, m/s),
 /// `--exit-altitude` (composite-CG altitude, m), `--exit-pitch-deg`
 /// (velocity horizontal) and `--headwind` (uniform headwind, m/s;
-/// initial ground speed = exit airspeed - headwind). Defaults are the
-/// Ryukai exit state in calm air. Writes `sim-cg-only-custom.csv` and
-/// prints the headline figures; no measured data is needed. With
-/// `--hands-off` the flight is uncontrolled instead: pilot position and
-/// tail incidence stay fixed at the exit-speed trim the controlled
-/// revisions start from, and the CSV is `sim-hands-off-custom.csv`.
+/// initial ground speed = exit airspeed - headwind), under the
+/// selected division mask, control law and observation spec.
+/// Defaults are the Ryukai exit state in calm air, CG-only mask,
+/// sf-v5, ideal observation. With `--hands-off` (or
+/// `--division hands-off` with no controller) the flight is
+/// uncontrolled: pilot position and tail incidence stay fixed at
+/// the exit-speed trim the controlled revisions start from.
 struct CustomExitArgs<'a> {
     out_dir: &'a std::path::Path,
     exit_speed: Option<f64>,
@@ -742,12 +905,15 @@ struct CustomExitArgs<'a> {
     target_speed: Option<f64>,
     headwind_mps: f64,
     controller_kind: ControllerKind,
+    mask: Option<ActuatorMask>,
     hands_off: bool,
-    realworld: Option<RealWorldConfig>,
+    scenario: Scenario,
     monte_carlo: Option<usize>,
     monte_carlo_lhs: bool,
     error_sensitivity: bool,
     mc_seed_base: u64,
+    tune: Vec<(String, f64)>,
+    estimator_kind: Option<EstimatorKind>,
 }
 
 fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
@@ -759,76 +925,109 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
         target_speed,
         headwind_mps,
         controller_kind,
+        mask,
         hands_off,
-        realworld,
+        scenario,
         monte_carlo,
         monte_carlo_lhs,
         error_sensitivity,
         mc_seed_base,
+        tune,
+        estimator_kind,
     } = args;
+    // --estimator selects the controller's estimator only; it does
+    // not choose a preset. Single runs default to the stage-2
+    // base, Monte Carlo / sensitivity to stage 3, as established.
+    // With an explicit scenario it switches the observation to
+    // realistic sensors (an estimator needs a sensor frame).
+    let mut scenario = scenario;
+    if let Some(kind) = estimator_kind {
+        if scenario.conditions.is_none() && monte_carlo.is_none() && !error_sensitivity {
+            scenario = Scenario::stage2();
+        }
+        scenario.observation = ObservationSpec::RealisticSensors;
+        scenario.options.estimator_kind = Some(kind);
+    }
     let exit = ExitState {
         airspeed_mps: exit_speed.unwrap_or(RYUKAI_EXIT_STATE.airspeed_mps),
         altitude_m: exit_altitude.unwrap_or(RYUKAI_EXIT_STATE.altitude_m),
         pitch_rad: exit_pitch_deg.unwrap_or(0.0).to_radians(),
     };
     let target = target_speed.unwrap_or(BEST_GLIDE_SPEED_MPS);
-    let mode = if hands_off {
-        FlightMode::HandsOffFromExit
-    } else {
-        match controller_kind {
-            ControllerKind::ElevatorOnly => FlightMode::ElevatorOnly,
-            ControllerKind::Combined => FlightMode::Combined,
-            _ => FlightMode::CgOnly,
-        }
-    };
+    let mask = mask.unwrap_or_else(|| controller_kind.home_mask());
     if let Some(runs) = monte_carlo {
-        // The base config is inherited whole — preset, gain scale,
-        // flare speed, guard release, trim-drag coefficient — and
-        // only the error items are randomized around it. Without
-        // an explicit real-world option the base is stage 3, as
-        // before.
+        // The base scenario is inherited whole — conditions,
+        // observation spec, controller preset — and only the
+        // error items are randomized around it. Without an
+        // explicit scenario the base is stage 3, as before.
+        let base = if scenario.conditions.is_none() {
+            let mut base = Scenario::stage3();
+            base.options.estimator_kind = scenario.options.estimator_kind;
+            base
+        } else {
+            scenario
+        };
         return run_monte_carlo(
             target,
-            mode,
+            mask,
             exit,
             headwind_mps,
             controller_kind,
             runs,
             monte_carlo_lhs,
-            realworld.unwrap_or_else(RealWorldConfig::stage3),
+            base,
             mc_seed_base,
             out_dir,
+            &tune,
         );
     }
     if error_sensitivity {
+        let base = if scenario.conditions.is_none() {
+            let mut base = Scenario::stage3();
+            base.options.estimator_kind = scenario.options.estimator_kind;
+            base
+        } else {
+            scenario
+        };
         return run_error_sensitivity(
             target,
-            mode,
+            mask,
             exit,
             headwind_mps,
             controller_kind,
-            realworld.unwrap_or_else(RealWorldConfig::stage3),
+            base,
             out_dir,
+            &tune,
         );
     }
-    let gains = Gains::default().with_cruise_speed(target + Gains::CRUISE_OFFSET_MPS);
     let run = run_flight(RunSpec {
-        target_speed_mps: target,
-        mode,
+        division: Division::new(mask, scenario.observation),
+        controller: build_controller(&BuildSpec {
+            kind: controller_kind,
+            target_speed_mps: target,
+            constant_speed_mps: None,
+            exit,
+            observation: scenario.observation,
+            options: scenario.options,
+            tune: &tune,
+        }),
         exit,
-        gains,
         headwind_mps,
-        controller_kind,
-        realworld,
+        target_speed_mps: target,
+        fixed_pilot_position_m: None,
+        conditions: scenario.conditions.unwrap_or_else(RealWorldConfig::ideal),
     })?;
     std::fs::create_dir_all(out_dir)?;
     let csv_path = out_dir.join(if hands_off {
-        "sim-hands-off-custom.csv"
+        "sim-hands-off-custom.csv".to_string()
     } else {
         match controller_kind {
-            ControllerKind::ElevatorOnly => "sim-elevator-only-custom.csv",
-            ControllerKind::Combined => "sim-cg-plus-elevator-custom.csv",
-            _ => "sim-cg-only-custom.csv",
+            ControllerKind::ElevatorOnly => "sim-elevator-only-custom.csv".to_string(),
+            ControllerKind::Combined => "sim-cg-plus-elevator-custom.csv".to_string(),
+            ControllerKind::StateFeedback(_) | ControllerKind::LegacyPi => {
+                "sim-cg-only-custom.csv".to_string()
+            }
+            other => format!("sim-{}-custom.csv", other.name()),
         }
     });
     write_sim_csv(&csv_path, &run)?;
@@ -869,9 +1068,10 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
             exit.airspeed_mps - headwind_mps,
         );
     } else {
-        let division = match controller_kind {
-            ControllerKind::ElevatorOnly => "elevator-only",
-            ControllerKind::Combined => "CG+elevator combined",
+        let division = match mask {
+            ActuatorMask::ELEVATOR_ONLY => "elevator-only",
+            ActuatorMask::COMBINED => "CG+elevator combined",
+            ActuatorMask::UNCONTROLLED => "hands-off",
             _ => "CG-only",
         };
         println!(
@@ -1184,20 +1384,21 @@ fn sim_points(run: &FlightRun) -> Vec<SeriesPoint> {
 #[allow(clippy::too_many_arguments)]
 fn run_monte_carlo(
     target_speed_mps: f64,
-    mode: FlightMode,
+    mask: ActuatorMask,
     exit: ExitState,
     headwind_mps: f64,
     controller_kind: ControllerKind,
     runs: usize,
     latin_hypercube: bool,
-    base: RealWorldConfig,
+    base: Scenario,
     seed_base: u64,
     out_dir: &std::path::Path,
+    tune: &[(String, f64)],
 ) -> Result<(), Box<dyn Error>> {
+    let base_conditions = base.conditions.unwrap_or_else(RealWorldConfig::stage3);
     // Stall break from the single aircraft constant, not a rounded
     // copy: 0.1492176 rad = 8.550 deg.
     let stall_break_deg = aircraft::STALL_ALPHA_RAD.to_degrees();
-    let gains = Gains::default().with_cruise_speed(target_speed_mps + Gains::CRUISE_OFFSET_MPS);
     let draws = error_draws(runs, seed_base, latin_hypercube);
     let mut distances = Vec::new();
     let mut contact_alphas = Vec::new();
@@ -1211,15 +1412,23 @@ fn run_monte_carlo(
     rows.push('\n');
     for (run_index, zs) in draws.iter().enumerate() {
         let seed = seed_base + run_index as u64;
-        let config = RealWorldConfig::draw_around(base, seed, zs);
+        let config = RealWorldConfig::draw_around(base_conditions, seed, zs);
         let run = run_flight(RunSpec {
-            target_speed_mps,
-            mode,
+            division: Division::new(mask, base.observation),
+            controller: build_controller(&BuildSpec {
+                kind: controller_kind,
+                target_speed_mps,
+                constant_speed_mps: None,
+                exit,
+                observation: base.observation,
+                options: base.options,
+                tune,
+            }),
             exit,
-            gains,
             headwind_mps,
-            controller_kind,
-            realworld: Some(config),
+            target_speed_mps,
+            fixed_pilot_position_m: None,
+            conditions: config,
         })?;
         let last = run.samples.last().ok_or("empty flight")?;
         let max_alpha = run
@@ -1266,22 +1475,26 @@ fn run_monte_carlo(
         (distances.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / distances.len() as f64).sqrt();
     let stall_runs = max_alphas.iter().filter(|a| **a > stall_break_deg).count();
     println!(
-        "monte carlo: {} runs{}, controller {}, exit airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s, base gain_scale {:.2}, flare_speed_override {:.2} m/s, guard_release {}, trim_drag_k {:.2}, seed_base {}",
+        "monte carlo: {} runs{}, division {}, controller {}, estimator {}, exit airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s, base gain_scale {:.2}, flare_speed_override {:.2} m/s, guard_release {}, trim_drag_k {:.2}, seed_base {}",
         runs,
         if latin_hypercube {
             " (latin hypercube)"
         } else {
             ""
         },
+        mask.name(),
         controller_kind.name(),
+        base.options
+            .estimator_kind
+            .map_or("preset-default", |kind| kind.name()),
         exit.airspeed_mps,
         exit.altitude_m,
         exit.pitch_rad.to_degrees(),
         headwind_mps,
-        base.gain_scale,
-        base.flare_speed_override_mps,
-        base.alpha_guard_release,
-        base.trim_drag_k_tail,
+        base.options.gain_scale,
+        base.options.flare_speed_override_mps.unwrap_or(0.0),
+        base.options.alpha_guard_release,
+        base_conditions.trim_drag_k_tail,
         seed_base
     );
     println!(
@@ -1322,24 +1535,33 @@ fn run_monte_carlo(
 #[allow(clippy::too_many_arguments)]
 fn run_error_sensitivity(
     target_speed_mps: f64,
-    mode: FlightMode,
+    mask: ActuatorMask,
     exit: ExitState,
     headwind_mps: f64,
     controller_kind: ControllerKind,
-    base: RealWorldConfig,
+    base: Scenario,
     out_dir: &std::path::Path,
+    tune: &[(String, f64)],
 ) -> Result<(), Box<dyn Error>> {
     let stall_break_deg = aircraft::STALL_ALPHA_RAD.to_degrees();
-    let gains = Gains::default().with_cruise_speed(target_speed_mps + Gains::CRUISE_OFFSET_MPS);
+    let base_conditions = base.conditions.unwrap_or_else(RealWorldConfig::stage3);
     let fly = |config: RealWorldConfig| -> Result<(f64, f64, f64), Box<dyn Error>> {
         let run = run_flight(RunSpec {
-            target_speed_mps,
-            mode,
+            division: Division::new(mask, base.observation),
+            controller: build_controller(&BuildSpec {
+                kind: controller_kind,
+                target_speed_mps,
+                constant_speed_mps: None,
+                exit,
+                observation: base.observation,
+                options: base.options,
+                tune,
+            }),
             exit,
-            gains,
             headwind_mps,
-            controller_kind,
-            realworld: Some(config),
+            target_speed_mps,
+            fixed_pilot_position_m: None,
+            conditions: config,
         })?;
         let last = run.samples.last().ok_or("empty flight")?;
         let max_alpha = run
@@ -1349,7 +1571,7 @@ fn run_error_sensitivity(
             .fold(f64::MIN, f64::max);
         Ok((last.distance_m, last.alpha_deg, stall_break_deg - max_alpha))
     };
-    let nominal = base.nominal_errors();
+    let nominal = base_conditions.nominal_errors();
     let (benchmark_m, benchmark_alpha, benchmark_margin) = fly(nominal)?;
     println!(
         "error sensitivity: controller {}, exit airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s",
@@ -1377,7 +1599,7 @@ fn run_error_sensitivity(
         let mut worst_delta = f64::MAX;
         for z in [-2.0, -1.0, 1.0, 2.0] {
             let mut config = nominal;
-            item.apply(&mut config, &base, z);
+            item.apply(&mut config, &base_conditions, z);
             let (distance_m, contact_alpha, margin) = fly(config)?;
             let delta = distance_m - benchmark_m;
             worst_delta = worst_delta.min(delta);

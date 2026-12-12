@@ -1,9 +1,12 @@
-//! Observation model: true state in, raw measurements out (IMU
+//! Sensor model: true state in, raw [`SensorFrame`] out (IMU
 //! bias/noise, pitot drift/lag, rangefinder noise/spikes/dropouts
-//! and slant error, GNSS-delayed headwind estimate). The ideal
-//! parameters return the true state unchanged.
+//! and slant error, GNSS-delayed headwind). The frame type has
+//! no sink-rate or angle-of-attack field, so truth cannot leak
+//! to the controller through it. The ideal parameters return
+//! the true values unchanged.
 
-use crate::sim::realworld::Rng;
+use crate::control::SensorFrame;
+use crate::sim::environment::Rng;
 
 /// Observation-error parameters. All-zero (with `slant_error` false)
 /// is the ideal observation: true values pass through unchanged.
@@ -51,6 +54,13 @@ pub struct ObservationParams {
     /// Error of the pre-launch headwind measurement the estimate
     /// starts from (m/s).
     pub wind_initial_error_mps: f64,
+    /// Vertical specific-force (accelerometer) bias (m/s²), on the
+    /// down-positive specific force the vertical-fusion estimator
+    /// integrates. A consumer IMU's residual bias after level
+    /// calibration is of order 0.02-0.1 m/s².
+    pub accel_bias_mps2: f64,
+    /// Vertical specific-force vibration noise, 1 sigma (m/s²).
+    pub accel_noise_mps2: f64,
 }
 
 impl ObservationParams {
@@ -74,6 +84,8 @@ impl ObservationParams {
         wind_lag_tau_s: 1.0,
         wind_noise_mps: 0.10,
         wind_initial_error_mps: 0.2,
+        accel_bias_mps2: 0.05,
+        accel_noise_mps2: 0.15,
     };
 
     fn is_ideal(&self) -> bool {
@@ -100,6 +112,8 @@ impl PartialEq for ObservationParams {
             && self.wind_lag_tau_s == other.wind_lag_tau_s
             && self.wind_noise_mps == other.wind_noise_mps
             && self.wind_initial_error_mps == other.wind_initial_error_mps
+            && self.accel_bias_mps2 == other.accel_bias_mps2
+            && self.accel_noise_mps2 == other.accel_noise_mps2
     }
 }
 
@@ -110,20 +124,18 @@ pub struct TrueState {
     pub altitude_m: f64,
     pub pitch_rad: f64,
     pub pitch_rate_rad_s: f64,
-    pub sink_mps: f64,
     /// True headwind at the CG (m/s, positive = headwind).
     pub headwind_mps: f64,
-}
-
-/// Raw measurements produced by the observation model.
-#[derive(Clone, Copy, Debug)]
-pub struct Measurements {
-    pub pitch_rate_rad_s: f64,
-    pub pitch_rad: f64,
-    pub airspeed_mps: f64,
-    pub altitude_m: f64,
-    /// Headwind from airspeed minus delayed GNSS ground speed.
-    pub headwind_mps: f64,
+    /// True vertical specific force (m/s², down positive): the
+    /// non-gravitational force per unit mass along NED down, what
+    /// an IMU accelerometer aligned to the vertical reads. In a
+    /// steady glide it is about -g (lift balances gravity); the
+    /// CG's downward acceleration is `g + specific_force_down`.
+    pub specific_force_down_mps2: f64,
+    /// True heading (rad), reported exactly in the frame.
+    pub heading_rad: f64,
+    /// True yaw rate (rad/s), reported exactly in the frame.
+    pub yaw_rate_rad_s: f64,
 }
 
 /// Stateful observation model (lags, dropout hold, GNSS delay line).
@@ -134,6 +146,11 @@ pub struct ObservationModel {
     /// Delay line of (true headwind) samples for the GNSS channel.
     wind_delay_line: Vec<f64>,
     wind_estimate_mps: Option<f64>,
+    /// Dedicated noise stream for the accelerometer channel, so
+    /// adding the channel does not shift the established noise
+    /// sequence of the other channels (existing stage-2/3 results
+    /// reproduce bit-identically under the legacy estimator).
+    accel_rng: Rng,
 }
 
 impl ObservationModel {
@@ -144,18 +161,22 @@ impl ObservationModel {
             held_altitude_m: None,
             wind_delay_line: Vec::new(),
             wind_estimate_mps: None,
+            accel_rng: Rng::new(0x0ACC_E1E5),
         }
     }
 
-    pub fn measure(&mut self, truth: &TrueState, dt_s: f64, rng: &mut Rng) -> Measurements {
+    pub fn measure(&mut self, truth: &TrueState, dt_s: f64, rng: &mut Rng) -> SensorFrame {
         let p = self.params;
         if p.is_ideal() {
-            return Measurements {
+            return SensorFrame {
                 pitch_rate_rad_s: truth.pitch_rate_rad_s,
                 pitch_rad: truth.pitch_rad,
                 airspeed_mps: truth.airspeed_mps,
                 altitude_m: truth.altitude_m,
                 headwind_mps: truth.headwind_mps,
+                specific_force_down_mps2: truth.specific_force_down_mps2,
+                heading_rad: truth.heading_rad,
+                yaw_rate_rad_s: truth.yaw_rate_rad_s,
             };
         }
         let pitch_rate =
@@ -210,12 +231,17 @@ impl ObservationModel {
         }
         let headwind = *estimate + p.wind_noise_mps * rng.gaussian();
 
-        Measurements {
+        SensorFrame {
             pitch_rate_rad_s: pitch_rate,
             pitch_rad: pitch,
             airspeed_mps: airspeed,
             altitude_m: altitude,
             headwind_mps: headwind,
+            specific_force_down_mps2: truth.specific_force_down_mps2
+                + p.accel_bias_mps2
+                + p.accel_noise_mps2 * self.accel_rng.gaussian(),
+            heading_rad: truth.heading_rad,
+            yaw_rate_rad_s: truth.yaw_rate_rad_s,
         }
     }
 }

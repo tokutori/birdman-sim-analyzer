@@ -1,144 +1,28 @@
-//! Real-world constraint layers for the automatic-control divisions,
-//! implemented entirely on the analyzer side (the physics crate is
-//! unchanged). The simulation loop is split into four layers so the
-//! observation and estimation layers can be swapped without touching
-//! the controller:
+//! Real-world constraint configuration: the plant, actuator,
+//! sensor and environment conditions of one run — and nothing
+//! about the controller. Gain scales, flare-speed overrides,
+//! guard-release switches and the alpha-free form are controller
+//! presets (factory, in `main`); the estimator and sampling
+//! period are controller internals (see `control::estimator`).
+//! What remains here is what the division principle allows the
+//! scenario to constrain besides the mask and the observation
+//! spec: servo/trim-drag actuation, sensor error parameters,
+//! lumped command delay, wind environment, aircraft variations
+//! and the noise seed.
 //!
-//! 1. **Aircraft / actuator** ([`ServoModel`], [`TrimDrag`]): servo
-//!    first-order lag, rate limit, angle limit and backlash on the
-//!    elevator/rudder incidence requests, plus the elevator trim
-//!    drag (profile-drag growth with deflection) that the physics
-//!    hybrid tail proxy does not contain (it carries the tail
-//!    zero-lift drag and the lift-induced part only).
-//! 2. **Observation model** ([`ObservationModel`]): IMU gyro/attitude
-//!    bias and vibration noise, pitot airspeed zero drift, noise and
-//!    response lag, rangefinder altitude noise, spikes, dropouts and
-//!    the pitch slant-range error `h / cos(theta)`, and headwind
-//!    estimation from GNSS ground speed with its update delay. The
-//!    ideal-observation preset returns the true state unchanged.
-//! 3. **State estimator** ([`Estimator`]): complementary-filter grade
-//!    fusion producing the `q, theta, V, h, h_dot` estimate and the
-//!    headwind estimate the controller consumes. In the ideal preset
-//!    it is a pass-through.
-//! 4. **Controller**: the existing state-feedback law, optionally in
-//!    its alpha-free form (see `Gains::alpha_free`), updated at a
-//!    sampled period with a lumped command delay.
-//!
-//! Presets: [`RealWorldConfig::ideal`] reproduces the existing
-//! divisions exactly, [`RealWorldConfig::stage1`] adds the actuator
-//! layer only (ideal observation), [`RealWorldConfig::stage2`] adds
-//! observation errors, the estimator, sampling/delay and the
-//! alpha-free law, and [`RealWorldConfig::stage3`] adds the
-//! environment (wind shear and gusts) on top of stage 2 for
-//! robustness evaluation. Monte Carlo draws randomize the biases
-//! and aircraft variations around the stage-3 preset.
+//! Presets: [`RealWorldConfig::ideal`] reproduces the established
+//! divisions exactly, [`RealWorldConfig::stage1`] adds the
+//! actuator layer only, [`RealWorldConfig::stage2`] adds sensor
+//! errors and command delay (paired by the factory with the
+//! realistic-sensors observation spec and the controller's
+//! estimator preset), and [`RealWorldConfig::stage3`] adds the
+//! environment (wind shear and gusts) for robustness evaluation.
+//! Monte Carlo draws randomize the biases and aircraft
+//! variations around the stage-3 preset.
 
-/// Deterministic xorshift64* generator with Box-Muller gaussians.
-/// Seeds make every stochastic run reproducible.
-pub struct Rng {
-    state: u64,
-    spare_gaussian: Option<f64>,
-}
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self {
-            state: seed.max(1),
-            spare_gaussian: None,
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.state = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    /// Uniform in [0, 1).
-    pub fn uniform(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    /// Uniform in [low, high).
-    pub fn range(&mut self, low: f64, high: f64) -> f64 {
-        low + (high - low) * self.uniform()
-    }
-
-    /// Truncated standard normal sample, clipped to +/-3 sigma so
-    /// a 4-5 sigma outlier cannot break the physics or trim solve
-    /// in an error draw.
-    pub fn truncated_gaussian(&mut self) -> f64 {
-        self.gaussian().clamp(-3.0, 3.0)
-    }
-
-    /// Standard normal sample.
-    pub fn gaussian(&mut self) -> f64 {
-        if let Some(spare) = self.spare_gaussian.take() {
-            return spare;
-        }
-        loop {
-            let u = self.range(-1.0, 1.0);
-            let v = self.range(-1.0, 1.0);
-            let s = u * u + v * v;
-            if s >= 1.0 || s == 0.0 {
-                continue;
-            }
-            let scale = (-2.0 * s.ln() / s).sqrt();
-            self.spare_gaussian = Some(v * scale);
-            return u * scale;
-        }
-    }
-}
-
-#[allow(unused_imports)]
-pub use crate::sim::actuator::{ServoModel, ServoParams, TrimDrag};
-#[allow(unused_imports)]
-pub use crate::sim::estimator::{Estimate, Estimator};
-#[allow(unused_imports)]
-pub use crate::sim::sensor::{Measurements, ObservationModel, ObservationParams, TrueState};
-
-/// Environment uncertainty: wind shear and gusts.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct EnvironmentParams {
-    /// Headwind fraction remaining at the water surface relative to
-    /// the reference (exit-altitude) headwind, reached linearly
-    /// with height. 1.0 = no shear; 0.55 is the stage-3 value.
-    pub shear_surface_fraction: f64,
-    /// Reference height (m) at which the full headwind applies.
-    pub shear_reference_height_m: f64,
-    /// Horizontal gust standard deviation (m/s), Ornstein-Uhlenbeck
-    /// with a 2 s time constant.
-    pub gust_sigma_mps: f64,
-    /// Vertical gust standard deviation (m/s), OU with 1.5 s.
-    pub vertical_gust_sigma_mps: f64,
-}
-
-impl EnvironmentParams {
-    pub const STAGE3: Self = Self {
-        shear_surface_fraction: 0.55,
-        shear_reference_height_m: 11.0,
-        gust_sigma_mps: 0.4,
-        vertical_gust_sigma_mps: 0.25,
-    };
-
-    pub fn is_calm(&self) -> bool {
-        self.shear_surface_fraction >= 1.0
-            && self.gust_sigma_mps == 0.0
-            && self.vertical_gust_sigma_mps == 0.0
-    }
-
-    /// Shear factor at a CG altitude: headwind multiplier.
-    pub fn shear_factor(&self, altitude_m: f64) -> f64 {
-        if self.shear_surface_fraction >= 1.0 {
-            return 1.0;
-        }
-        let fraction = (altitude_m / self.shear_reference_height_m).clamp(0.0, 1.0);
-        self.shear_surface_fraction + (1.0 - self.shear_surface_fraction) * fraction
-    }
-}
+use crate::sim::actuator::TrimDrag;
+use crate::sim::environment::{EnvironmentParams, Rng};
+use crate::sim::sensor::ObservationParams;
 
 /// Aircraft uncertainty variations, applied in the analyzer's
 /// aircraft construction.
@@ -184,6 +68,9 @@ impl Default for AircraftVariations {
 }
 
 /// One error channel for the one-at-a-time sensitivity analysis.
+/// `AlphaFree` is a controller preset, not a plant channel; it
+/// stays in this enum because `--rw-only alpha-free` names it,
+/// but the factory applies it to the controller, not here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RwChannel {
     Imu,
@@ -218,31 +105,17 @@ pub struct RealWorldConfig {
     /// Apply the trim-drag impulse machinery even at `k_tail = 0`
     /// (control run bounding the state-reconstruction distortion).
     pub force_trim_drag_machinery: bool,
+    /// Sensor error parameters (ideal when all zero). Only read
+    /// when the division's observation spec is realistic sensors.
     pub observation: ObservationParams,
-    /// Estimator active; otherwise measurements pass through.
-    pub estimator: bool,
-    /// Alpha-free controller law (stage 2 and up).
-    pub alpha_free: bool,
-    /// Controller update period (s); 0 = every physics tick.
-    pub sample_period_s: f64,
-    /// Lumped command delay (s): sensing, computation, communication.
+    /// Lumped command delay (s): sensing, computation,
+    /// communication. An interface property, applied by the
+    /// runner's delay queue to whatever command the controller
+    /// issues.
     pub command_delay_s: f64,
     pub environment: EnvironmentParams,
     pub variations: AircraftVariations,
     pub seed: u64,
-    /// Scale on the damping gains (speed derivative, pitch rate,
-    /// sink damping) and the elevator equivalent gain. The ideal
-    /// gains were tuned for zero-lag truth; with estimator, servo
-    /// and sampling delay in the loop the flare pitch loop
-    /// oscillates, so the stage-2 preset retunes them down.
-    pub gain_scale: f64,
-    /// Flare commanded-speed override (m/s); 0 keeps the schedule.
-    /// Raising it trades distance for stall margin under sensor
-    /// error and gusts.
-    pub flare_speed_override_mps: f64,
-    /// Keep the angle-of-attack guard release of sf-v4/v5. The
-    /// real-world presets can disable it to hold stall margin.
-    pub alpha_guard_release: bool,
     /// Linkage backlash scale on the servo dead band (1.0 =
     /// nominal 0.5 deg). Drawn lognormally in the error model:
     /// backlash cannot be negative.
@@ -258,9 +131,6 @@ impl RealWorldConfig {
             trim_drag_k_tail: 0.0,
             force_trim_drag_machinery: false,
             observation: ObservationParams::default(),
-            estimator: false,
-            alpha_free: false,
-            sample_period_s: 0.0,
             command_delay_s: 0.0,
             environment: EnvironmentParams {
                 shear_surface_fraction: 1.0,
@@ -268,9 +138,6 @@ impl RealWorldConfig {
             },
             variations: AircraftVariations::default(),
             seed: 1,
-            gain_scale: 1.0,
-            flare_speed_override_mps: 0.0,
-            alpha_guard_release: true,
             backlash_scale: 1.0,
         }
     }
@@ -285,14 +152,13 @@ impl RealWorldConfig {
         }
     }
 
-    /// Stage 2: stage 1 plus observation errors, estimator,
-    /// 50 Hz sampling, 60 ms lumped delay and the alpha-free law.
+    /// Stage 2: stage 1 plus sensor errors and 60 ms lumped
+    /// command delay. The factory pairs it with the
+    /// realistic-sensors observation spec and the controller's
+    /// estimator/sampled-update preset (50 Hz, alpha-free).
     pub fn stage2() -> Self {
         Self {
             observation: ObservationParams::REAL,
-            estimator: true,
-            alpha_free: true,
-            sample_period_s: 0.02,
             command_delay_s: 0.06,
             ..Self::stage1()
         }
@@ -329,13 +195,11 @@ impl RealWorldConfig {
                 config.observation.gyro_noise_rad_s = real.gyro_noise_rad_s;
                 config.observation.theta_bias_rad = real.theta_bias_rad;
                 config.observation.theta_noise_rad = real.theta_noise_rad;
-                config.estimator = true;
             }
             RwChannel::Airspeed => {
                 config.observation.airspeed_bias_mps = real.airspeed_bias_mps;
                 config.observation.airspeed_noise_mps = real.airspeed_noise_mps;
                 config.observation.airspeed_lag_tau_s = real.airspeed_lag_tau_s;
-                config.estimator = true;
             }
             RwChannel::Altitude => {
                 config.observation.altitude_bias_m = real.altitude_bias_m;
@@ -344,21 +208,24 @@ impl RealWorldConfig {
                 config.observation.altitude_spike_m = real.altitude_spike_m;
                 config.observation.altitude_dropout_prob = real.altitude_dropout_prob;
                 config.observation.slant_error = real.slant_error;
-                config.estimator = true;
             }
             RwChannel::Wind => {
                 config.observation.gnss_delay_s = real.gnss_delay_s;
                 config.observation.wind_lag_tau_s = real.wind_lag_tau_s;
                 config.observation.wind_noise_mps = real.wind_noise_mps;
                 config.observation.wind_initial_error_mps = real.wind_initial_error_mps;
-                config.estimator = true;
             }
             RwChannel::Delay => {
-                config.sample_period_s = 0.02;
+                // The 50 Hz sampled update paired with this
+                // channel is controller configuration; the
+                // factory applies it (see main).
                 config.command_delay_s = 0.06;
             }
             RwChannel::AlphaFree => {
-                config.alpha_free = true;
+                // Pure controller preset (alpha proxy instead of
+                // true alpha under ideal observation); the plant
+                // config is stage 1 unchanged and the factory
+                // applies the preset.
             }
         }
         config
@@ -366,8 +233,8 @@ impl RealWorldConfig {
 
     /// The design-exact benchmark form of a base config: every
     /// error item at its nominal value (variations default, sensor
-    /// biases zero, no rigging offset), with the base's layers,
-    /// tuning and environment kept. Sensitivity runs and Monte
+    /// biases zero, no rigging offset), with the base's layers
+    /// and environment kept. Sensitivity runs and Monte
     /// Carlo draws perturb from here, so the benchmark distance is
     /// the zero-error reference the losses are priced against.
     pub fn nominal_errors(mut self) -> Self {
@@ -382,9 +249,9 @@ impl RealWorldConfig {
     }
 
     /// One Monte Carlo draw around a base config: the base's
-    /// layers and tuning (gain scale, flare speed, guard release,
-    /// trim-drag coefficient, seed handling by the caller) are
-    /// inherited, and only the error items in [`ERROR_ITEMS`] are
+    /// layers (trim-drag coefficient, seed handling by the
+    /// caller) are inherited, and only the error items in
+    /// [`ERROR_ITEMS`] are
     /// randomized, from truncated-normal deviates `zs` (one per
     /// item, clipped to +/-3 sigma). Sensor-bias items are drawn
     /// only when the base observation is non-ideal, environment
@@ -646,25 +513,4 @@ pub fn error_draws(runs: usize, seed: u64, latin_hypercube: bool) -> Vec<Vec<f64
     (0..runs)
         .map(|run| columns.iter().map(|column| column[run]).collect())
         .collect()
-}
-
-/// Ornstein-Uhlenbeck gust process state.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct GustState {
-    pub headwind_mps: f64,
-    pub vertical_mps: f64,
-}
-
-impl GustState {
-    pub fn step(&mut self, params: &EnvironmentParams, dt_s: f64, rng: &mut Rng) {
-        let step_ou = |value: f64, sigma: f64, tau_s: f64, rng: &mut Rng| {
-            if sigma == 0.0 {
-                return 0.0;
-            }
-            let decay = (-dt_s / tau_s).exp();
-            value * decay + sigma * (1.0 - decay * decay).sqrt() * rng.gaussian()
-        };
-        self.headwind_mps = step_ou(self.headwind_mps, params.gust_sigma_mps, 2.0, rng);
-        self.vertical_mps = step_ou(self.vertical_mps, params.vertical_gust_sigma_mps, 1.5, rng);
-    }
 }
