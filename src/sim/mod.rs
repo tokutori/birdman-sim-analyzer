@@ -68,8 +68,15 @@ pub struct SimSample {
     pub pitch_deg: f64,
     /// Vertical speed of the composite CG (m/s, positive = descending).
     pub sink_mps: f64,
-    /// Horizontal distance from the exit point (m).
+    /// Horizontal displacement from the exit point (m): the
+    /// straight-line distance, NOT the cumulative track length.
+    /// This is the representative flight distance.
     pub distance_m: f64,
+    /// Cumulative horizontal track length (m).
+    pub track_length_m: f64,
+    /// Displacement projected onto the initial flight direction
+    /// (north, +x) (m).
+    pub projected_distance_m: f64,
     /// Pilot (CG) position (m).
     pub pilot_position_m: f64,
     /// Held elevator incidence (deg).
@@ -104,12 +111,52 @@ pub struct SimSample {
     pub profile_drag_n: f64,
 }
 
+/// How a simulated flight ended. The distinction matters for
+/// statistics: a time-capped run is right-censored (its distance
+/// so far is a lower bound, not a flight distance) and must not be
+/// pooled with water-contact runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FlightTermination {
+    /// Water contact at this time (s since exit).
+    WaterContact { time_s: f64 },
+    /// Still flying at the time cap (s): right-censored.
+    TimeLimit { time_s: f64 },
+    /// Non-finite state encountered; the run is unusable.
+    NumericalFailure,
+}
+
+impl FlightTermination {
+    /// Water-contact time, when contact was reached.
+    pub fn contact_time_s(&self) -> Option<f64> {
+        match self {
+            Self::WaterContact { time_s } => Some(*time_s),
+            _ => None,
+        }
+    }
+
+    /// Short label for CSVs and reports.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::WaterContact { .. } => "water_contact",
+            Self::TimeLimit { .. } => "time_limit",
+            Self::NumericalFailure => "numerical_failure",
+        }
+    }
+}
+
 /// A completed (or time-capped) simulated flight.
 pub struct FlightRun {
     /// Per-tick samples, starting at the exit state (t = 0).
     pub samples: Vec<SimSample>,
+    /// How the flight ended.
+    pub termination: FlightTermination,
+}
+
+impl FlightRun {
     /// Water-contact time (s since exit), when contact was reached.
-    pub contact_time_s: Option<f64>,
+    pub fn contact_time_s(&self) -> Option<f64> {
+        self.termination.contact_time_s()
+    }
 }
 
 /// Initial state of a simulated flight at platform exit.
@@ -270,7 +317,11 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     let max_ticks = (MAX_FLIGHT_SECONDS / PHYSICS_DT_SECONDS) as u64;
     let mut samples = Vec::new();
     let mut origin: Option<[f64; 2]> = None;
-    let mut contact_time_s = None;
+    let mut previous_cg: Option<[f64; 2]> = None;
+    let mut track_length_m = 0.0_f64;
+    let mut termination = FlightTermination::TimeLimit {
+        time_s: MAX_FLIGHT_SECONDS,
+    };
 
     loop {
         let sensors = observe_tail_controller(&aircraft, state, &load)?;
@@ -278,6 +329,14 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         let cg = telemetry.composite_cg_position_ned_m.components();
         let origin = *origin.get_or_insert([cg[0], cg[1]]);
         let tick = state.tick_index();
+        if let Some(previous) = previous_cg {
+            track_length_m += (cg[0] - previous[0]).hypot(cg[1] - previous[1]);
+        }
+        previous_cg = Some([cg[0], cg[1]]);
+        if !telemetry.altitude_m.is_finite() || !telemetry.airspeed_mps.is_finite() {
+            termination = FlightTermination::NumericalFailure;
+            break;
+        }
         let (induced_drag_n, profile_drag_n) =
             polar_drag_breakdown(&rewrite, &surfaces, state, &sensors, effective_headwind_mps);
         samples.push(SimSample {
@@ -287,6 +346,8 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
             pitch_deg: telemetry.pitch_rad.to_degrees(),
             sink_mps: sensors.composite_cg_velocity_ned_mps.components()[2],
             distance_m: (cg[0] - origin[0]).hypot(cg[1] - origin[1]),
+            track_length_m,
+            projected_distance_m: cg[0] - origin[0],
             pilot_position_m: state.flight_state().pilot_position_m(),
             elevator_deg: state.incidence().elevator_rad().to_degrees(),
             rudder_deg: state.incidence().rudder_rad().to_degrees(),
@@ -482,7 +543,7 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
             TailFlightTickOutcome::WaterContact(sample) => {
                 let t_contact =
                     (sample.interval_start_tick() as f64 + sample.fraction()) * PHYSICS_DT_SECONDS;
-                contact_time_s = Some(t_contact);
+                termination = FlightTermination::WaterContact { time_s: t_contact };
                 // Publish the terminal sample at the contact instant.
                 let terminal = TailFlightTickState::try_new(
                     &aircraft,
@@ -508,6 +569,11 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
                     pitch_deg: telemetry.pitch_rad.to_degrees(),
                     sink_mps: sensors.composite_cg_velocity_ned_mps.components()[2],
                     distance_m: (cg[0] - origin[0]).hypot(cg[1] - origin[1]),
+                    track_length_m: track_length_m
+                        + previous_cg.map_or(0.0, |previous| {
+                            (cg[0] - previous[0]).hypot(cg[1] - previous[1])
+                        }),
+                    projected_distance_m: cg[0] - origin[0],
                     pilot_position_m: terminal.flight_state().pilot_position_m(),
                     elevator_deg: terminal.incidence().elevator_rad().to_degrees(),
                     rudder_deg: terminal.incidence().rudder_rad().to_degrees(),
@@ -527,7 +593,7 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
 
     Ok(FlightRun {
         samples,
-        contact_time_s,
+        termination,
     })
 }
 
@@ -592,5 +658,20 @@ mod tests {
             assert_eq!(sample.elevator_deg, 0.0);
             assert_eq!(sample.rudder_deg, 0.0);
         }
+    }
+
+    #[test]
+    fn termination_labels_distinguish_censoring() {
+        assert_eq!(
+            FlightTermination::WaterContact { time_s: 40.0 }.contact_time_s(),
+            Some(40.0)
+        );
+        let capped = FlightTermination::TimeLimit { time_s: 150.0 };
+        assert_eq!(capped.contact_time_s(), None);
+        assert_eq!(capped.label(), "time_limit");
+        assert_eq!(
+            FlightTermination::NumericalFailure.label(),
+            "numerical_failure"
+        );
     }
 }

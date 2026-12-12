@@ -1,19 +1,24 @@
 # Flight-log comparison metrics (t = 0 at platform exit)
 
-Definitions: see `src/metrics.rs`. Altitude references differ by series (measured: onboard estimate; simulated: composite CG).
+Definitions: see `src/analysis/metrics.rs`. Altitude references differ by series (measured: onboard estimate; simulated: composite CG). Distance is reported under three independent definitions (displacement, cumulative track length, projection on the initial flight direction); compare only like with like.
 
 | Metric | Measured (TORICA 25th, Ryukai) | Simulated, auto CG+steering, distance strategy | Simulated, auto CG+steering @ 10.60 m/s |
 |---|---|---|---|
-| Flight time | 54.43 s | 52.78 s | 29.52 s |
-| Distance | 468.85 m | 479.37 m | 307.26 m |
+| Flight time | 54.43 s | 53.35 s | 29.52 s |
+| Distance, displacement | 428.05 m | 483.29 m | 307.26 m |
+| Distance, track length | 468.85 m | 483.29 m | 307.26 m |
+| Distance, projected | 402.26 m | 483.29 m | 307.26 m |
 | Exit altitude | 12.19 m | 11.90 m | 11.90 m |
-| Transient altitude loss (first 8 s) | 5.76 m | 3.35 m | 4.84 m |
+| Transient altitude loss (first 8 s) | 5.76 m | 3.33 m | 4.84 m |
 | Dip minimum at | 3.25 s | 8.00 s | 8.00 s |
 | Recovery (+1.0 m above dip min) | 4.57 s | n/a | n/a |
 | Steady speed 10-30 s | 9.85 m/s | 9.36 m/s | 10.63 m/s |
 | Steady sink 10-30 s | 0.25 m/s | 0.23 m/s | 0.27 m/s |
-| Float duration < 1.5 m | 11.10 s | 6.60 s | 0.77 s |
-| Float sink | 0.07 m/s | 0.03 m/s | 0.22 m/s |
+| Float duration < 1.5 m | 11.10 s | 7.68 s | 0.77 s |
+| Float sink | 0.07 m/s | 0.02 m/s | 0.22 m/s |
+
+Provenance: analyzer commit cc68a7229b32ddd89a866c60c9e2d7e2e7aa2a60; physics rev 296bff4a1a31f1d699ca78375c19591d4dadbb93 (crate 0.2.0, PHYSICS_MODEL_VERSION 11); CLI args: --hands-off --cg-only; measured input /home/hatch/workspace/torica-logs/25th_Analysis/getWindVector/src/2025FlightLog.csv fnv1a64:6fb2878a97df04dc (290213 bytes)
+Measured log input: 975 valid samples, 0 skipped rows, max gap 0.16 s, span 54.37 s.
 
 ## Hands-off and CG-only runs: is the missing dip-and-recovery controller suppression?
 
@@ -21,59 +26,56 @@ Same exit state and definitions as above. The hands-off runs fix the pilot posit
 
 | Metric | Measured (TORICA 25th, Ryukai) | Simulated, auto CG+steering, distance strategy | Simulated, auto CG+steering @ 10.60 m/s | Simulated, hands-off @ 9.25 m/s trim fixing | Simulated, hands-off @ 10.60 m/s trim fixing | Simulated, CG-only control, distance strategy |
 |---|---|---|---|---|---|---|
-| Flight time | 54.43 s | 52.78 s | 29.52 s | 42.14 s | 27.06 s | 53.74 s |
-| Distance | 468.85 m | 479.37 m | 307.26 m | 390.53 m | 286.51 m | 486.75 m |
-| Transient altitude loss (first 8 s) | 5.76 m | 3.35 m | 4.84 m | 3.63 m | 6.66 m | 3.37 m |
+| Flight time | 54.43 s | 53.35 s | 29.52 s | 42.14 s | 27.06 s | 54.33 s |
+| Distance, displacement | 428.05 m | 483.29 m | 307.26 m | 390.53 m | 286.51 m | 490.67 m |
+| Distance, track length | 468.85 m | 483.29 m | 307.26 m | 390.53 m | 286.51 m | 490.67 m |
+| Distance, projected | 402.26 m | 483.29 m | 307.26 m | 390.53 m | 286.51 m | 490.67 m |
+| Transient altitude loss (first 8 s) | 5.76 m | 3.33 m | 4.84 m | 3.63 m | 6.66 m | 3.36 m |
 | Dip minimum at | 3.25 s | 8.00 s | 8.00 s | 5.23 s | 5.68 s | 8.00 s |
 | Recovery (+1.0 m above dip min) | 4.57 s | none | none | none | 7.70 s | none |
-| Altitude at 7.3 s | 9.02 m | 8.71 m | 7.27 m | 8.61 m | 5.95 m | 8.69 m |
-| Gain above dip min by 7.3 s | 2.59 m | 0.17 m | 0.21 m | 0.34 m | 0.71 m | 0.16 m |
-| Phugoid period (5-30 s) | 4.54 s | none detected | none detected | 10.87 s | 10.91 s | none detected |
-| Phugoid amplitude (5-30 s) | 0.18 m/s | none detected | none detected | 0.18 m/s | 0.55 m/s | none detected |
+| Altitude at 7.3 s | 9.02 m | 8.75 m | 7.27 m | 8.61 m | 5.95 m | 8.71 m |
+| Gain above dip min by 7.3 s | 2.59 m | 0.00 m | 0.00 m | 0.34 m | 0.71 m | 0.00 m |
+| Phugoid period (5-30 s) | 4.54 s | below threshold | below threshold | 10.87 s | 10.91 s | below threshold |
+| Phugoid amplitude (5-30 s) | 0.18 m/s | below threshold | below threshold | 0.18 m/s | 0.55 m/s | below threshold |
 | Steady speed 10-30 s | 9.85 m/s | 9.36 m/s | 10.63 m/s | 9.24 m/s | 10.53 m/s | 9.35 m/s |
 | Steady sink 10-30 s | 0.25 m/s | 0.23 m/s | 0.27 m/s | 0.23 m/s | 0.30 m/s | 0.23 m/s |
 
-Verdict:
+Summary (values only; no causal attribution is generated):
 
-- Dip-and-recovery: the recovery event the auto runs lack appears only without active pitch control (Simulated, hands-off @ 10.60 m/s trim fixing). The bare dynamics do produce the transient; active control — the elevator attitude hold in the auto runs, and the CG state-feedback law's smooth acceleration in the CG-only run — irons it out. Depths and timings differ per configuration (see the table): the CG-only dip (3.37 m, minimum at 8.00 s) against the measured one (5.76 m, minimum at 3.25 s), and the hands-off dip at the 10.60 m/s fixing (6.66 m, minimum at 5.68 s). A further configuration shows the same shape below the +1.0 m threshold (partial recovery): Simulated, hands-off @ 9.25 m/s trim fixing (+0.34 m by 7.3 s).
-- Longitudinal oscillation: the uncontrolled configurations oscillate and the auto runs damp that to half or less, so the bare model does oscillate and the full controller suppresses it — but the model's oscillation is not the measured phugoid: its periods are 10.9 s (measured about 4.9 s) and its amplitude reaches 0.55 m/s (measured 0.1-0.2 m/s). The model carries a longer-period, larger longitudinal oscillation of its own.
+- Recovery event (+1.0 m above the dip minimum) present in: Measured (TORICA 25th, Ryukai); Simulated, hands-off @ 10.60 m/s trim fixing.
+- Measured (TORICA 25th, Ryukai): dip 5.76 m at 3.25 s, gain by 7.3 s +2.59 m, oscillation (5-30 s) detected, period 4.54 s, amplitude 0.18 m/s.
+- Simulated, auto CG+steering, distance strategy: dip 3.33 m at 8.00 s, gain by 7.3 s +0.00 m, oscillation (5-30 s) below threshold.
+- Simulated, auto CG+steering @ 10.60 m/s: dip 4.84 m at 8.00 s, gain by 7.3 s +0.00 m, oscillation (5-30 s) below threshold.
+- Simulated, hands-off @ 9.25 m/s trim fixing: dip 3.63 m at 5.23 s, gain by 7.3 s +0.34 m, oscillation (5-30 s) detected, period 10.87 s, amplitude 0.18 m/s.
+- Simulated, hands-off @ 10.60 m/s trim fixing: dip 6.66 m at 5.68 s, gain by 7.3 s +0.71 m, oscillation (5-30 s) detected, period 10.91 s, amplitude 0.55 m/s.
+- Simulated, CG-only control, distance strategy: dip 3.36 m at 8.00 s, gain by 7.3 s +0.00 m, oscillation (5-30 s) below threshold.
 
-<!-- ray-second-test:start -->
-## Second test: 24th-generation Ray flight, CG-only control
+<!-- log-file-section:start -->
+## Log-file comparison: measured log vs CG-only simulation
 
-Purpose: the first test (Ryukai, above) left the simulator's CG-only dip shallower than measured (3.37 m against 5.76 m). This section runs the same CG-only comparison against a second measured flight — the 24th-generation aircraft "Ray" (2024), from `25th_Analysis/FlightLogs/2024_Ray.xlsx`, extracted by `scripts/extract-ray-log.py` — to check whether that shortfall is systematic.
+Exit state: airspeed 7.13 m/s, altitude 12.57 m, pitch +13.4 deg (velocity horizontal). Measured log input: 581 valid samples, 0 skipped rows, max gap 0.22 s, span 37.52 s.
 
-Reservations:
+Provenance: analyzer commit cc68a7229b32ddd89a866c60c9e2d7e2e7aa2a60; physics rev 296bff4a1a31f1d699ca78375c19591d4dadbb93 (crate 0.2.0, PHYSICS_MODEL_VERSION 11); CLI args: --log-file /home/hatch/workspace/torica-logs/ray-aligned.csv --exit-speed 7.13 --exit-altitude 12.57 --exit-pitch-deg 13.4 --also-target-speed 9.25; measured input /home/hatch/workspace/torica-logs/ray-aligned.csv fnv1a64:e78526637b6c5344 (14899 bytes)
 
-- Ray's log has no AoA/AoS channels, so no wind estimation is possible. The air is treated as calm; any measured ground/air difference cannot be separated.
-- No design parameter set for Ray exists in torica-org, so the physics side remains the REWRITE-derived aircraft of the first test. This is a cross-airframe test of the transient behaviour class, not a matched-airframe validation.
-- Altitude is the team's own fused estimate (Sheet2's offset variant: Sheet1's lake-relative pressure altitude + 2.107 m, reading ~0 at water contact), centred-moving-averaged over 0.5 s against the pressure column's +-1 m sample noise. GPS altitude was checked and rejected (step-wise updates; it reads below water level mid-flight). The underside ultrasonic range corroborates the dip shape (valid echoes of 2.0-3.2 m at the dip) but saturates above 10 m, so it cannot arbitrate the absolute level; the pressure series reads 1.4-2.0 m below the ultrasonic range in the low float, an unresolved reference difference that cancels in the dip depth.
-
-Platform exit, identified from the log's own channels: file t = 3.12 +- 0.2 s. The ultrasonic range sits at deck distance (0.79 m falling to 0.28 m along the sloped deck) and jumps to its 10 m saturation between file t = 3.089 and 3.145 (midpoint 3.117); the GPS track reaches the 10 m deck length at file t = 3.03; the airspeed integral reaches 10 m at file t = 2.24 raw and 2.75 with the stationary SDP reading (1.20 m/s) removed — the weakest channel, as the SDP reads airflow before the aircraft moves; the longitudinal accel mean changes from -0.76 m/s^2 in the second before the jump to +0.53 m/s^2 in the second after. Exit state: airspeed 7.13 m/s, altitude 12.57 m, pitch +13.4 deg (the pull-up was already under way on the deck; the measured pitch maximum after exit is +17.1 deg at +0.94 s). The simulation is initialized at that state, velocity horizontal, so it starts at the measured angle of attack. The primary CG-only target is the measured flight's own steady speed (the [10, 30] s window mean below).
-
-| Metric | Measured (TORICA 24th, Ray) | Simulated, CG-only @ 8.30 m/s (matched) | Simulated, CG-only @ 9.25 m/s |
+| Metric | Measured (aligned log) | Simulated, CG-only @ 8.30 m/s (matched) | Simulated, CG-only @ 9.25 m/s |
 |---|---|---|---|
-| Flight time | 37.52 s | 51.92 s | 53.95 s |
-| Distance | 309.20 m | 428.27 m | 483.50 m |
+| Flight time | 37.52 s | 53.96 s | 53.19 s |
+| Distance, displacement | n/a | 447.04 m | 479.81 m |
+| Distance, track length | 309.20 m | 447.04 m | 479.81 m |
+| Distance, projected | n/a | 447.04 m | 479.81 m |
 | Exit altitude | 12.57 m | 12.57 m | 12.57 m |
-| Transient altitude loss (first 8 s) | 10.39 m | 4.07 m | 4.02 m |
-| Dip minimum at | 4.03 s | 5.30 s | 8.00 s |
-| Recovery (+1.0 m above dip min) | 5.21 s | 6.14 s | none |
-| Altitude at 7.3 s | 5.20 m | 10.35 m | 8.79 m |
-| Gain above dip min by 7.3 s | 3.01 m | 1.85 m | 0.24 m |
-| Phugoid period (5-30 s) | 4.44 s | none detected | none detected |
-| Phugoid amplitude (5-30 s) | 0.13 m/s | none detected | none detected |
-| Steady speed 10-30 s | 8.30 m/s | 8.41 m/s | 9.36 m/s |
-| Steady sink 10-30 s | 0.17 m/s | 0.21 m/s | 0.23 m/s |
-| Float duration < 1.5 m | 17.48 s | 3.39 s | 4.93 s |
-| Float sink | 0.03 m/s | 0.06 m/s | 0.04 m/s |
+| Transient altitude loss (first 8 s) | 10.39 m | 3.43 m | 4.29 m |
+| Dip minimum at | 4.03 s | 8.00 s | 8.00 s |
+| Recovery (+1.0 m above dip min) | 5.21 s | none | none |
+| Altitude at 7.3 s | 5.20 m | 9.33 m | 8.48 m |
+| Gain above dip min by 7.3 s | 3.01 m | 0.05 m | 0.00 m |
+| Phugoid period (5-30 s) | 4.44 s | below threshold | below threshold |
+| Phugoid amplitude (5-30 s) | 0.13 m/s | below threshold | below threshold |
+| Steady speed 10-30 s | 8.30 m/s | 8.40 m/s | 9.35 m/s |
+| Steady sink 10-30 s | 0.17 m/s | 0.22 m/s | 0.23 m/s |
+| Float duration < 1.5 m | 17.48 s | 5.43 s | 8.55 s |
+| Float sink | 0.03 m/s | 0.03 m/s | 0.02 m/s |
 
-Dip-depth shortfall of the CG-only simulation, both tests:
+Dip-depth difference (measured minus simulated CG-only): 6.96 m (measured 10.39 m, simulated 3.43 m). This is a difference of outputs under different pilot input history, initial angular velocity, wind, altitude-sensor response and possibly airframe; it does not by itself identify which of those, or the aerodynamic model, accounts for it.
+<!-- log-file-section:end -->
 
-| Test | Measured dip | Simulated CG-only dip | Shortfall |
-|---|---|---|---|
-| Ryukai (25th, matched airframe family) | 5.76 m | 3.37 m | 2.39 m |
-| Ray (24th, cross-airframe) | 10.39 m | 4.07 m | 6.32 m |
-
-Verdict: the shortfall is systematic. On both measured flights the CG-only simulation's dip is shallower than the measured dip — by 2.39 m on Ryukai and by 6.32 m on Ray — although the two flights differ in generation, exit speed and dip size. Under CG-only control the model does not convert as much height into the launch transient as the real aircraft do; the deficit sits in the bare longitudinal dynamics at the low-speed, high-incidence exit condition (Ray exits at 7.13 m/s with the pull-up already at +13.4 deg), not in one flight's data or in the elevator channel, which this control mode does not use. The second, higher-target run sustains the flight (53.95 s, 483.5 m) and shows a shortfall of 6.37 m on the same definition.
-<!-- ray-second-test:end -->

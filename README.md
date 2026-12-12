@@ -66,7 +66,7 @@ integral and the onboard flight-phase transition) and writes:
 
 - `results/flight-log-comparison-auto.png` — altitude and airspeed overlay,
   measured vs the two auto-controlled runs;
-- `results/metrics.md` — the metrics table (definitions in `src/metrics.rs`);
+- `results/metrics.md` — the metrics table (definitions in `src/analysis/metrics.rs`);
 - `results/sim-auto-best-glide.csv`, `results/sim-auto-trim.csv` —
   per-tick simulated series.
 
@@ -94,9 +94,16 @@ against CG-only simulations initialized at that log's exit state. It
 writes the simulated series (`results/sim-cg-only-logfile.csv`,
 `results/sim-cg-only-logfile-alt.csv`), merges its section into
 `results/metrics.md` (marked block, replaced on re-runs) and writes
-`results/ray-comparison.png` — measured Ray against both CG-only runs.
-The aligned measured CSV itself stays in the data cache, per the data
-policy above; only the chart and the simulated series are outputs.
+`results/logfile-comparison.png`. The mode is generic: it reports
+computed values and differences only, attaches no flight-specific
+history, and generates no causal verdict — an output difference
+under different pilot input, initial angular velocity, wind, sensor
+response and possibly airframe does not identify a model error on
+its own. The aligned measured CSV itself stays in the data cache,
+per the data policy above; only the chart and the simulated series
+are outputs. Its distance column is a cumulative track length;
+displacement and projection are reported as n/a for such logs,
+never substituted.
 
 ## The automatic controller
 
@@ -602,43 +609,71 @@ conclusion. Manufacturing/calibration priority: profile drag
 (surface finish), loop delay, rangefinder bias, lift/stall
 margin, CG placement, tail rigging, pitot zero.
 
-## Results (2026-12-12, physics rev 296bff4a, distance-strategy controller)
+## Results (regenerated 2026-12-12, physics rev 296bff4a, distance-strategy controller)
+
+Regeneration: `cargo run --release -- --hands-off --cg-only`, then
+the `--log-file` command above for the log-file section. The table
+below is copied from the regenerated `results/metrics.md`, which
+also records provenance (analyzer commit, physics rev and
+`PHYSICS_MODEL_VERSION`, measured-input hash, CLI args) and the
+measured log's input accounting (valid/skipped rows, max gap).
+Re-copy this table whenever `results/metrics.md` is regenerated;
+do not edit either by hand.
+
+Distance has three independent definitions and they must not be
+mixed: **displacement** (straight-line, origin to end), **track
+length** (cumulative path length, never smaller than displacement
+for the same path) and **projected** (displacement along the
+initial flight direction). The measured flight's GPS track length
+is 468.85 m against a displacement of 428.05 m — a 40.80 m
+definition difference (turning and GPS noise included, not yet
+decomposed). Earlier comparisons set the measured track length
+against simulated displacement; corrected to displacement on both
+sides, the auto distance-strategy run exceeds the measured flight
+by 55.24 m (+12.9%), not the ~2% the mixed definitions suggested.
+On track length both sides the difference is 14.44 m (+3.1%).
+Which definition a competition score uses must be settled before
+either number is read as model accuracy.
 
 | Metric | Measured (TORICA 25th, Ryukai) | Sim auto, distance strategy | Sim auto @ 10.60 m/s |
 |---|---|---|---|
-| Flight time | 54.43 s | 52.83 s | 29.52 s |
-| Distance | 468.85 m | 479.02 m | 307.26 m |
+| Flight time | 54.43 s | 53.35 s | 29.52 s |
+| Distance, displacement | 428.05 m | 483.29 m | 307.26 m |
+| Distance, track length | 468.85 m | 483.29 m | 307.26 m |
+| Distance, projected | 402.26 m | 483.29 m | 307.26 m |
 | Exit altitude | 12.19 m | 11.90 m | 11.90 m |
-| Transient altitude loss (first 8 s) | 5.76 m | 3.35 m | 4.84 m |
+| Transient altitude loss (first 8 s) | 5.76 m | 3.33 m | 4.84 m |
 | Dip minimum at | 3.25 s | 8.00 s | 8.00 s |
 | Recovery (+1.0 m above dip min) | 4.57 s | none | none |
 | Steady speed 10–30 s | 9.85 m/s | 9.36 m/s | 10.63 m/s |
 | Steady sink 10–30 s | 0.25 m/s | 0.23 m/s | 0.27 m/s |
-| Float duration < 1.5 m | 11.10 s | 4.68 s | 0.77 s |
-| Float sink | 0.07 m/s | 0.04 m/s | 0.22 m/s |
+| Float duration < 1.5 m | 11.10 s | 7.68 s | 0.77 s |
+| Float sink | 0.07 m/s | 0.02 m/s | 0.22 m/s |
 
 Reading of the results:
 
-- **Distance is now controller-limited, not model-limited.** The
-  distance strategy (cruise just above best glide, flare to near-stall
-  speed in ground effect) reaches 479 m auto / 487 m CG-only, past the
-  measured 469 m, against 389 m for the previous PI speed hold at
-  9.25 m/s. Most of the gain is the flare: decelerating in ground effect
-  stretches the sub-1.5 m float from 1.2 s to 4.7 s at 0.04 m/s sink.
-  The constant 10.60 m/s hold still shows the speed-choice cost
-  (307 m).
+- **Distance is controller-limited in simulation; the measured
+  comparison depends on the distance definition** (above). The
+  distance strategy (cruise just above best glide, flare to
+  near-stall speed in ground effect) reaches 483 m displacement
+  auto / 491 m CG-only, against 389 m for the previous PI speed
+  hold at 9.25 m/s. Most of the gain is the flare: decelerating in
+  ground effect stretches the sub-1.5 m float to 7.7 s at
+  0.02 m/s sink. The constant 10.60 m/s hold still shows the
+  speed-choice cost (307 m).
 - **Steady glide agrees with the measurement.** At matched speed the
   model's sink (0.23 m/s at 9.36 m/s) sits within 0.02 m/s of the measured
   0.25 m/s at 9.85 m/s.
-- **No dip-and-recovery event.** The measured flight dips 5.76 m and
-  recovers after an aggressive pull-up (pitch peaked at +13.3°); the
-  controlled flights descend monotonically into the glide (their
-  "minimum" is the window end). The distance-optimal law accelerates
-  smoothly and does not reproduce the measured transient shape; the
-  follow-up below separates that from the bare model's behaviour.
+- **No dip-and-recovery event in the controlled runs.** The measured
+  flight dips 5.76 m and recovers; the controlled flights descend
+  monotonically into the glide (their "minimum" is the window end,
+  and the recovery gain by 7.3 s is 0.00 m under the corrected
+  definition). The distance-optimal law accelerates smoothly and
+  does not reproduce the measured transient shape; the follow-up
+  below separates that from the bare model's behaviour.
 - **The float gap was largely a control gap.** With a flare the model's
-  float sink (0.04 m/s) is below the measured 0.07 m/s; the remaining
-  duration difference (4.7 s against 11.1 s) sits in the altitude
+  float sink (0.02 m/s) is below the measured 0.07 m/s; the remaining
+  duration difference (7.7 s against 11.1 s) sits in the altitude
   reference (composite CG against onboard estimate) and the narrow
   sub-1.5 m band above the 1.32 m contact altitude.
 
@@ -658,7 +693,7 @@ from the same exit state answer it (full table in `results/metrics.md`):
 |---|---|---|---|
 | Hands-off, 9.25 m/s trim fixing | 3.63 m at 5.23 s | partial (+0.34 m by 7.3 s) | period 10.9 s, amplitude 0.18 m/s |
 | Hands-off, 10.60 m/s trim fixing | 6.66 m at 5.68 s | yes, at 7.70 s | period 10.9 s, amplitude 0.55 m/s |
-| CG-only, distance strategy | 3.37 m at 8.00 s (window end) | none | none detected |
+| CG-only, distance strategy | 3.36 m at 8.00 s (window end) | none | below threshold |
 
 - **The dip-and-recovery is controller suppression.** The event appears
   only without active pitch control (hands-off at the 10.60 m/s fixing).
@@ -670,7 +705,7 @@ from the same exit state answer it (full table in `results/metrics.md`):
 - **The bare model does oscillate, but not with the measured phugoid.**
   Uncontrolled, the model's airspeed oscillation has a period of 10.9 s
   and amplitude up to 0.55 m/s, against the measured 4.5–4.9 s and
-  0.18 m/s (same detector). Either active law damps it below detection.
+  0.18 m/s (same detector). Either active law damps it below the detector threshold (reported as below threshold, not as zero amplitude).
   Matching the measured phugoid's period and size remains a model
   question, separate from the controller.
 

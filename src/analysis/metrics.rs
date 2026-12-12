@@ -2,7 +2,12 @@
 //! measured flight and for simulated flights.
 //!
 //! Definitions (t = 0 at platform exit for every series):
-//! - flight time: last sample time; distance: final track distance.
+//! - flight time: last sample time. Horizontal distance is three
+//!   independent quantities (see [`HorizontalDistance`]): end-to-end
+//!   displacement, cumulative track length, and projection onto the
+//!   initial flight direction. Comparisons must use the same one on
+//!   both sides: track length is never smaller than displacement for
+//!   the same path, so mixing them inflates the measured side.
 //! - initial dip: minimum altitude within the first 8 s; the depth is the
 //!   drop from the exit altitude. A series whose minimum sits at the window
 //!   end has no dip event, only a monotone descent into the glide.
@@ -17,6 +22,99 @@
 //!   composite CG), so float values are compared as behaviour, not as
 //!   identical geometric quantities.
 
+/// Horizontal distance under three independent definitions.
+///
+/// A component is `None` when the source cannot supply it (for
+/// example an aligned CSV carrying only a cumulative track column).
+/// The definitions must not be substituted for one another.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HorizontalDistance {
+    /// Straight-line horizontal distance from the origin (m).
+    pub displacement_m: Option<f64>,
+    /// Cumulative length of the horizontal path (m).
+    pub track_length_m: Option<f64>,
+    /// Displacement projected onto the initial flight direction (m);
+    /// negative only if the path ends behind the origin along it.
+    pub projected_m: Option<f64>,
+}
+
+impl HorizontalDistance {
+    /// All three components known (simulated flights, GPS logs).
+    pub fn complete(displacement_m: f64, track_length_m: f64, projected_m: f64) -> Self {
+        Self {
+            displacement_m: Some(displacement_m),
+            track_length_m: Some(track_length_m),
+            projected_m: Some(projected_m),
+        }
+    }
+
+    /// Only a cumulative track length is known.
+    pub fn track_only(track_length_m: f64) -> Self {
+        Self {
+            displacement_m: None,
+            track_length_m: Some(track_length_m),
+            projected_m: None,
+        }
+    }
+}
+
+/// Accumulates [`HorizontalDistance`] from horizontal positions in a
+/// local tangent frame (north, east) in metres. The projection axis
+/// is the direction from the origin to the first position at least
+/// 10 m of track away (falling back to the final displacement
+/// direction, then north), fixed once known so per-sample values
+/// stay comparable; [`Self::final_distance`] recomputes the
+/// projection with the settled axis.
+#[derive(Clone, Debug, Default)]
+pub struct TrackAccumulator {
+    origin: Option<(f64, f64)>,
+    previous: Option<(f64, f64)>,
+    track_length_m: f64,
+    heading: Option<(f64, f64)>,
+    last: Option<(f64, f64)>,
+}
+
+impl TrackAccumulator {
+    /// Feeds one horizontal position; returns the distance so far.
+    pub fn push(&mut self, north_m: f64, east_m: f64) -> HorizontalDistance {
+        let origin = *self.origin.get_or_insert((north_m, east_m));
+        if let Some((prev_north, prev_east)) = self.previous {
+            self.track_length_m += (north_m - prev_north).hypot(east_m - prev_east);
+        }
+        self.previous = Some((north_m, east_m));
+        self.last = Some((north_m, east_m));
+        if self.heading.is_none() && self.track_length_m >= 10.0 {
+            let (dn, de) = (north_m - origin.0, east_m - origin.1);
+            let norm = dn.hypot(de);
+            if norm > 0.0 {
+                self.heading = Some((dn / norm, de / norm));
+            }
+        }
+        self.current()
+    }
+
+    /// Distance at the most recent position.
+    pub fn current(&self) -> HorizontalDistance {
+        let (Some(origin), Some(last)) = (self.origin, self.last) else {
+            return HorizontalDistance::default();
+        };
+        let (dn, de) = (last.0 - origin.0, last.1 - origin.1);
+        let heading = self.heading.unwrap_or_else(|| {
+            let norm = dn.hypot(de);
+            if norm > 0.0 {
+                (dn / norm, de / norm)
+            } else {
+                (1.0, 0.0)
+            }
+        });
+        HorizontalDistance::complete(
+            dn.hypot(de),
+            self.track_length_m,
+            dn * heading.0 + de * heading.1,
+        )
+    }
+}
+
 /// One point of a comparable flight series.
 #[derive(Clone, Copy, Debug)]
 pub struct SeriesPoint {
@@ -26,8 +124,8 @@ pub struct SeriesPoint {
     pub altitude_m: f64,
     /// Air-relative speed (m/s).
     pub airspeed_mps: f64,
-    /// Track distance from the exit point (m), when available.
-    pub distance_m: Option<f64>,
+    /// Horizontal distance from the exit point, when available.
+    pub distance: Option<HorizontalDistance>,
 }
 
 /// Metrics of one flight under the shared definitions.
@@ -35,8 +133,8 @@ pub struct SeriesPoint {
 pub struct FlightMetrics {
     /// Total flight time from exit (s).
     pub flight_time_s: f64,
-    /// Final track distance (m), when the series carries distance.
-    pub distance_m: Option<f64>,
+    /// Final horizontal distance, when the series carries it.
+    pub distance: Option<HorizontalDistance>,
     /// Exit altitude (m).
     pub exit_altitude_m: f64,
     /// Altitude loss from the exit altitude to the minimum of the first
@@ -47,72 +145,123 @@ pub struct FlightMetrics {
     /// Time at which the altitude has recovered 1.0 m above the dip
     /// minimum (s), when a recovery event exists.
     pub recovery_time_s: Option<f64>,
-    /// Mean airspeed over the steady window (m/s).
-    pub steady_speed_mps: f64,
+    /// Mean airspeed over the steady window (m/s); `None` when the
+    /// series does not cover the window (never a NaN sentinel).
+    pub steady_speed_mps: Option<f64>,
     /// Mean sink over the steady window (m/s, positive = descending).
-    pub steady_sink_mps: f64,
+    pub steady_sink_mps: Option<f64>,
     /// Duration of the sub-1.5 m float segment (s).
     pub float_duration_s: f64,
-    /// Mean sink over the float segment (m/s, positive = descending).
-    pub float_sink_mps: f64,
+    /// Mean sink over the float segment (m/s, positive = descending);
+    /// `None` when there is no float segment of positive duration.
+    pub float_sink_mps: Option<f64>,
 }
 
-/// Transient analysis of one series: the recovery by 7.3 s after exit and
-/// the phugoid-band airspeed oscillation in the 5–30 s window.
-///
-/// The measured flight dips to its minimum about 3.25 s after exit and has
-/// recovered to 9.0 m by about 7.3 s; its airspeed carries a phugoid-like
-/// variation of period about 4.9 s and amplitude 0.1–0.2 m/s. These
-/// definitions let a simulated series answer, with the same method,
-/// whether it shows the same dip-and-recovery event and oscillation.
+/// Outcome of the phugoid-band oscillation estimate. "Not detected"
+/// is a distinct state from a zero amplitude: the oscillation may be
+/// below the detector threshold, the window may be too short, or
+/// the extrema may not form a period.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum OscillationEstimate {
+    /// A max-min swing above the noise floor was found.
+    Detected {
+        /// Mean period (s), when two same-kind extrema exist.
+        period_s: Option<f64>,
+        /// Mean half peak-to-trough amplitude (m/s).
+        amplitude_mps: f64,
+    },
+    /// No swing above the detector threshold in the window.
+    #[default]
+    BelowThreshold,
+    /// The window carries too few samples to judge.
+    InsufficientData,
+    /// Extrema exist but form neither a period nor an amplitude.
+    Indeterminate,
+}
+
+impl OscillationEstimate {
+    /// Detected period, when present.
+    pub fn period_s(&self) -> Option<f64> {
+        match self {
+            Self::Detected { period_s, .. } => *period_s,
+            _ => None,
+        }
+    }
+
+    /// Detected amplitude, when present. Never zero for a
+    /// non-detection.
+    pub fn amplitude_mps(&self) -> Option<f64> {
+        match self {
+            Self::Detected { amplitude_mps, .. } => Some(*amplitude_mps),
+            _ => None,
+        }
+    }
+
+    /// Short label for tables.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Detected { .. } => "detected",
+            Self::BelowThreshold => "below threshold",
+            Self::InsufficientData => "insufficient data",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+}
+
+/// Transient analysis of one series: the recovery by 7.3 s after exit
+/// and the phugoid-band airspeed oscillation in the 5-30 s window.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TransientAnalysis {
-    /// Altitude at t = 7.3 s (m), linearly interpolated between samples.
-    pub altitude_at_7_3_m: f64,
-    /// Altitude at t = 7.3 s above the first-8 s minimum (m). A value of
-    /// at least 1.0 m is the same recovery event the shared metrics use.
-    pub gain_above_min_by_7_3_m: f64,
-    /// Mean period of the detrended airspeed oscillation in [5, 30] s
-    /// (s), when at least two maxima (or two minima) are visible.
-    pub phugoid_period_s: Option<f64>,
-    /// Mean half peak-to-trough amplitude of the detrended airspeed
-    /// oscillation in [5, 30] s (m/s), when a max-min pair exists.
-    pub phugoid_amplitude_mps: Option<f64>,
+    /// Altitude at t = 7.3 s (m), linearly interpolated between
+    /// samples; `None` when the series ends before 7.3 s.
+    pub altitude_at_7_3_m: Option<f64>,
+    /// Recovery by 7.3 s: h(7.3) minus the minimum altitude over
+    /// [0, 7.3] s only (never future samples), with the interpolated
+    /// h(7.3) itself a minimum candidate, so a monotone descent
+    /// reports exactly zero. `None` with `altitude_at_7_3_m`.
+    pub gain_above_min_by_7_3_m: Option<f64>,
+    /// Phugoid-band oscillation estimate in [5, 30] s.
+    pub phugoid: OscillationEstimate,
 }
 
 /// Computes the transient analysis for one series.
 pub fn analyze_transient(series: &[SeriesPoint]) -> TransientAnalysis {
     assert!(!series.is_empty(), "transient analysis needs samples");
-    let mut minimum = series[0].altitude_m;
-    for point in series.iter().filter(|point| point.t_s <= 8.0) {
-        minimum = minimum.min(point.altitude_m);
-    }
     let altitude_at_7_3_m = interpolate_altitude(series, 7.3);
-    let (phugoid_period_s, phugoid_amplitude_mps) = phugoid(series);
+    let gain_above_min_by_7_3_m = altitude_at_7_3_m.map(|altitude| {
+        let mut minimum = altitude;
+        for point in series.iter().filter(|point| point.t_s <= 7.3) {
+            minimum = minimum.min(point.altitude_m);
+        }
+        altitude - minimum
+    });
     TransientAnalysis {
         altitude_at_7_3_m,
-        gain_above_min_by_7_3_m: altitude_at_7_3_m - minimum,
-        phugoid_period_s,
-        phugoid_amplitude_mps,
+        gain_above_min_by_7_3_m,
+        phugoid: phugoid(series),
     }
 }
 
-/// Linear interpolation of altitude at one time; clamps outside the range.
-fn interpolate_altitude(series: &[SeriesPoint], t_s: f64) -> f64 {
-    if t_s <= series[0].t_s {
-        return series[0].altitude_m;
+/// Linear interpolation of altitude at one time; `None` when the
+/// series ends before that time (no clamped future value).
+fn interpolate_altitude(series: &[SeriesPoint], t_s: f64) -> Option<f64> {
+    if t_s < series[0].t_s || t_s > series[series.len() - 1].t_s {
+        return None;
+    }
+    if t_s == series[0].t_s {
+        return Some(series[0].altitude_m);
     }
     for pair in series.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if a.t_s <= t_s && t_s <= b.t_s {
             if b.t_s == a.t_s {
-                return b.altitude_m;
+                return Some(b.altitude_m);
             }
             let fraction = (t_s - a.t_s) / (b.t_s - a.t_s);
-            return a.altitude_m + fraction * (b.altitude_m - a.altitude_m);
+            return Some(a.altitude_m + fraction * (b.altitude_m - a.altitude_m));
         }
     }
-    series[series.len() - 1].altitude_m
+    Some(series[series.len() - 1].altitude_m)
 }
 
 /// Detects the phugoid-band oscillation of the airspeed in [5, 30] s:
@@ -123,13 +272,13 @@ fn interpolate_altitude(series: &[SeriesPoint], t_s: f64) -> f64 {
 /// 0.2-0.4 m/s), then reads the period from the spacing of successive
 /// maxima (falling back to minima) and the amplitude from
 /// max-to-next-min half swings.
-fn phugoid(series: &[SeriesPoint]) -> (Option<f64>, Option<f64>) {
+fn phugoid(series: &[SeriesPoint]) -> OscillationEstimate {
     let window: Vec<&SeriesPoint> = series
         .iter()
         .filter(|point| (5.0..=30.0).contains(&point.t_s))
         .collect();
     if window.len() < 16 {
-        return (None, None);
+        return OscillationEstimate::InsufficientData;
     }
     let n = window.len() as f64;
     let mean_t = window.iter().map(|point| point.t_s).sum::<f64>() / n;
@@ -232,20 +381,25 @@ fn phugoid(series: &[SeriesPoint]) -> (Option<f64>, Option<f64>) {
         Some(spacings.iter().sum::<f64>() / spacings.len() as f64)
     };
     let period = spacing_period(&maxima).or_else(|| spacing_period(&minima));
-    let amplitude = {
-        let mut swings = Vec::new();
-        for &(max_t, max_v) in &maxima {
-            if let Some(&(_, min_v)) = minima.iter().find(|&&(min_t, _)| min_t > max_t) {
-                swings.push((max_v - min_v) / 2.0);
-            }
+    let mut swings = Vec::new();
+    for &(max_t, max_v) in &maxima {
+        if let Some(&(_, min_v)) = minima.iter().find(|&&(min_t, _)| min_t > max_t) {
+            swings.push((max_v - min_v) / 2.0);
         }
-        if swings.is_empty() {
-            None
-        } else {
-            Some(swings.iter().sum::<f64>() / swings.len() as f64)
-        }
-    };
-    (period, amplitude)
+    }
+    if swings.is_empty() {
+        // Extrema all pruned as noise, or a lone extremum: the
+        // oscillation, if any, is below the detector threshold.
+        return OscillationEstimate::BelowThreshold;
+    }
+    let amplitude = swings.iter().sum::<f64>() / swings.len() as f64;
+    if period.is_none() && maxima.len() + minima.len() < 3 {
+        return OscillationEstimate::Indeterminate;
+    }
+    OscillationEstimate::Detected {
+        period_s: period,
+        amplitude_mps: amplitude,
+    }
 }
 
 /// Computes the shared metrics for one series.
@@ -253,7 +407,7 @@ pub fn compute_metrics(series: &[SeriesPoint]) -> FlightMetrics {
     assert!(!series.is_empty(), "metrics need at least one sample");
     let exit_altitude_m = series[0].altitude_m;
     let flight_time_s = series[series.len() - 1].t_s;
-    let distance_m = series.iter().rev().find_map(|point| point.distance_m);
+    let distance = series.iter().rev().find_map(|point| point.distance);
 
     // Initial dip within the first 8 s, and a recovery event defined as
     // regaining 1.0 m above the minimum.
@@ -285,9 +439,9 @@ pub fn compute_metrics(series: &[SeriesPoint]) -> FlightMetrics {
             numerator += (point.t_s - mean_t) * (point.altitude_m - mean_h);
             denominator += (point.t_s - mean_t).powi(2);
         }
-        (mean_speed, -numerator / denominator)
+        (Some(mean_speed), Some(-numerator / denominator))
     } else {
-        (f64::NAN, f64::NAN)
+        (None, None)
     };
 
     // Ground-effect float: the contiguous tail segment below 1.5 m. Walk
@@ -305,17 +459,20 @@ pub fn compute_metrics(series: &[SeriesPoint]) -> FlightMetrics {
         let last = series[series.len() - 1];
         let duration = last.t_s - first.t_s;
         if duration > 0.0 {
-            (duration, (first.altitude_m - last.altitude_m) / duration)
+            (
+                duration,
+                Some((first.altitude_m - last.altitude_m) / duration),
+            )
         } else {
-            (0.0, f64::NAN)
+            (0.0, None)
         }
     } else {
-        (0.0, f64::NAN)
+        (0.0, None)
     };
 
     FlightMetrics {
         flight_time_s,
-        distance_m,
+        distance,
         exit_altitude_m,
         dip_depth_m: exit_altitude_m - minimum.altitude_m,
         dip_time_s: minimum.t_s,
@@ -343,13 +500,16 @@ mod tests {
                     t_s: t,
                     altitude_m: 11.9 - 0.25 * t,
                     airspeed_mps: 9.5 + 0.02 * t + 0.15 * (std::f64::consts::TAU * t / 4.9).sin(),
-                    distance_m: Some(9.5 * t),
+                    distance: Some(HorizontalDistance::track_only(9.5 * t)),
                 }
             })
             .collect();
         let analysis = analyze_transient(&series);
-        let period = analysis.phugoid_period_s.expect("period detected");
-        let amplitude = analysis.phugoid_amplitude_mps.expect("amplitude detected");
+        let period = analysis.phugoid.period_s().expect("period detected");
+        let amplitude = analysis
+            .phugoid
+            .amplitude_mps()
+            .expect("amplitude detected");
         assert!((period - 4.9).abs() < 0.3, "period {period}");
         assert!((amplitude - 0.15).abs() < 0.03, "amplitude {amplitude}");
     }
@@ -364,11 +524,58 @@ mod tests {
                     t_s: t,
                     altitude_m: 11.9 - 0.25 * t,
                     airspeed_mps: 9.5,
-                    distance_m: Some(9.5 * t),
+                    distance: Some(HorizontalDistance::track_only(9.5 * t)),
                 }
             })
             .collect();
         let analysis = analyze_transient(&series);
-        assert!(analysis.phugoid_amplitude_mps.is_none());
+        assert!(analysis.phugoid.amplitude_mps().is_none());
+        assert_eq!(analysis.phugoid, OscillationEstimate::BelowThreshold);
+    }
+
+    fn point(t_s: f64, altitude_m: f64) -> SeriesPoint {
+        SeriesPoint {
+            t_s,
+            altitude_m,
+            airspeed_mps: 9.5,
+            distance: None,
+        }
+    }
+
+    /// A monotone descent never recovers: the gain by 7.3 s is
+    /// exactly zero even though the descent continues past 7.3 s
+    /// (the old definition referenced the first-8 s minimum and
+    /// reported the future descent as recovery).
+    #[test]
+    fn monotone_descent_has_zero_recovery_gain() {
+        let series: Vec<SeriesPoint> = (0..=100)
+            .map(|i| point(i as f64 * 0.1, 10.0 - 0.5 * i as f64 * 0.1))
+            .collect();
+        let analysis = analyze_transient(&series);
+        assert_eq!(analysis.gain_above_min_by_7_3_m, Some(0.0));
+    }
+
+    /// A series ending before 7.3 s has no altitude there.
+    #[test]
+    fn short_series_has_no_altitude_at_7_3() {
+        let series = vec![point(0.0, 12.0), point(5.0, 9.0)];
+        let analysis = analyze_transient(&series);
+        assert_eq!(analysis.altitude_at_7_3_m, None);
+        assert_eq!(analysis.gain_above_min_by_7_3_m, None);
+    }
+
+    /// Right-angle track: 100 m north then 100 m east. Track length
+    /// 200 m, displacement 100*sqrt(2) m, projection on the initial
+    /// (north) direction 100 m: three distinct numbers.
+    #[test]
+    fn right_angle_track_separates_distance_definitions() {
+        let mut track = TrackAccumulator::default();
+        track.push(0.0, 0.0);
+        track.push(100.0, 0.0);
+        let distance = track.push(100.0, 100.0);
+        assert_eq!(distance.track_length_m, Some(200.0));
+        let displacement = distance.displacement_m.expect("displacement");
+        assert!((displacement - 141.4213562373095).abs() < 1e-9);
+        assert_eq!(distance.projected_m, Some(100.0));
     }
 }

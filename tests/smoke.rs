@@ -158,11 +158,12 @@ fn hands_off_and_cg_only_runs_are_fixed_as_advertised() {
 }
 
 #[test]
-fn second_test_runs_end_to_end() {
-    // The second-test mode consumes a generic aligned log (the form the
-    // Ray extraction script produces) and must produce the simulated
-    // CSVs, the marked metrics section and the overlay chart.
-    let out_dir = temp_dir("out-ray");
+fn log_file_mode_runs_end_to_end_without_flight_specific_text() {
+    // The log-file mode consumes a generic aligned log and must
+    // produce the simulated CSVs, the marked metrics section and
+    // the overlay chart, without attaching any specific flight's
+    // history or a causal verdict to it.
+    let out_dir = temp_dir("out-logfile");
     let log_path = out_dir.join("aligned.csv");
     let mut text = String::from("t_s,altitude_m,airspeed_mps,distance_m\n");
     for step in 0..=800 {
@@ -187,18 +188,26 @@ fn second_test_runs_end_to_end() {
         .expect("binary runs");
     assert!(
         output.status.success(),
-        "second test failed: {}",
+        "log-file mode failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let metrics = std::fs::read_to_string(out_dir.join("metrics.md")).expect("read metrics");
     assert!(
-        metrics.contains("Second test: 24th-generation Ray flight"),
-        "second-test section missing: {metrics}"
+        metrics.contains("Log-file comparison"),
+        "log-file section missing: {metrics}"
+    );
+    assert!(
+        !metrics.contains("Ray") && !metrics.contains("systematic"),
+        "flight-specific or causal text leaked into generic section: {metrics}"
+    );
+    assert!(
+        metrics.contains("Provenance:"),
+        "provenance missing: {metrics}"
     );
     for name in [
         "sim-cg-only-logfile.csv",
         "sim-cg-only-logfile-alt.csv",
-        "ray-comparison.png",
+        "logfile-comparison.png",
     ] {
         let path = out_dir.join(name);
         assert!(path.exists(), "missing output {name}");
@@ -277,7 +286,7 @@ fn custom_exit_with_headwind_runs() {
         "ground speed missing: {stdout}"
     );
     assert!(
-        stdout.contains("distance (ground):"),
+        stdout.contains("distance: displacement"),
         "distance missing: {stdout}"
     );
     let csv =
@@ -286,7 +295,7 @@ fn custom_exit_with_headwind_runs() {
     let header = lines.next().expect("header");
     assert!(
         header.ends_with(
-            "alpha_deg,drag_n,induced_drag_n,profile_drag_n,pitch_rate_deg_s,pilot_velocity_mps"
+            "pilot_velocity_mps,track_length_m,projected_distance_m"
         ),
         "header: {header}"
     );
@@ -335,7 +344,7 @@ fn custom_exit_legacy_pi_variant_runs() {
         "controller variant missing: {stdout}"
     );
     assert!(
-        stdout.contains("distance (ground): 387.4 m"),
+        stdout.contains("distance: displacement 387.4 m"),
         "legacy-pi distance not reproduced: {stdout}"
     );
 }
@@ -374,7 +383,7 @@ fn custom_exit_sf_v1_revision_reproduces_initial_law() {
         "controller revision missing: {stdout}"
     );
     assert!(
-        stdout.contains("distance (ground): 360.7 m"),
+        stdout.contains("distance: displacement 360.7 m"),
         "sf-v1 distance not reproduced: {stdout}"
     );
 }
@@ -413,7 +422,7 @@ fn custom_exit_sf_v4_revision_runs() {
         "controller revision missing: {stdout}"
     );
     assert!(
-        stdout.contains("distance (ground): 369.2 m"),
+        stdout.contains("distance: displacement 369.2 m"),
         "sf-v4 distance not reproduced: {stdout}"
     );
 }
@@ -505,7 +514,7 @@ fn custom_exit_sf_v5_revision_runs() {
         "controller revision missing: {stdout}"
     );
     assert!(
-        stdout.contains("distance (ground): 369.1 m"),
+        stdout.contains("distance: displacement 369.1 m"),
         "sf-v5 distance not reproduced: {stdout}"
     );
 }
@@ -540,7 +549,7 @@ fn custom_exit_elevator_only_division_runs() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("distance (ground): 372.6 m"),
+        stdout.contains("distance: displacement 372.6 m"),
         "elevator-only distance not reproduced: {stdout}"
     );
     assert!(
@@ -594,7 +603,7 @@ fn custom_exit_combined_division_runs() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("distance (ground): 368.9 m"),
+        stdout.contains("distance: displacement 368.9 m"),
         "combined distance not reproduced: {stdout}"
     );
     assert!(
@@ -636,7 +645,7 @@ fn custom_exit_realworld_ideal_reproduces_elevator_only() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("distance (ground): 372.6 m"),
+        stdout.contains("distance: displacement 372.6 m"),
         "ideal preset did not reproduce elevator-only: {stdout}"
     );
 }
@@ -680,7 +689,7 @@ fn custom_exit_realworld_stage2_runs() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("distance (ground): 352.2 m"),
+        stdout.contains("distance: displacement 352.2 m"),
         "stage2 distance not reproduced: {stdout}"
     );
 }
@@ -858,16 +867,28 @@ fn custom_exit_new_controller_family_runs() {
     // constrained CG (276.2 m) and fully separated combined
     // (365.6 m).
     for (controller, extra, expected) in [
-        ("elevator-autopilot", vec![], "distance (ground): 348.2 m"),
+        (
+            "elevator-autopilot",
+            vec![],
+            "distance: displacement 348.2 m",
+        ),
         (
             "elevator-autopilot",
             vec!["--realworld", "stage2"],
-            "distance (ground): 346.5 m",
+            "distance: displacement 346.5 m",
         ),
-        ("elevator-ideal-tuned", vec![], "distance (ground): 373.9 m"),
-        ("cg-human", vec![], "distance (ground): 276.2 m"),
-        ("cg-human-tuned", vec![], "distance (ground): 297.2 m"),
-        ("combined-separated", vec![], "distance (ground): 365.6 m"),
+        (
+            "elevator-ideal-tuned",
+            vec![],
+            "distance: displacement 373.9 m",
+        ),
+        ("cg-human", vec![], "distance: displacement 276.2 m"),
+        ("cg-human-tuned", vec![], "distance: displacement 297.2 m"),
+        (
+            "combined-separated",
+            vec![],
+            "distance: displacement 365.6 m",
+        ),
     ] {
         let out_dir = temp_dir(&format!("out-{controller}-{}", extra.len()));
         let output = binary()
@@ -937,7 +958,7 @@ fn division_mask_constrains_any_law() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("distance (ground): 294.2 m"),
+        stdout.contains("distance: displacement 294.2 m"),
         "autopilot under CG-only mask should equal hands-off: {stdout}"
     );
     let csv = std::fs::read_to_string(out_dir.join("sim-elevator-autopilot-custom.csv"))

@@ -16,7 +16,8 @@ use std::process::ExitCode;
 use analysis::chart::{ChartSeries, draw_overlay};
 use analysis::measured::{load_measured, load_measured_csv};
 use analysis::metrics::{
-    FlightMetrics, SeriesPoint, TransientAnalysis, analyze_transient, compute_metrics,
+    FlightMetrics, HorizontalDistance, OscillationEstimate, SeriesPoint, TransientAnalysis,
+    analyze_transient, compute_metrics,
 };
 use control::estimator::EstimatorKind;
 use division::{ActuatorMask, Division, ObservationSpec};
@@ -24,7 +25,7 @@ use factory::{
     BuildSpec, ControllerKind, ControllerOptions, TUNE_KEYS, build_controller, nominal_info,
 };
 use sim::realworld::{ERROR_ITEMS, RealWorldConfig, RwChannel, error_draws};
-use sim::{ExitState, FlightRun, RYUKAI_EXIT_STATE, RunSpec, run_flight};
+use sim::{ExitState, FlightRun, FlightTermination, RYUKAI_EXIT_STATE, RunSpec, run_flight};
 
 /// One scenario selection from the command line: plant
 /// conditions, the division's observation spec, and the
@@ -135,6 +136,70 @@ fn fly_ideal(
         fixed_pilot_position_m,
         conditions: RealWorldConfig::ideal(),
     })
+}
+
+/// Physics dependency pin (Cargo.toml) recorded with every result
+/// so a number can be traced to the model that produced it.
+const PHYSICS_REV: &str = "296bff4a1a31f1d699ca78375c19591d4dadbb93";
+
+/// FNV-1a 64-bit hash of a file's bytes, hex. Identifies the exact
+/// measured-data input without copying TORICA data into this repo.
+fn file_hash(path: &std::path::Path) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for byte in &bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            format!("fnv1a64:{hash:016x} ({} bytes)", bytes.len())
+        }
+        Err(_) => "unavailable".to_string(),
+    }
+}
+
+/// Analyzer commit at run time (the working tree the binary was
+/// launched from), or "unknown" outside a git checkout.
+fn analyzer_commit() -> String {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Experiment provenance block recorded with generated results:
+/// analyzer commit, physics pin and model version, measured-data
+/// identity, CLI arguments and seed. Interpretation is kept out;
+/// this is identification only.
+fn provenance(input: Option<&std::path::Path>, seed: Option<u64>) -> String {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut text = format!(
+        "Provenance: analyzer commit {}; physics rev {} (crate 0.2.0, PHYSICS_MODEL_VERSION {}); CLI args: {}",
+        analyzer_commit(),
+        PHYSICS_REV,
+        birdman_sim_physics::PHYSICS_MODEL_VERSION,
+        if args.is_empty() {
+            "(none)".to_string()
+        } else {
+            args.join(" ")
+        },
+    );
+    if let Some(path) = input {
+        text.push_str(&format!(
+            "; measured input {} {}",
+            path.display(),
+            file_hash(path)
+        ));
+    }
+    if let Some(seed) = seed {
+        text.push_str(&format!("; seed {seed}"));
+    }
+    text
 }
 
 /// Commanded airspeed of the best-glide run (m/s): the rebuilt aircraft's
@@ -520,14 +585,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("workspace/torica-logs")
     });
 
-    let measured = load_measured(&data_dir)?;
-    let measured_points: Vec<SeriesPoint> = measured
+    let measured_log = load_measured(&data_dir)?;
+    println!("measured log input: {}", measured_log.describe());
+    let measured_points: Vec<SeriesPoint> = measured_log
+        .samples
         .iter()
         .map(|sample| SeriesPoint {
             t_s: sample.t_s,
             altitude_m: sample.altitude_m,
             airspeed_mps: sample.airspeed_mps,
-            distance_m: sample.distance_m,
+            distance: sample.distance,
         })
         .collect();
 
@@ -695,6 +762,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let mut table = metrics_table(&rows);
+    table.push_str(&format!(
+        "\n{}\nMeasured log input: {}.\n",
+        provenance(Some(&analysis::measured::flight_log_path(&data_dir)), None),
+        measured_log.describe()
+    ));
     if !extra_runs.is_empty() {
         // Transient analyses need the series, not just the metrics.
         let mut all_points: Vec<(&str, Vec<SeriesPoint>)> = vec![
@@ -727,11 +799,20 @@ fn run() -> Result<(), Box<dyn Error>> {
     let metrics_path = out_dir.join("metrics.md");
     if let Ok(existing) = std::fs::read_to_string(&metrics_path)
         && let (Some(start), Some(end)) = (
-            existing.find(RAY_SECTION_START),
-            existing.find(RAY_SECTION_END),
+            existing
+                .find(LOG_SECTION_START)
+                .or_else(|| existing.find(LEGACY_RAY_SECTION_START)),
+            existing
+                .find(LOG_SECTION_END)
+                .or_else(|| existing.find(LEGACY_RAY_SECTION_END)),
         )
     {
-        let preserved = &existing[start..end + RAY_SECTION_END.len()];
+        let end_len = if existing[end..].starts_with(LOG_SECTION_END) {
+            LOG_SECTION_END.len()
+        } else {
+            LEGACY_RAY_SECTION_END.len()
+        };
+        let preserved = &existing[start..end + end_len];
         table.push('\n');
         table.push_str(preserved);
         table.push('\n');
@@ -739,13 +820,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     std::fs::write(&metrics_path, &table)?;
     println!("{table}");
     for (label, run) in [("best glide", &best_glide), ("trim", &trim)] {
-        match run.contact_time_s {
+        match run.contact_time_s() {
             Some(t) => println!("simulated {label} run: water contact at {t:.2} s"),
             None => println!("simulated {label} run: no water contact within the time cap"),
         }
     }
     for (label, run) in &extra_runs {
-        match run.contact_time_s {
+        match run.contact_time_s() {
             Some(t) => println!("simulated {label} run: water contact at {t:.2} s"),
             None => println!("simulated {label} run: no water contact within the time cap"),
         }
@@ -758,21 +839,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Dip depths of the first test (TORICA 25th, Ryukai), from the sections
-/// above: the reference pair for the systematic-shortfall question.
-const RYUKAI_MEASURED_DIP_M: f64 = 5.76;
-const RYUKAI_CG_ONLY_DIP_M: f64 = 3.37;
-
-/// Second-test mode (`--log-file`): compares one external aligned
-/// measured log against CG-only simulations initialized at that log's
-/// exit state. Written for the 24th-generation Ray flight (extraction:
-/// `scripts/extract-ray-log.py`); the exit state and target speeds come
-/// from the command line so the mode stays a generic log-file path.
-/// The primary run's target is the measured flight's own steady speed
+/// Log-file mode (`--log-file`): compares one external aligned
+/// measured log against CG-only simulations initialized at that
+/// log's exit state. The mode is generic: it attaches no
+/// flight-specific history or causal verdict to the log. The
+/// primary run's target is the measured flight's own steady speed
 /// (the shared [10, 30] s window mean) unless `--target-speed` is
-/// given, so the transient shape is compared at matched conditions.
-/// Results are merged into `<out_dir>/metrics.md` as a marked section
-/// (replaced on re-runs) and the simulated series are written as CSVs.
+/// given; a log too short to cover that window is an error there,
+/// not a NaN target. Results are merged into
+/// `<out_dir>/metrics.md` as a marked section (replaced on
+/// re-runs) and the simulated series are written as CSVs.
 #[allow(clippy::too_many_arguments)]
 fn run_second_test(
     log_file: &std::path::Path,
@@ -784,14 +860,16 @@ fn run_second_test(
     also_target_speed: Option<f64>,
     controller_kind: ControllerKind,
 ) -> Result<(), Box<dyn Error>> {
-    let measured = load_measured_csv(log_file)?;
+    let measured_log = load_measured_csv(log_file)?;
+    println!("measured log input: {}", measured_log.describe());
+    let measured = &measured_log.samples;
     let measured_points: Vec<SeriesPoint> = measured
         .iter()
         .map(|sample| SeriesPoint {
             t_s: sample.t_s,
             altitude_m: sample.altitude_m,
             airspeed_mps: sample.airspeed_mps,
-            distance_m: sample.distance_m,
+            distance: sample.distance,
         })
         .collect();
     let measured_metrics = compute_metrics(&measured_points);
@@ -800,7 +878,12 @@ fn run_second_test(
         altitude_m: exit_altitude.unwrap_or(measured[0].altitude_m),
         pitch_rad: exit_pitch_deg.unwrap_or(0.0).to_radians(),
     };
-    let primary_target = target_speed.unwrap_or(measured_metrics.steady_speed_mps);
+    let primary_target = match target_speed {
+        Some(target) => target,
+        None => measured_metrics.steady_speed_mps.ok_or(
+            "measured log does not cover the [10, 30] s steady window;              give --target-speed explicitly",
+        )?,
+    };
 
     let primary = fly_ideal(
         controller_kind,
@@ -830,7 +913,7 @@ fn run_second_test(
     }
 
     let mut rows: Vec<TransientRow> = vec![TransientRow {
-        label: "Measured (TORICA 24th, Ray)",
+        label: "Measured (aligned log)",
         metrics: measured_metrics,
         transient: analyze_transient(&measured_points),
     }];
@@ -845,8 +928,6 @@ fn run_second_test(
         run_points.push(points);
     }
 
-    // Overlay chart of the second test: measured Ray against the
-    // CG-only runs (matched target first, the second target when run).
     let chart_max_time = rows
         .iter()
         .map(|row| row.metrics.flight_time_s)
@@ -855,7 +936,7 @@ fn run_second_test(
     let primary_label = format!("Sim CG-only @ {primary_target:.2} m/s (matched)");
     let alt_label = also_target_speed.map(|also| format!("Sim CG-only @ {also:.2} m/s"));
     let mut chart_series: Vec<ChartSeries> = vec![ChartSeries {
-        label: "Measured (TORICA 24th, Ray)",
+        label: "Measured (aligned log)",
         color: (0, 0, 0),
         points: &measured_points,
     }];
@@ -875,27 +956,30 @@ fn run_second_test(
         });
     }
     draw_overlay(
-        &out_dir.join("ray-comparison.png"),
-        "Ray (TORICA 24th): measured vs CG-only simulation (t = 0 at platform exit)",
+        &out_dir.join("logfile-comparison.png"),
+        "Measured log vs CG-only simulation (t = 0 at platform exit)",
         &chart_series,
         chart_max_time,
     )?;
 
-    let section = ray_section(&rows, exit);
+    let section = log_section(&rows, exit, &measured_log.describe(), log_file);
     let metrics_path = out_dir.join("metrics.md");
     let existing = std::fs::read_to_string(&metrics_path).unwrap_or_default();
     let merged = merge_marked_section(&existing, &section);
     std::fs::write(&metrics_path, merged)?;
     println!("{section}");
     for (label, run) in &runs {
-        match run.contact_time_s {
+        match run.contact_time_s() {
             Some(t) => println!("simulated {label} run: water contact at {t:.2} s"),
-            None => println!("simulated {label} run: no water contact within the time cap"),
+            None => println!(
+                "simulated {label} run: ended as {} (no water contact)",
+                run.termination.label()
+            ),
         }
     }
     println!(
         "wrote {} and per-flight CSVs under {}",
-        out_dir.join("ray-comparison.png").display(),
+        out_dir.join("logfile-comparison.png").display(),
         out_dir.display()
     );
     Ok(())
@@ -1102,14 +1186,21 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
             controller_kind.name(),
         );
     }
-    println!("distance (ground): {:.1} m", last.distance_m);
-    match run.contact_time_s {
+    println!(
+        "distance: displacement {:.1} m, track length {:.1} m, projected {:.1} m",
+        last.distance_m, last.track_length_m, last.projected_distance_m
+    );
+    println!("{}", provenance(None, None));
+    match run.contact_time_s() {
         Some(t) => println!("flight time (water contact): {t:.2} s"),
         None => println!("flight time: no water contact within the time cap"),
     }
     println!("max |pitch rate|: {max_pitch_rate_deg_s:.2} deg/s");
     println!("cruise airspeed std [15, 35] s: {cruise_std:.3} m/s");
-    println!("float (< 1.5 m): {float_duration_s:.2} s, mean sink {float_sink_mps:.3} m/s");
+    println!(
+        "float (< 1.5 m): {float_duration_s:.2} s, mean sink {}",
+        float_sink_mps.map_or("n/a".into(), |v| format!("{v:.3} m/s"))
+    );
     println!(
         "contact state: airspeed {:.2} m/s, alpha {:.2} deg, drag {:.1} N",
         last.airspeed_mps, last.alpha_deg, last.drag_n
@@ -1118,18 +1209,29 @@ fn run_custom_exit(args: CustomExitArgs<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-const RAY_SECTION_START: &str = "<!-- ray-second-test:start -->";
-const RAY_SECTION_END: &str = "<!-- ray-second-test:end -->";
+const LOG_SECTION_START: &str = "<!-- log-file-section:start -->";
+const LOG_SECTION_END: &str = "<!-- log-file-section:end -->";
+/// Markers of the pre-generic section; recognized so re-runs
+/// replace it instead of leaving a stale flight-specific block.
+const LEGACY_RAY_SECTION_START: &str = "<!-- ray-second-test:start -->";
+const LEGACY_RAY_SECTION_END: &str = "<!-- ray-second-test:end -->";
 
-/// Replaces the marked Ray section inside `existing`, or appends it.
+/// Replaces the marked log-file section inside `existing`, or appends it.
 fn merge_marked_section(existing: &str, section: &str) -> String {
-    if let (Some(start), Some(end)) = (
-        existing.find(RAY_SECTION_START),
-        existing.find(RAY_SECTION_END),
-    ) {
+    let bounds = existing
+        .find(LOG_SECTION_START)
+        .zip(existing.find(LOG_SECTION_END))
+        .map(|(start, end)| (start, end + LOG_SECTION_END.len()))
+        .or_else(|| {
+            existing
+                .find(LEGACY_RAY_SECTION_START)
+                .zip(existing.find(LEGACY_RAY_SECTION_END))
+                .map(|(start, end)| (start, end + LEGACY_RAY_SECTION_END.len()))
+        });
+    if let Some((start, end)) = bounds {
         let mut merged = String::from(&existing[..start]);
         merged.push_str(section);
-        merged.push_str(&existing[end + RAY_SECTION_END.len()..]);
+        merged.push_str(&existing[end..]);
         merged
     } else if existing.is_empty() {
         format!("# Flight-log comparison metrics (t = 0 at platform exit)\n\n{section}")
@@ -1138,11 +1240,28 @@ fn merge_marked_section(existing: &str, section: &str) -> String {
     }
 }
 
-/// The Ray second-test section of metrics.md. The exit-identification
-/// figures are the output of `scripts/extract-ray-log.py` on
-/// `25th_Analysis/FlightLogs/2024_Ray.xlsx`; the comparison values are
-/// computed here so the section stays reproducible.
-fn ray_section(rows: &[TransientRow], exit: ExitState) -> String {
+/// Distance cell under one definition; "n/a" when the source does
+/// not carry that definition (never substituted by another one).
+fn distance_cell(
+    distance: Option<HorizontalDistance>,
+    pick: fn(&HorizontalDistance) -> Option<f64>,
+) -> String {
+    distance
+        .and_then(|d| pick(&d))
+        .map_or("n/a".into(), |d| format!("{d:.2} m"))
+}
+
+/// The generic log-file section of metrics.md: computed values and
+/// their differences only. Causal interpretation is deliberately
+/// not generated here: with different pilot input history, initial
+/// angular velocity, wind, sensor response and airframe, an output
+/// difference does not identify a model error on its own.
+fn log_section(
+    rows: &[TransientRow],
+    exit: ExitState,
+    input_description: &str,
+    log_file: &std::path::Path,
+) -> String {
     let fmt = |value: f64, unit: &str| {
         if value.is_nan() {
             "n/a".to_string()
@@ -1150,59 +1269,18 @@ fn ray_section(rows: &[TransientRow], exit: ExitState) -> String {
             format!("{value:.2} {unit}")
         }
     };
-    let opt =
-        |value: Option<f64>, unit: &str| value.map_or("none detected".into(), |v| fmt(v, unit));
+    let opt = |value: Option<f64>, unit: &str| value.map_or("n/a".into(), |v| fmt(v, unit));
     let mut section = String::new();
-    section.push_str(RAY_SECTION_START);
-    section.push_str(
-        "\n## Second test: 24th-generation Ray flight, CG-only control\n\n\
-         Purpose: the first test (Ryukai, above) left the simulator's CG-only \
-         dip shallower than measured (3.37 m against 5.76 m). This section runs \
-         the same CG-only comparison against a second measured flight — the \
-         24th-generation aircraft \"Ray\" (2024), from `25th_Analysis/\
-         FlightLogs/2024_Ray.xlsx`, extracted by `scripts/extract-ray-log.py` — \
-         to check whether that shortfall is systematic.\n\n\
-         Reservations:\n\n\
-         - Ray's log has no AoA/AoS channels, so no wind estimation is \
-         possible. The air is treated as calm; any measured ground/air \
-         difference cannot be separated.\n\
-         - No design parameter set for Ray exists in torica-org, so the \
-         physics side remains the REWRITE-derived aircraft of the first \
-         test. This is a cross-airframe test of the transient behaviour \
-         class, not a matched-airframe validation.\n\
-         - Altitude is the team's own fused estimate (Sheet2's offset \
-         variant: Sheet1's lake-relative pressure altitude + 2.107 m, \
-         reading ~0 at water contact), centred-moving-averaged over \
-         0.5 s against the pressure column's +-1 m sample noise. GPS \
-         altitude was checked and rejected (step-wise updates; it reads \
-         below water level mid-flight). The underside ultrasonic range \
-         corroborates the dip shape (valid echoes of 2.0-3.2 m at the \
-         dip) but saturates above 10 m, so it cannot arbitrate the \
-         absolute level; the pressure series reads 1.4-2.0 m below the \
-         ultrasonic range in the low float, an unresolved reference \
-         difference that cancels in the dip depth.\n\n",
-    );
+    section.push_str(LOG_SECTION_START);
     section.push_str(&format!(
-        "Platform exit, identified from the log's own channels: file t = \
-         3.12 +- 0.2 s. The ultrasonic range sits at deck distance (0.79 m \
-         falling to 0.28 m along the sloped deck) and jumps to its 10 m \
-         saturation between file t = 3.089 and 3.145 (midpoint 3.117); \
-         the GPS track reaches the 10 m deck length at file t = 3.03; \
-         the airspeed integral reaches 10 m at file t = 2.24 raw and \
-         2.75 with the stationary SDP reading (1.20 m/s) removed — the \
-         weakest channel, as the SDP reads airflow before the aircraft \
-         moves; the longitudinal accel mean changes from -0.76 m/s^2 in \
-         the second before the jump to +0.53 m/s^2 in the second after. \
-         Exit state: airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} \
-         deg (the pull-up was already under way on the deck; the \
-         measured pitch maximum after exit is +17.1 deg at +0.94 s). \
-         The simulation is initialized at that state, velocity \
-         horizontal, so it starts at the measured angle of attack. The \
-         primary CG-only target is the measured flight's own steady \
-         speed (the [10, 30] s window mean below).\n\n",
+        "\n## Log-file comparison: measured log vs CG-only simulation\n\n\
+         Exit state: airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg \
+         (velocity horizontal). Measured log input: {input_description}.\n\n\
+         {}\n\n",
         exit.airspeed_mps,
         exit.altitude_m,
         exit.pitch_rad.to_degrees(),
+        provenance(Some(log_file), None),
     ));
     section.push_str("| Metric |");
     for row in rows {
@@ -1227,8 +1305,18 @@ fn ray_section(rows: &[TransientRow], exit: ExitState) -> String {
         &mut section,
     );
     line(
-        "Distance",
-        &|r| r.metrics.distance_m.map_or("n/a".into(), |d| fmt(d, "m")),
+        "Distance, displacement",
+        &|r| distance_cell(r.metrics.distance, |d| d.displacement_m),
+        &mut section,
+    );
+    line(
+        "Distance, track length",
+        &|r| distance_cell(r.metrics.distance, |d| d.track_length_m),
+        &mut section,
+    );
+    line(
+        "Distance, projected",
+        &|r| distance_cell(r.metrics.distance, |d| d.projected_m),
         &mut section,
     );
     line(
@@ -1257,32 +1345,38 @@ fn ray_section(rows: &[TransientRow], exit: ExitState) -> String {
     );
     line(
         "Altitude at 7.3 s",
-        &|r| fmt(r.transient.altitude_at_7_3_m, "m"),
+        &|r| opt(r.transient.altitude_at_7_3_m, "m"),
         &mut section,
     );
     line(
         "Gain above dip min by 7.3 s",
-        &|r| fmt(r.transient.gain_above_min_by_7_3_m, "m"),
+        &|r| opt(r.transient.gain_above_min_by_7_3_m, "m"),
         &mut section,
     );
     line(
         "Phugoid period (5-30 s)",
-        &|r| opt(r.transient.phugoid_period_s, "s"),
+        &|r| match r.transient.phugoid {
+            OscillationEstimate::Detected { period_s, .. } => opt(period_s, "s"),
+            other => other.label().into(),
+        },
         &mut section,
     );
     line(
         "Phugoid amplitude (5-30 s)",
-        &|r| opt(r.transient.phugoid_amplitude_mps, "m/s"),
+        &|r| match r.transient.phugoid {
+            OscillationEstimate::Detected { amplitude_mps, .. } => fmt(amplitude_mps, "m/s"),
+            other => other.label().into(),
+        },
         &mut section,
     );
     line(
         "Steady speed 10-30 s",
-        &|r| fmt(r.metrics.steady_speed_mps, "m/s"),
+        &|r| opt(r.metrics.steady_speed_mps, "m/s"),
         &mut section,
     );
     line(
         "Steady sink 10-30 s",
-        &|r| fmt(r.metrics.steady_sink_mps, "m/s"),
+        &|r| opt(r.metrics.steady_sink_mps, "m/s"),
         &mut section,
     );
     line(
@@ -1292,87 +1386,23 @@ fn ray_section(rows: &[TransientRow], exit: ExitState) -> String {
     );
     line(
         "Float sink",
-        &|r| fmt(r.metrics.float_sink_mps, "m/s"),
+        &|r| opt(r.metrics.float_sink_mps, "m/s"),
         &mut section,
     );
-
-    // Systematic-shortfall verdict, generated from the computed values.
     let measured = &rows[0];
     let matched = &rows[1];
-    let ryukai_shortfall = RYUKAI_MEASURED_DIP_M - RYUKAI_CG_ONLY_DIP_M;
-    let ray_shortfall = measured.metrics.dip_depth_m - matched.metrics.dip_depth_m;
-    // Run-quality notes: a primary run that contacts water long before
-    // the measured flight ends has its "dip" on a flight that never
-    // sustains the glide, and a second run, when present, corroborates
-    // (or weakens) the shortfall on a sustained flight.
-    let mut run_notes = String::new();
-    if matched.metrics.flight_time_s < 0.6 * measured.metrics.flight_time_s {
-        run_notes.push_str(&format!(
-            " Note on the primary run: at the matched target the \
-             simulation contacts water at {:.2} s without sustaining \
-             the measured flight's long float, so its dip minimum is \
-             the opening of a terminal descent rather than a recovered \
-             transient.",
-            matched.metrics.flight_time_s,
-        ));
-    }
-    if let Some(alt) = rows.get(2) {
-        run_notes.push_str(&format!(
-            " The second, higher-target run sustains the flight \
-             ({:.2} s, {:.1} m) and shows a shortfall of {:.2} m on \
-             the same definition.",
-            alt.metrics.flight_time_s,
-            alt.metrics.distance_m.unwrap_or(f64::NAN),
-            measured.metrics.dip_depth_m - alt.metrics.dip_depth_m,
-        ));
-    }
     section.push_str(&format!(
-        "\nDip-depth shortfall of the CG-only simulation, both tests:\n\n\
-         | Test | Measured dip | Simulated CG-only dip | Shortfall |\n\
-         |---|---|---|---|\n\
-         | Ryukai (25th, matched airframe family) | {RYUKAI_MEASURED_DIP_M:.2} m | \
-         {RYUKAI_CG_ONLY_DIP_M:.2} m | {ryukai_shortfall:.2} m |\n\
-         | Ray (24th, cross-airframe) | {:.2} m | {:.2} m | {ray_shortfall:.2} m |\n\n",
-        measured.metrics.dip_depth_m, matched.metrics.dip_depth_m,
+        "\nDip-depth difference (measured minus simulated CG-only): {:.2} m \
+         (measured {:.2} m, simulated {:.2} m). This is a difference of \
+         outputs under different pilot input history, initial angular \
+         velocity, wind, altitude-sensor response and possibly airframe; \
+         it does not by itself identify which of those, or the aerodynamic \
+         model, accounts for it.\n",
+        measured.metrics.dip_depth_m - matched.metrics.dip_depth_m,
+        measured.metrics.dip_depth_m,
+        matched.metrics.dip_depth_m,
     ));
-    if ray_shortfall >= 1.0 {
-        section.push_str(&format!(
-            "Verdict: the shortfall is systematic. On both measured flights \
-             the CG-only simulation's dip is shallower than the measured \
-             dip — by {ryukai_shortfall:.2} m on Ryukai and by \
-             {ray_shortfall:.2} m on Ray — although the two flights differ \
-             in generation, exit speed and dip size. Under CG-only control \
-             the model does not convert as much height into the launch \
-             transient as the real aircraft do; the deficit sits in the \
-             bare longitudinal dynamics at the low-speed, high-incidence \
-             exit condition (Ray exits at {:.2} m/s with the pull-up \
-             already at {:+.1} deg), not in one flight's data or in the \
-             elevator channel, which this control mode does not use.{run_notes}\n",
-            exit.airspeed_mps,
-            exit.pitch_rad.to_degrees(),
-        ));
-    } else if ray_shortfall <= -1.0 {
-        section.push_str(&format!(
-            "Verdict: the shortfall is not systematic. On Ray the CG-only \
-             simulation's dip is deeper than measured by {:.2} m, against \
-             the {ryukai_shortfall:.2} m shortfall on Ryukai; the sign \
-             flips between the two flights, so the Ryukai deficit does \
-             not generalize — it is specific to that flight's conditions \
-             or data, not a property of the model class.{run_notes}\n",
-            -ray_shortfall,
-        ));
-    } else {
-        section.push_str(&format!(
-            "Verdict: on Ray the CG-only dip matches the measured dip \
-             within {ray_shortfall:.2} m, so the {ryukai_shortfall:.2} m \
-             shortfall on Ryukai does not reproduce at the same size on \
-             the second flight. The shortfall is not confirmed as \
-             systematic; it may belong to Ryukai's exit conditions \
-             (higher exit speed, level attitude) rather than to the \
-             model class as a whole.{run_notes}\n",
-        ));
-    }
-    section.push_str(RAY_SECTION_END);
+    section.push_str(LOG_SECTION_END);
     section.push('\n');
     section
 }
@@ -1384,9 +1414,32 @@ fn sim_points(run: &FlightRun) -> Vec<SeriesPoint> {
             t_s: sample.t_s,
             altitude_m: sample.altitude_m,
             airspeed_mps: sample.airspeed_mps,
-            distance_m: Some(sample.distance_m),
+            distance: Some(HorizontalDistance::complete(
+                sample.distance_m,
+                sample.track_length_m,
+                sample.projected_distance_m,
+            )),
         })
         .collect()
+}
+
+/// Whether a Monte Carlo run enters the distance/contact
+/// statistics: only finite water-contact runs do. Time-limit runs
+/// are right-censored and numerical failures are unusable; both are
+/// counted and reported separately.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum McInclusion {
+    Included,
+    TimeLimitCensored,
+    NumericalFailure,
+}
+
+fn mc_inclusion(termination: FlightTermination, finite: bool) -> McInclusion {
+    match termination {
+        FlightTermination::WaterContact { .. } if finite => McInclusion::Included,
+        FlightTermination::TimeLimit { .. } => McInclusion::TimeLimitCensored,
+        _ => McInclusion::NumericalFailure,
+    }
 }
 
 /// Monte Carlo robustness evaluation: error items (see
@@ -1423,8 +1476,10 @@ fn run_monte_carlo(
     let mut contact_alphas = Vec::new();
     let mut max_alphas = Vec::new();
     let mut non_finite_runs = 0_usize;
-    let mut rows =
-        String::from("run,seed,distance_m,flight_time_s,contact_alpha_deg,max_alpha_deg");
+    let mut time_limit_runs = 0_usize;
+    let mut rows = String::from(
+        "run,seed,distance_m,flight_time_s,contact_alpha_deg,max_alpha_deg,termination",
+    );
     for item in ERROR_ITEMS {
         rows.push_str(&format!(",z_{}", item.name));
     }
@@ -1465,21 +1520,32 @@ fn run_monte_carlo(
             .iter()
             .map(|sample| sample.alpha_deg)
             .fold(f64::MIN, f64::max);
-        if last.distance_m.is_finite() && last.alpha_deg.is_finite() && max_alpha.is_finite() {
-            distances.push(last.distance_m);
-            contact_alphas.push(last.alpha_deg);
-            max_alphas.push(max_alpha);
-        } else {
-            non_finite_runs += 1;
+        // Only water-contact runs enter the distance/contact
+        // statistics. A time-capped run is right-censored: its
+        // distance so far is a lower bound, and its final alpha is
+        // not a contact alpha.
+        match mc_inclusion(
+            run.termination,
+            last.distance_m.is_finite() && last.alpha_deg.is_finite() && max_alpha.is_finite(),
+        ) {
+            McInclusion::Included => {
+                distances.push(last.distance_m);
+                contact_alphas.push(last.alpha_deg);
+                max_alphas.push(max_alpha);
+            }
+            McInclusion::TimeLimitCensored => time_limit_runs += 1,
+            McInclusion::NumericalFailure => non_finite_runs += 1,
         }
         rows.push_str(&format!(
-            "{},{},{:.2},{:.2},{:.3},{:.3}",
+            "{},{},{:.2},{},{:.3},{:.3},{}",
             run_index,
             seed,
             last.distance_m,
-            run.contact_time_s.unwrap_or(f64::NAN),
+            run.contact_time_s()
+                .map_or("".into(), |t| format!("{t:.2}")),
             last.alpha_deg,
-            max_alpha
+            max_alpha,
+            run.termination.label()
         ));
         for z in zs {
             rows.push_str(&format!(",{z:.3}"));
@@ -1490,7 +1556,10 @@ fn run_monte_carlo(
     let csv_path = out_dir.join(format!("monte-carlo-{}.csv", controller_kind.name()));
     std::fs::write(&csv_path, rows)?;
     if distances.is_empty() {
-        return Err("monte carlo: every run was non-finite".into());
+        return Err(format!(
+            "monte carlo: no water-contact run to summarize ({time_limit_runs} time-limit, {non_finite_runs} numerical-failure of {runs})"
+        )
+        .into());
     }
 
     let percentile = |values: &[f64], fraction: f64| {
@@ -1544,12 +1613,19 @@ fn run_monte_carlo(
         stall_break_deg - percentile(&contact_alphas, 1.0)
     );
     println!(
-        "runs with max alpha beyond stall break: {} / {}",
-        stall_runs, runs
+        "runs with max alpha beyond stall break: {} / {} water-contact runs",
+        stall_runs,
+        distances.len()
     );
-    if non_finite_runs > 0 {
-        println!("non-finite runs excluded from statistics: {non_finite_runs} / {runs}");
+    if time_limit_runs > 0 {
+        println!(
+            "time-limit runs (right-censored, excluded from distance/contact statistics): {time_limit_runs} / {runs}"
+        );
     }
+    if non_finite_runs > 0 {
+        println!("numerical-failure runs excluded from statistics: {non_finite_runs} / {runs}");
+    }
+    println!("{}", provenance(None, Some(seed_base)));
     println!("wrote {}", csv_path.display());
     Ok(())
 }
@@ -1574,34 +1650,40 @@ fn run_error_sensitivity(
 ) -> Result<(), Box<dyn Error>> {
     let stall_break_deg = aircraft::STALL_ALPHA_RAD.to_degrees();
     let base_conditions = base.conditions.unwrap_or_else(RealWorldConfig::stage3);
-    let fly = |config: RealWorldConfig| -> Result<(f64, f64, f64), Box<dyn Error>> {
-        let run = run_flight(RunSpec {
-            division: Division::new(mask, base.observation),
-            controller: build_controller(&BuildSpec {
-                kind: controller_kind,
-                target_speed_mps,
-                constant_speed_mps: None,
+    let fly =
+        |config: RealWorldConfig| -> Result<(f64, f64, f64, FlightTermination), Box<dyn Error>> {
+            let run = run_flight(RunSpec {
+                division: Division::new(mask, base.observation),
+                controller: build_controller(&BuildSpec {
+                    kind: controller_kind,
+                    target_speed_mps,
+                    constant_speed_mps: None,
+                    exit,
+                    observation: base.observation,
+                    options: base.options,
+                    tune,
+                }),
                 exit,
-                observation: base.observation,
-                options: base.options,
-                tune,
-            }),
-            exit,
-            headwind_mps,
-            target_speed_mps,
-            fixed_pilot_position_m: None,
-            conditions: config,
-        })?;
-        let last = run.samples.last().ok_or("empty flight")?;
-        let max_alpha = run
-            .samples
-            .iter()
-            .map(|sample| sample.alpha_deg)
-            .fold(f64::MIN, f64::max);
-        Ok((last.distance_m, last.alpha_deg, stall_break_deg - max_alpha))
-    };
+                headwind_mps,
+                target_speed_mps,
+                fixed_pilot_position_m: None,
+                conditions: config,
+            })?;
+            let last = run.samples.last().ok_or("empty flight")?;
+            let max_alpha = run
+                .samples
+                .iter()
+                .map(|sample| sample.alpha_deg)
+                .fold(f64::MIN, f64::max);
+            Ok((
+                last.distance_m,
+                last.alpha_deg,
+                stall_break_deg - max_alpha,
+                run.termination,
+            ))
+        };
     let nominal = base_conditions.nominal_errors();
-    let (benchmark_m, benchmark_alpha, benchmark_margin) = fly(nominal)?;
+    let (benchmark_m, benchmark_alpha, benchmark_margin, benchmark_termination) = fly(nominal)?;
     println!(
         "error sensitivity: controller {}, exit airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s",
         controller_kind.name(),
@@ -1611,17 +1693,21 @@ fn run_error_sensitivity(
         headwind_mps
     );
     println!(
-        "benchmark (design-exact): distance {benchmark_m:.1} m, contact alpha {benchmark_alpha:.2} deg, stall margin (max alpha) {benchmark_margin:.2} deg"
+        "benchmark (design-exact): distance {benchmark_m:.1} m, contact alpha {benchmark_alpha:.2} deg, stall margin (max alpha) {benchmark_margin:.2} deg, termination {}",
+        benchmark_termination.label()
     );
+    println!("{}", provenance(None, Some(base_conditions.seed)));
     println!(
         "{:<20} {:<16} {:>22} {:>22} {:>22} {:>22} {:>10}",
         "item", "1 sigma", "-2 sigma", "-1 sigma", "+1 sigma", "+2 sigma", "worst dm"
     );
     let mut table: Vec<(f64, String, String)> = Vec::new();
-    let mut csv =
-        String::from("item,sigma,z,distance_m,delta_m,contact_alpha_deg,stall_margin_deg\n");
+    let mut csv = String::from(
+        "item,sigma,z,distance_m,delta_m,contact_alpha_deg,stall_margin_deg,termination\n",
+    );
     csv.push_str(&format!(
-        "benchmark,,0,{benchmark_m:.2},0,{benchmark_alpha:.3},{benchmark_margin:.3}\n"
+        "benchmark,,0,{benchmark_m:.2},0,{benchmark_alpha:.3},{benchmark_margin:.3},{}\n",
+        benchmark_termination.label()
     ));
     for item in ERROR_ITEMS {
         let mut cells = Vec::new();
@@ -1629,13 +1715,15 @@ fn run_error_sensitivity(
         for z in [-2.0, -1.0, 1.0, 2.0] {
             let mut config = nominal;
             item.apply(&mut config, &base_conditions, z);
-            let (distance_m, contact_alpha, margin) = fly(config)?;
+            let (distance_m, contact_alpha, margin, termination) = fly(config)?;
             let delta = distance_m - benchmark_m;
             worst_delta = worst_delta.min(delta);
             cells.push(format!("{distance_m:.1} ({delta:+.1})"));
             csv.push_str(&format!(
-                "{},{},{z:+.0},{distance_m:.2},{delta:.2},{contact_alpha:.3},{margin:.3}\n",
-                item.name, item.sigma_label
+                "{},{},{z:+.0},{distance_m:.2},{delta:.2},{contact_alpha:.3},{margin:.3},{}\n",
+                item.name,
+                item.sigma_label,
+                termination.label()
             ));
         }
         table.push((
@@ -1660,11 +1748,11 @@ fn run_error_sensitivity(
 
 fn write_sim_csv(path: &std::path::Path, run: &FlightRun) -> Result<(), Box<dyn Error>> {
     let mut text = String::from(
-        "t_s,altitude_m,airspeed_mps,pitch_deg,sink_mps,distance_m,pilot_position_m,elevator_deg,rudder_deg,alpha_deg,drag_n,induced_drag_n,profile_drag_n,pitch_rate_deg_s,pilot_velocity_mps\n",
+        "t_s,altitude_m,airspeed_mps,pitch_deg,sink_mps,distance_m,pilot_position_m,elevator_deg,rudder_deg,alpha_deg,drag_n,induced_drag_n,profile_drag_n,pitch_rate_deg_s,pilot_velocity_mps,track_length_m,projected_distance_m\n",
     );
     for sample in &run.samples {
         text.push_str(&format!(
-            "{:.2},{:.3},{:.3},{:.2},{:.3},{:.1},{:.4},{:.2},{:.2},{:.3},{:.2},{:.2},{:.2},{:.4},{:.4}\n",
+            "{:.2},{:.3},{:.3},{:.2},{:.3},{:.1},{:.4},{:.2},{:.2},{:.3},{:.2},{:.2},{:.2},{:.4},{:.4},{:.1},{:.1}\n",
             sample.t_s,
             sample.altitude_m,
             sample.airspeed_mps,
@@ -1680,6 +1768,8 @@ fn write_sim_csv(path: &std::path::Path, run: &FlightRun) -> Result<(), Box<dyn 
             sample.profile_drag_n,
             sample.pitch_rate_deg_s,
             sample.pilot_velocity_mps,
+            sample.track_length_m,
+            sample.projected_distance_m,
         ));
     }
     std::fs::write(path, text)?;
@@ -1696,8 +1786,11 @@ fn metrics_table(rows: &[(&str, FlightMetrics)]) -> String {
     };
     let mut table = String::from(
         "# Flight-log comparison metrics (t = 0 at platform exit)\n\n\
-         Definitions: see `src/metrics.rs`. Altitude references differ by series \
-         (measured: onboard estimate; simulated: composite CG).\n\n\
+         Definitions: see `src/analysis/metrics.rs`. Altitude references differ \
+         by series (measured: onboard estimate; simulated: composite CG). \
+         Distance is reported under three independent definitions \
+         (displacement, cumulative track length, projection on the initial \
+         flight direction); compare only like with like.\n\n\
          | Metric |",
     );
     for (label, _) in rows {
@@ -1714,8 +1807,18 @@ fn metrics_table(rows: &[(&str, FlightMetrics)]) -> String {
     };
     line("Flight time", &|m| fmt(m.flight_time_s, "s"), &mut table);
     line(
-        "Distance",
-        &|m| m.distance_m.map_or("n/a".into(), |d| fmt(d, "m")),
+        "Distance, displacement",
+        &|m| distance_cell(m.distance, |d| d.displacement_m),
+        &mut table,
+    );
+    line(
+        "Distance, track length",
+        &|m| distance_cell(m.distance, |d| d.track_length_m),
+        &mut table,
+    );
+    line(
+        "Distance, projected",
+        &|m| distance_cell(m.distance, |d| d.projected_m),
         &mut table,
     );
     line(
@@ -1736,12 +1839,12 @@ fn metrics_table(rows: &[(&str, FlightMetrics)]) -> String {
     );
     line(
         "Steady speed 10-30 s",
-        &|m| fmt(m.steady_speed_mps, "m/s"),
+        &|m| m.steady_speed_mps.map_or("n/a".into(), |v| fmt(v, "m/s")),
         &mut table,
     );
     line(
         "Steady sink 10-30 s",
-        &|m| fmt(m.steady_sink_mps, "m/s"),
+        &|m| m.steady_sink_mps.map_or("n/a".into(), |v| fmt(v, "m/s")),
         &mut table,
     );
     line(
@@ -1749,7 +1852,11 @@ fn metrics_table(rows: &[(&str, FlightMetrics)]) -> String {
         &|m| fmt(m.float_duration_s, "s"),
         &mut table,
     );
-    line("Float sink", &|m| fmt(m.float_sink_mps, "m/s"), &mut table);
+    line(
+        "Float sink",
+        &|m| m.float_sink_mps.map_or("n/a".into(), |v| fmt(v, "m/s")),
+        &mut table,
+    );
     table
 }
 
@@ -1762,10 +1869,9 @@ struct TransientRow<'a> {
 
 /// Appended metrics section: the dip-and-recovery and phugoid comparison
 /// across the measured flight, the auto-controlled runs and the extra
-/// configurations (hands-off fixings, CG-only control), ending with the
-/// verdict on controller suppression versus bare-model behaviour. The
-/// verdict sentences are generated from the computed values so the
-/// section stays reproducible.
+/// configurations (hands-off fixings, CG-only control), ending with a
+/// factual summary generated from the computed values. Causal
+/// interpretation is not generated (see the summary note).
 fn transient_section(rows: &[TransientRow]) -> String {
     let fmt = |value: f64, unit: &str| {
         if value.is_nan() {
@@ -1786,7 +1892,7 @@ fn transient_section(rows: &[TransientRow]) -> String {
          the tail at the trim \
          incidence and the rudder at neutral, mirroring the real aircraft's \
          weight-shift-only pitch control. Phugoid figures come from the detrended \
-         airspeed in [5, 30] s (see `src/metrics.rs`).\n\n",
+         airspeed in [5, 30] s (see `src/analysis/metrics.rs`).\n\n",
     );
     section.push_str("| Metric |");
     for row in rows {
@@ -1811,8 +1917,18 @@ fn transient_section(rows: &[TransientRow]) -> String {
         &mut section,
     );
     line(
-        "Distance",
-        &|r| r.metrics.distance_m.map_or("n/a".into(), |d| fmt(d, "m")),
+        "Distance, displacement",
+        &|r| distance_cell(r.metrics.distance, |d| d.displacement_m),
+        &mut section,
+    );
+    line(
+        "Distance, track length",
+        &|r| distance_cell(r.metrics.distance, |d| d.track_length_m),
+        &mut section,
+    );
+    line(
+        "Distance, projected",
+        &|r| distance_cell(r.metrics.distance, |d| d.projected_m),
         &mut section,
     );
     line(
@@ -1836,186 +1952,108 @@ fn transient_section(rows: &[TransientRow]) -> String {
     );
     line(
         "Altitude at 7.3 s",
-        &|r| fmt(r.transient.altitude_at_7_3_m, "m"),
+        &|r| opt(r.transient.altitude_at_7_3_m, "m"),
         &mut section,
     );
     line(
         "Gain above dip min by 7.3 s",
-        &|r| fmt(r.transient.gain_above_min_by_7_3_m, "m"),
+        &|r| opt(r.transient.gain_above_min_by_7_3_m, "m"),
         &mut section,
     );
     line(
         "Phugoid period (5-30 s)",
-        &|r| opt(r.transient.phugoid_period_s, "s"),
+        &|r| match r.transient.phugoid {
+            OscillationEstimate::Detected { period_s, .. } => opt(period_s, "s"),
+            other => other.label().into(),
+        },
         &mut section,
     );
     line(
         "Phugoid amplitude (5-30 s)",
-        &|r| opt(r.transient.phugoid_amplitude_mps, "m/s"),
+        &|r| match r.transient.phugoid {
+            OscillationEstimate::Detected { amplitude_mps, .. } => fmt(amplitude_mps, "m/s"),
+            other => other.label().into(),
+        },
         &mut section,
     );
     line(
         "Steady speed 10-30 s",
-        &|r| fmt(r.metrics.steady_speed_mps, "m/s"),
+        &|r| opt(r.metrics.steady_speed_mps, "m/s"),
         &mut section,
     );
     line(
         "Steady sink 10-30 s",
-        &|r| fmt(r.metrics.steady_sink_mps, "m/s"),
+        &|r| opt(r.metrics.steady_sink_mps, "m/s"),
         &mut section,
     );
 
-    // Verdict, generated from the computed values.
-    let is = |row: &TransientRow, needle: &str| row.label.contains(needle);
-    let any_recovery = |needle: &str| {
-        rows.iter()
-            .filter(|row| is(row, needle))
-            .any(|row| row.metrics.recovery_time_s.is_some())
-    };
-    let max_amplitude = |needle: &str| {
-        rows.iter()
-            .filter(|row| is(row, needle))
-            .filter_map(|row| row.transient.phugoid_amplitude_mps)
-            .fold(0.0_f64, f64::max)
-    };
-    let auto_recovery = any_recovery("auto");
+    // Factual summary generated from the computed values. No
+    // causal attribution is generated: the configurations differ
+    // in control input as well as in the plant, and the measured
+    // flight differs in pilot input, wind and sensor response, so
+    // these rows alone do not identify a cause.
     let recovering: Vec<&str> = rows
         .iter()
-        .filter(|row| {
-            (is(row, "hands-off") || is(row, "CG-only")) && row.metrics.recovery_time_s.is_some()
-        })
+        .filter(|row| row.metrics.recovery_time_s.is_some())
         .map(|row| row.label)
         .collect();
-    let auto_amplitude = max_amplitude("auto");
-    // The strongest uncontrolled oscillation and its period.
-    let (uncontrolled_amplitude, uncontrolled_period) = rows
-        .iter()
-        .filter(|row| is(row, "hands-off") || is(row, "CG-only"))
-        .filter_map(|row| {
-            row.transient
-                .phugoid_amplitude_mps
-                .map(|amp| (amp, row.transient.phugoid_period_s))
-        })
-        .fold((0.0_f64, None), |(best_amp, best_period), (amp, period)| {
-            if amp > best_amp {
-                (amp, period)
-            } else {
-                (best_amp, best_period)
-            }
-        });
-    section.push_str("\nVerdict:\n\n");
-    // Uncontrolled runs with a visible but sub-threshold recovery.
-    let partial: Vec<String> = rows
-        .iter()
-        .filter(|row| {
-            (is(row, "hands-off") || is(row, "CG-only"))
-                && row.metrics.recovery_time_s.is_none()
-                && row.transient.gain_above_min_by_7_3_m >= 0.3
-        })
-        .map(|row| {
-            format!(
-                "{} (+{:.2} m by 7.3 s)",
-                row.label, row.transient.gain_above_min_by_7_3_m
-            )
-        })
-        .collect();
-    let dip_detail = |needle: &str| {
-        rows.iter()
-            .find(|row| is(row, needle))
-            .map(|row| {
-                format!(
-                    "{:.2} m, minimum at {:.2} s",
-                    row.metrics.dip_depth_m, row.metrics.dip_time_s
-                )
-            })
-            .unwrap_or_else(|| "n/a".into())
-    };
-    if !recovering.is_empty() && !auto_recovery {
-        section.push_str(&format!(
-            "- Dip-and-recovery: the recovery event the auto runs lack appears \
-             only without active pitch control ({}). The bare dynamics do \
-             produce the transient; active control — the elevator attitude \
-             hold in the auto runs, and the CG state-feedback law's smooth \
-             acceleration in the CG-only run — irons it out. Depths and \
-             timings differ per configuration (see the table): the CG-only \
-             dip ({}) against the measured one ({}), and the hands-off dip \
-             at the 10.60 m/s fixing ({}).{}\n",
-            recovering.join("; "),
-            dip_detail("CG-only"),
-            dip_detail("Measured"),
-            dip_detail("hands-off @ 10.60"),
-            if partial.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " A further configuration shows the same shape below the \
-                     +1.0 m threshold (partial recovery): {}.",
-                    partial.join("; ")
-                )
-            }
-        ));
-    } else if recovering.is_empty() && !auto_recovery {
-        section.push_str(
-            "- Dip-and-recovery: no configuration produces the measured recovery \
-             event — not the full controller, not CG-only control, and not the \
-             bare model with both channels frozen at trim. The missing \
-             dip-and-recovery is a property of the bare model from this exit \
-             state (its longitudinal dynamics settle without the measured \
-             overshoot), not controller suppression.\n",
-        );
-    } else {
-        section.push_str(
-            "- Dip-and-recovery: recovery events are not specific to the \
-             uncontrolled configurations in this run set; see the table.\n",
-        );
-    }
-    let period_text = {
-        let mut periods: Vec<f64> = rows
-            .iter()
-            .filter(|row| is(row, "hands-off") || is(row, "CG-only"))
-            .filter_map(|row| row.transient.phugoid_period_s)
-            .collect();
-        periods.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        match (periods.first(), periods.last()) {
-            (Some(&lo), Some(&hi)) if hi - lo > 0.5 => format!("{lo:.1}-{hi:.1} s"),
-            (Some(&only), _) => format!("{only:.1} s"),
-            _ => "n/a".into(),
+    section.push_str("\nSummary (values only; no causal attribution is generated):\n\n");
+    section.push_str(&format!(
+        "- Recovery event (+1.0 m above the dip minimum) present in: {}.\n",
+        if recovering.is_empty() {
+            "none of the configurations".to_string()
+        } else {
+            recovering.join("; ")
         }
-    };
-    if uncontrolled_amplitude < 0.05 {
-        section.push_str(
-            "- Phugoid: even with no control at all, the model's airspeed \
-             oscillation in [5, 30] s stays far below the measured \
-             0.1-0.2 m/s. The bare model itself lacks the measured phugoid \
-             amplitude; this is a model property, not controller damping.\n",
-        );
-    } else if auto_amplitude <= 0.5 * uncontrolled_amplitude
-        && (0.05..=0.40).contains(&uncontrolled_amplitude)
-        && uncontrolled_period.is_some_and(|p| (3.5..=7.0).contains(&p))
-    {
-        section.push_str(
-            "- Phugoid: the uncontrolled configurations carry an airspeed \
-             oscillation of the measured order (period about 4.9 s, amplitude \
-             0.1-0.2 m/s) while the auto runs damp it to half or less. The \
-             bare model does have a phugoid; the full controller suppresses \
-             it.\n",
-        );
-    } else if auto_amplitude <= 0.5 * uncontrolled_amplitude {
+    ));
+    for row in rows {
+        let oscillation = match row.transient.phugoid.amplitude_mps() {
+            Some(amplitude_mps) => format!(
+                "detected, period {}, amplitude {amplitude_mps:.2} m/s",
+                row.transient
+                    .phugoid
+                    .period_s()
+                    .map_or("n/a".into(), |v| format!("{v:.2} s"))
+            ),
+            None => row.transient.phugoid.label().to_string(),
+        };
         section.push_str(&format!(
-            "- Longitudinal oscillation: the uncontrolled configurations \
-             oscillate and the auto runs damp that to half or less, so the \
-             bare model does oscillate and the full controller suppresses \
-             it — but the model's oscillation is not the measured phugoid: \
-             its periods are {period_text} (measured about 4.9 s) and \
-             its amplitude reaches {uncontrolled_amplitude:.2} m/s \
-             (measured 0.1-0.2 m/s). The model carries a longer-period, \
-             larger longitudinal oscillation of its own.\n"
+            "- {}: dip {:.2} m at {:.2} s, gain by 7.3 s {}, oscillation (5-30 s) {}.\n",
+            row.label,
+            row.metrics.dip_depth_m,
+            row.metrics.dip_time_s,
+            row.transient
+                .gain_above_min_by_7_3_m
+                .map_or("n/a".into(), |v| format!("{v:+.2} m")),
+            oscillation,
         ));
-    } else {
-        section.push_str(
-            "- Longitudinal oscillation: the uncontrolled and auto amplitudes \
-             do not separate cleanly in this run set; see the table.\n",
-        );
     }
     section
+}
+
+#[cfg(test)]
+mod mc_tests {
+    use super::*;
+
+    /// A run still flying at the 150 s cap is right-censored, never
+    /// pooled with water-contact distances.
+    #[test]
+    fn time_limit_run_is_censored_not_included() {
+        assert_eq!(
+            mc_inclusion(FlightTermination::TimeLimit { time_s: 150.0 }, true),
+            McInclusion::TimeLimitCensored
+        );
+        assert_eq!(
+            mc_inclusion(FlightTermination::WaterContact { time_s: 40.0 }, true),
+            McInclusion::Included
+        );
+        assert_eq!(
+            mc_inclusion(FlightTermination::WaterContact { time_s: 40.0 }, false),
+            McInclusion::NumericalFailure
+        );
+        assert_eq!(
+            mc_inclusion(FlightTermination::NumericalFailure, true),
+            McInclusion::NumericalFailure
+        );
+    }
 }

@@ -8,6 +8,8 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
+use crate::analysis::metrics::{HorizontalDistance, TrackAccumulator};
+
 /// Log time of platform exit (s), identified from the ultrasonic altitude,
 /// the airspeed integral and the onboard flight-phase transition (see the
 /// comparison notes). All aligned series use this as t = 0.
@@ -22,9 +24,97 @@ pub struct MeasuredSample {
     pub altitude_m: f64,
     /// SDP differential-pressure airspeed (m/s).
     pub airspeed_mps: f64,
-    /// GPS track distance from the exit point (m); `None` until the first
-    /// GPS fix at or after the exit.
-    pub distance_m: Option<f64>,
+    /// Horizontal distance from the exit point under the three
+    /// independent definitions; `None` until the first GPS fix at
+    /// or after the exit (or when the source carries no distance).
+    pub distance: Option<HorizontalDistance>,
+}
+
+/// Input-quality accounting for one measured log. Rows that cannot
+/// be used are counted, never silently dropped; structural problems
+/// (time reversal, duplicate timestamps, too few samples) are
+/// errors instead.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InputReport {
+    /// Samples kept for analysis.
+    pub valid_samples: usize,
+    /// Rows at/after platform exit skipped as unparsable or
+    /// non-finite in a required field.
+    pub skipped_rows: usize,
+    /// Largest gap between consecutive kept samples (s).
+    pub max_gap_s: f64,
+    /// Time span of the kept samples (s).
+    pub duration_s: f64,
+}
+
+/// A measured log plus its input-quality report.
+#[derive(Clone, Debug)]
+pub struct MeasuredLog {
+    pub samples: Vec<MeasuredSample>,
+    pub report: InputReport,
+}
+
+impl MeasuredLog {
+    /// One-line input-quality summary for reports.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} valid samples, {} skipped rows, max gap {:.2} s, span {:.2} s",
+            self.report.valid_samples,
+            self.report.skipped_rows,
+            self.report.max_gap_s,
+            self.report.duration_s
+        )
+    }
+}
+
+/// Validates monotonic time and builds the report. Duplicate or
+/// reversed timestamps are errors: silently reordering measured
+/// data would invent a flight that did not happen.
+fn validate(
+    samples: &[MeasuredSample],
+    skipped_rows: usize,
+) -> Result<InputReport, Box<dyn Error>> {
+    if samples.len() < 2 {
+        return Err(format!(
+            "measured log has {} valid sample(s); at least 2 are required",
+            samples.len()
+        )
+        .into());
+    }
+    let mut max_gap_s = 0.0_f64;
+    for pair in samples.windows(2) {
+        let gap = pair[1].t_s - pair[0].t_s;
+        if gap == 0.0 {
+            return Err(format!(
+                "measured log has a duplicate timestamp at t = {} s",
+                pair[0].t_s
+            )
+            .into());
+        }
+        if gap < 0.0 {
+            return Err(format!(
+                "measured log time runs backwards at t = {} s -> {} s",
+                pair[0].t_s, pair[1].t_s
+            )
+            .into());
+        }
+        max_gap_s = max_gap_s.max(gap);
+    }
+    Ok(InputReport {
+        valid_samples: samples.len(),
+        skipped_rows,
+        max_gap_s,
+        duration_s: samples[samples.len() - 1].t_s - samples[0].t_s,
+    })
+}
+
+/// Finite field value; NaN and infinities parse as f64 in Rust but
+/// are not measurements.
+fn finite_field(fields: &[&str], index: usize) -> Option<f64> {
+    fields
+        .get(index)
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
 }
 
 /// Locates the flight-log CSV inside a TORICA data directory laid out as
@@ -38,7 +128,7 @@ pub fn flight_log_path(data_dir: &Path) -> PathBuf {
 }
 
 /// Loads the measured flight and aligns it to platform exit.
-pub fn load_measured(data_dir: &Path) -> Result<Vec<MeasuredSample>, Box<dyn Error>> {
+pub fn load_measured(data_dir: &Path) -> Result<MeasuredLog, Box<dyn Error>> {
     let path = flight_log_path(data_dir);
     let text = std::fs::read_to_string(&path).map_err(|error| {
         format!(
@@ -57,7 +147,7 @@ pub fn load_measured(data_dir: &Path) -> Result<Vec<MeasuredSample>, Box<dyn Err
 /// scripts for logs that do not arrive in TORICA's formatted export
 /// layout (e.g. `scripts/extract-ray-log.py` for the 24th-generation
 /// Ray flight). The distance column may be absent, or empty per row.
-pub fn load_measured_csv(path: &Path) -> Result<Vec<MeasuredSample>, Box<dyn Error>> {
+pub fn load_measured_csv(path: &Path) -> Result<MeasuredLog, Box<dyn Error>> {
     let text = std::fs::read_to_string(path).map_err(|error| {
         format!(
             "cannot read aligned measured log {}: {error}",
@@ -68,7 +158,7 @@ pub fn load_measured_csv(path: &Path) -> Result<Vec<MeasuredSample>, Box<dyn Err
 }
 
 /// Parses the generic aligned measured log (see [`load_measured_csv`]).
-pub fn parse_measured_csv(text: &str) -> Result<Vec<MeasuredSample>, Box<dyn Error>> {
+pub fn parse_measured_csv(text: &str) -> Result<MeasuredLog, Box<dyn Error>> {
     let mut lines = text.lines();
     let header_line = lines.next().ok_or("aligned measured log is empty")?;
     let headers: Vec<String> = header_line
@@ -86,41 +176,40 @@ pub fn parse_measured_csv(text: &str) -> Result<Vec<MeasuredSample>, Box<dyn Err
         required("airspeed_mps")?,
     );
     let distance_i = column("distance_m");
-    let field = |fields: &[&str], index: usize| -> Option<f64> {
-        fields
-            .get(index)
-            .and_then(|value| value.trim().parse().ok())
-    };
-
     let mut samples = Vec::new();
+    let mut skipped_rows = 0_usize;
     for line in lines {
         if line.trim().is_empty() {
             continue;
         }
         let fields: Vec<&str> = line.split(',').collect();
         let (Some(t_s), Some(altitude_m), Some(airspeed_mps)) = (
-            field(&fields, time_i),
-            field(&fields, alt_i),
-            field(&fields, speed_i),
+            finite_field(&fields, time_i),
+            finite_field(&fields, alt_i),
+            finite_field(&fields, speed_i),
         ) else {
+            skipped_rows += 1;
             continue;
         };
         samples.push(MeasuredSample {
             t_s,
             altitude_m,
             airspeed_mps,
-            distance_m: distance_i.and_then(|index| field(&fields, index)),
+            // The aligned CSV's distance column is a cumulative
+            // track length (see scripts/extract-ray-log.py);
+            // displacement and projection are unknown, not zero.
+            distance: distance_i
+                .and_then(|index| finite_field(&fields, index))
+                .map(HorizontalDistance::track_only),
         });
     }
-    if samples.is_empty() {
-        return Err("aligned measured log has no samples".into());
-    }
-    Ok(samples)
+    let report = validate(&samples, skipped_rows)?;
+    Ok(MeasuredLog { samples, report })
 }
 
 /// Parses the formatted flight log (the wind-analysis input CSV of
 /// `25th_Analysis`) and returns the segment from platform exit onward.
-pub fn parse_measured(text: &str) -> Result<Vec<MeasuredSample>, Box<dyn Error>> {
+pub fn parse_measured(text: &str) -> Result<MeasuredLog, Box<dyn Error>> {
     let mut lines = text.lines();
     let header_line = lines.next().ok_or("measured log is empty")?;
     let headers: Vec<String> = header_line
@@ -141,63 +230,51 @@ pub fn parse_measured(text: &str) -> Result<Vec<MeasuredSample>, Box<dyn Error>>
         column("data_main_gps_latitude_deg")?,
         column("data_main_gps_longitude_deg")?,
     );
-    let field = |fields: &[&str], index: usize| -> Option<f64> {
-        fields
-            .get(index)
-            .and_then(|value| value.trim().parse().ok())
-    };
-
     let mut samples = Vec::new();
-    let mut origin: Option<(f64, f64)> = None;
-    let mut distance = 0.0_f64;
-    let mut previous: Option<(f64, f64)> = None;
+    let mut skipped_rows = 0_usize;
+    let mut gps_origin: Option<(f64, f64)> = None;
+    let mut track = TrackAccumulator::default();
     for line in lines {
         if line.trim().is_empty() {
             continue;
         }
         let fields: Vec<&str> = line.split(',').collect();
-        let (Some(time), Some(altitude), Some(airspeed)) = (
-            field(&fields, time_i),
-            field(&fields, alt_i),
-            field(&fields, speed_i),
-        ) else {
+        // Rows before platform exit are not part of the flight and
+        // are not counted as skipped; unparsable time cannot be
+        // placed, so it is counted.
+        let Some(time) = finite_field(&fields, time_i) else {
+            skipped_rows += 1;
             continue;
         };
         let t_s = time - PLATFORM_EXIT_LOG_TIME_S;
         if t_s < 0.0 {
             continue;
         }
-        let gps = field(&fields, lat_i).zip(field(&fields, lon_i));
-        let sample_distance = match (gps, origin) {
-            (Some((lat, lon)), None) => {
-                origin = Some((lat, lon));
-                previous = Some((lat, lon));
-                Some(0.0)
-            }
-            (Some((lat, lon)), Some((lat0, lon0))) => {
-                let (prev_lat, prev_lon) = previous.expect("origin implies previous fix");
-                // Equirectangular local tangent approximation; the flight
-                // covers a few hundred metres, so the error is negligible.
-                let north = (lat - prev_lat).to_radians() * 6_371_000.0;
-                let east = (lon - prev_lon).to_radians() * 6_371_000.0 * lat0.to_radians().cos();
-                distance += north.hypot(east);
-                previous = Some((lat, lon));
-                let _ = lon0;
-                Some(distance)
-            }
-            _ => None,
+        let (Some(altitude), Some(airspeed)) =
+            (finite_field(&fields, alt_i), finite_field(&fields, speed_i))
+        else {
+            skipped_rows += 1;
+            continue;
         };
+        let gps = finite_field(&fields, lat_i).zip(finite_field(&fields, lon_i));
+        let distance = gps.map(|(lat, lon)| {
+            let (lat0, lon0) = *gps_origin.get_or_insert((lat, lon));
+            // Equirectangular local tangent approximation; the flight
+            // covers a few hundred metres, so the error is negligible.
+            let north = (lat - lat0).to_radians() * 6_371_000.0;
+            let east = (lon - lon0).to_radians() * 6_371_000.0 * lat0.to_radians().cos();
+            track.push(north, east)
+        });
         samples.push(MeasuredSample {
             t_s,
             altitude_m: altitude,
             airspeed_mps: airspeed,
-            distance_m: sample_distance,
+            distance,
         });
     }
-    if samples.is_empty() {
-        return Err("measured log has no samples at or after platform exit".into());
-    }
-    Ok(samples)
+    let report = validate(&samples, skipped_rows)
+        .map_err(|error| format!("measured log at/after platform exit: {error}"))?;
+    Ok(MeasuredLog { samples, report })
 }
 
 #[cfg(test)]
@@ -210,16 +287,54 @@ mod csv_tests {
                     0.0,12.57,7.13,0.0\n\
                     0.5,12.10,8.20,\n\
                     1.0,11.00,9.00,9.4\n";
-        let samples = parse_measured_csv(text).expect("parse");
-        assert_eq!(samples.len(), 3);
-        assert_eq!(samples[0].distance_m, Some(0.0));
-        assert_eq!(samples[1].distance_m, None);
-        assert_eq!(samples[2].distance_m, Some(9.4));
+        let log = parse_measured_csv(text).expect("parse");
+        assert_eq!(log.samples.len(), 3);
+        assert_eq!(log.report.valid_samples, 3);
+        assert_eq!(log.report.skipped_rows, 0);
+        assert_eq!(
+            log.samples[0].distance.and_then(|d| d.track_length_m),
+            Some(0.0)
+        );
+        assert_eq!(log.samples[1].distance, None);
+        assert_eq!(
+            log.samples[2].distance.and_then(|d| d.track_length_m),
+            Some(9.4)
+        );
+        // Displacement is unknown from a track-only column.
+        assert_eq!(log.samples[2].distance.and_then(|d| d.displacement_m), None);
     }
 
     #[test]
     fn aligned_csv_requires_the_core_columns() {
         let text = "t_s,altitude_m\n0.0,12.57\n";
+        assert!(parse_measured_csv(text).is_err());
+    }
+
+    #[test]
+    fn aligned_csv_counts_non_finite_and_unparsable_rows() {
+        let text = "t_s,altitude_m,airspeed_mps\n\
+                    0.0,12.0,7.0\n\
+                    0.5,NaN,8.0\n\
+                    1.0,11.0,inf\n\
+                    1.5,oops,9.0\n\
+                    2.0,10.0,9.5\n";
+        let log = parse_measured_csv(text).expect("parse");
+        assert_eq!(log.report.valid_samples, 2);
+        assert_eq!(log.report.skipped_rows, 3);
+        assert_eq!(log.report.max_gap_s, 2.0);
+    }
+
+    #[test]
+    fn aligned_csv_rejects_duplicate_and_reversed_time() {
+        let duplicate = "t_s,altitude_m,airspeed_mps\n0.0,12.0,7.0\n0.0,11.0,8.0\n";
+        assert!(parse_measured_csv(duplicate).is_err());
+        let reversed = "t_s,altitude_m,airspeed_mps\n1.0,12.0,7.0\n0.5,11.0,8.0\n";
+        assert!(parse_measured_csv(reversed).is_err());
+    }
+
+    #[test]
+    fn aligned_csv_rejects_a_single_sample() {
+        let text = "t_s,altitude_m,airspeed_mps\n0.0,12.0,7.0\n";
         assert!(parse_measured_csv(text).is_err());
     }
 }
