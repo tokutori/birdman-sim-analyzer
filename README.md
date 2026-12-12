@@ -289,16 +289,31 @@ exit, ideal / stage2 / stage3):
   theta bias hides from the alpha proxy; the alpha-proxy guard
   has no flare release (robust flare: lower tail before mean).
   It defaults to the vertical-acceleration fusion estimator
-  (`--estimator vertical`; see below). Ideal 363.3 m,
-  stage2 348.4 m, stage3 314.8 m (custom exit; Ryukai exit
+  (`--estimator vertical`; see below). Ideal 361.8 m,
+  stage2 353.0 m, stage3 314.2 m (custom exit; Ryukai exit
   479.3 / 462.3 / 365.4 m before the 2026-12-12 review fixes).
   The flare sink term ramps in over the 0.5 m above the flare
   start and its gain is 0.16 rad per m/s (swept: lower gains
   calm the flare pitch-rate limit cycle and cut stall
   exceedance, at some Monte Carlo mean cost; estimator BETA
-  and speed-derivative damping sweeps did not help). Monte Carlo
-  (60 runs, stage-3 draws): custom mean 297.5 m, p50 299.9,
-  p10 155.5, p5 121.4, min 86.4, stall-break exceedance 2/60 —
+  and speed-derivative damping sweeps did not help). The
+  commanded-speed low-pass (0.3 s) continues through the flare
+  band instead of releasing at the flare start: unfiltered, the
+  steep altitude schedule connected rangefinder noise straight
+  through the trim feedforward to the elevator (flare-band
+  pitch rate beyond 225 m [-3.21, +2.95] deg/s at stage2);
+  filtered it is [-1.82, +2.72] deg/s and stage2 gains 4.6 m
+  (348.4 to 353.0 m, ahead of the allocated law's 352.2 m),
+  at an ideal-observation cost of 1.5 m. Filtering only the
+  feedforward (`--tune ap-ff-tau`) was weaker on both counts
+  and is left off. Monte Carlo
+  (60 runs, stage-3 draws): custom mean 286.8 m, p50 286.1,
+  p10 155.3, p5 121.4, min 86.4, stall-break exceedance 1/60 —
+  the mean is below the unfiltered form's 297.5 m (p50 299.9,
+  p10 155.5, p5 121.4, exceedance 2/60), about half of it one
+  favourable ballooning draw (567.1 m) the filtered schedule
+  no longer produces; the lower tail is unchanged and stall
+  exceedance halves —
   against the allocated law's 285.4 / 285.3 / 129.5 / 107.7 /
   79.0 / 1. Ryukai mean 399.6, p10 212.8, p5 157.0 (allocated:
   396.0 / 202.1 / 156.7). Error sensitivity (custom, design-exact
@@ -333,7 +348,20 @@ exit, ideal / stage2 / stage3):
   same pilot model with the inner gains scaled to 0.4, a 0.01 m
   position deadband and 0.05 m/s body movement. Ideal custom
   297.2 m — the low-gain, slow-shift form recovers about 21 m
-  of the direct sf-v5 pilot model's PIO loss.
+  of the direct sf-v5 pilot model's PIO loss. Its flare still
+  balloons (altitude bounce to about 2.6 m, pitch rate
+  [-7.11, +5.18] deg/s beyond 240 m): raising the flare start
+  altitude to 2.5-4.0 m (`--tune human-flare-start`) loses
+  distance monotonically (284.3 to 273.3 m), and a time-based
+  flare ramp (`--tune human-flare-ramp`, synthetic altitude
+  descending by time after the trigger) gains distance only
+  through a deep-stall float (314.7 m at an 8 s ramp with max
+  alpha 13.6 deg, far beyond the 8.55 deg stall break; a
+  stronger alpha guard does not recover it through the
+  reaction delay and body-shift rate limit). Both are left as
+  experiment overrides, off by default: at human perception
+  and movement rates the altitude-based flare balloon is the
+  honest reference, and its cost is part of the human limit.
 - `combined-separated` (combined, fully separated roles): CG
   flies the sf-v5 trim/speed law; the elevator is only a
   high-pass pitch-rate damper (gain 0.6 rad per rad/s, 1.0 s

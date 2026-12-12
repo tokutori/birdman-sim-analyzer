@@ -44,6 +44,22 @@ pub struct HumanParams {
     /// law's target differs from it by more than this, so small
     /// corrections are not chased through the reaction delay.
     pub deadband_m: f64,
+    /// Time-based flare ramp duration (s); 0 disables. The
+    /// altitude-based flare schedule crosses its whole band in
+    /// 2-3 perception-quantization steps, so the trim
+    /// feedforward jumps in steps and, through the reaction
+    /// delay, balloons. With this set, once the perceived
+    /// altitude first falls below the flare start altitude the
+    /// altitude fed to the inner law descends linearly by time
+    /// over this duration instead of following the perceived
+    /// altitude: a slow, steady pull the pilot can execute,
+    /// immune to ballooning back above the flare start.
+    pub flare_time_ramp_s: f64,
+    /// Altitude (m) at which the time-based flare triggers;
+    /// matches the inner schedule's flare start altitude.
+    pub flare_trigger_altitude_m: f64,
+    /// Contact altitude (m) the synthetic altitude descends to.
+    pub flare_contact_altitude_m: f64,
 }
 
 impl Default for HumanParams {
@@ -56,6 +72,9 @@ impl Default for HumanParams {
             position_step_m: 0.02,
             position_rate_mps: 0.10,
             deadband_m: 0.0,
+            flare_time_ramp_s: 0.0,
+            flare_trigger_altitude_m: 2.0,
+            flare_contact_altitude_m: 1.32,
         }
     }
 }
@@ -71,6 +90,9 @@ impl HumanParams {
             "human-step" => self.position_step_m = value,
             "human-rate" => self.position_rate_mps = value,
             "human-deadband" => self.deadband_m = value,
+            "human-flare-ramp" => self.flare_time_ramp_s = value,
+            "human-flare-trigger" => self.flare_trigger_altitude_m = value,
+            "human-flare-floor" => self.flare_contact_altitude_m = value,
             _ => return false,
         }
         true
@@ -97,6 +119,8 @@ pub struct HumanCgController {
     since_decision_s: f64,
     /// Stepped pilot-position command state (m).
     commanded_position_m: Option<f64>,
+    /// Elapsed time (s) since the time-based flare triggered.
+    flare_elapsed_s: Option<f64>,
 }
 
 impl HumanCgController {
@@ -108,6 +132,7 @@ impl HumanCgController {
             perceived: None,
             since_decision_s: f64::INFINITY,
             commanded_position_m: None,
+            flare_elapsed_s: None,
         }
     }
 }
@@ -132,7 +157,30 @@ impl ControlLaw for HumanCgController {
                 quantize(perceived.airspeed_mps, self.params.airspeed_step_mps);
             self.perceived = Some(perceived);
         }
-        let perceived = self.perceived.unwrap_or(delayed);
+        let mut perceived = self.perceived.unwrap_or(delayed);
+        // Time-based flare: after the trigger, the altitude fed
+        // to the inner law descends by time, not by perceived
+        // altitude (see HumanParams::flare_time_ramp_s).
+        if self.params.flare_time_ramp_s > 0.0 {
+            if self.flare_elapsed_s.is_none()
+                && perceived.altitude_m < self.params.flare_trigger_altitude_m
+            {
+                self.flare_elapsed_s = Some(0.0);
+            }
+            if let Some(elapsed) = &mut self.flare_elapsed_s {
+                *elapsed += dt_s;
+                let fraction = (*elapsed / self.params.flare_time_ramp_s).clamp(0.0, 1.0);
+                // Follow the perceived descent when it is faster,
+                // but never let a balloon back above the ramp
+                // re-trigger the cruise trim: the fed altitude
+                // is the lower of the two.
+                let ramp_altitude_m = self.params.flare_trigger_altitude_m
+                    + fraction
+                        * (self.params.flare_contact_altitude_m
+                            - self.params.flare_trigger_altitude_m);
+                perceived.altitude_m = perceived.altitude_m.min(ramp_altitude_m);
+            }
+        }
         let command = self.inner.step(&perceived, dt_s);
         // Stepped, rate-limited body movement toward the law's
         // desired position.

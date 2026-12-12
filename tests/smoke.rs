@@ -852,18 +852,18 @@ fn error_sensitivity_runs() {
 #[test]
 fn custom_exit_new_controller_family_runs() {
     // The 2026-12-12 controller family, custom exit condition:
-    // cascade elevator autopilot (ideal 363.3 m; stage2 with its
-    // default vertical-fusion estimator 348.4 m, close behind the
+    // cascade elevator autopilot (ideal 361.8 m; stage2 with its
+    // default vertical-fusion estimator 353.0 m, ahead of the
     // allocated law's 352.2 m but with a far better Monte Carlo
     // tail), ideal-tuned ceiling baseline (373.9 m), human-
     // constrained CG (276.2 m) and fully separated combined
     // (365.6 m).
     for (controller, extra, expected) in [
-        ("elevator-autopilot", vec![], "distance (ground): 363.3 m"),
+        ("elevator-autopilot", vec![], "distance (ground): 361.8 m"),
         (
             "elevator-autopilot",
             vec!["--realworld", "stage2"],
-            "distance (ground): 348.4 m",
+            "distance (ground): 353.0 m",
         ),
         ("elevator-ideal-tuned", vec![], "distance (ground): 373.9 m"),
         ("cg-human", vec![], "distance (ground): 276.2 m"),

@@ -222,6 +222,8 @@ pub const TUNE_KEYS: &[&str] = &[
     "ap-vfloor",
     "ap-vfloor-gain",
     "ap-kdv",
+    "ap-flare-cmd-tau",
+    "ap-ff-tau",
     "est-beta",
     "human-delay",
     "human-decision",
@@ -231,6 +233,11 @@ pub const TUNE_KEYS: &[&str] = &[
     "human-rate",
     "human-deadband",
     "human-gain-scale",
+    "human-flare-start",
+    "human-flare-ramp",
+    "human-flare-trigger",
+    "human-flare-floor",
+    "human-alpha-guard-scale",
     "sep-kq",
     "sep-hp-tau",
 ];
@@ -443,18 +450,34 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
                 params.position_rate_mps = 0.05;
             }
             let mut gain_scale = if tuned { 0.4 } else { 1.0 };
+            let mut flare_start_altitude_m = None;
+            let mut alpha_guard_scale = 1.0;
             for (key, value) in spec.tune {
                 params.apply_tune(key, *value);
                 if key == "human-gain-scale" {
                     gain_scale = *value;
                 }
+                if key == "human-flare-start" {
+                    flare_start_altitude_m = Some(*value);
+                }
+                if key == "human-alpha-guard-scale" {
+                    alpha_guard_scale = *value;
+                }
             }
             let mut gains = tune_sf_gains(sf_gains(current));
+            if let Some(start) = flare_start_altitude_m {
+                // Raising the flare start altitude spreads the
+                // altitude-based flare over more perception
+                // steps; the time-based trigger follows it.
+                gains.schedule.flare_start_altitude_m = start;
+                params.flare_trigger_altitude_m = start;
+            }
             gains.feedback.cg_proportional_m_per_mps *= gain_scale;
             gains.feedback.cg_derivative_m_per_mps2 *= gain_scale;
             gains.feedback.cg_pitch_rate_m_per_rad_s *= gain_scale;
             gains.feedback.cg_pitch_m_per_rad *= gain_scale;
             gains.feedback.sink_damping_m_per_mps *= gain_scale;
+            gains.feedback.cg_alpha_guard_m_per_rad *= alpha_guard_scale;
             Box::new(HumanCgController::new(
                 AutoController::with_gains(info.trim_table.clone(), info.launch_heading_rad, gains)
                     .with_limits(info.limits),

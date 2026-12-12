@@ -99,6 +99,19 @@ pub struct AutopilotParams {
     /// Accelerating pitches the command up, so the launch dive
     /// stops at the commanded speed instead of overshooting it.
     pub speed_derivative_pitch_gain_rad_per_mps2: f64,
+    /// Commanded-speed low-pass time constant in the flare band
+    /// (s). The flare schedule is a steep function of altitude
+    /// (about 4.5 (m/s)/m), so an unfiltered scheduled speed
+    /// connects rangefinder noise straight through the trim
+    /// feedforward to the elevator, bypassing the pitch-command
+    /// low-pass; filtering the commanded speed in the flare as
+    /// well closes that path. 0 reproduces the unfiltered form.
+    pub flare_commanded_speed_tau_s: f64,
+    /// Trim-feedforward low-pass time constant (s); 0 disables.
+    /// Alternative barrier on the same noise path: filter only
+    /// the feedforward deflection, leaving the commanded speed
+    /// seen by the outer speed loop unfiltered.
+    pub feedforward_tau_s: f64,
 }
 
 impl Default for AutopilotParams {
@@ -121,6 +134,8 @@ impl Default for AutopilotParams {
             speed_floor_mps: 8.2,
             speed_floor_gain_rad_per_mps: 0.06,
             speed_derivative_pitch_gain_rad_per_mps2: 0.0,
+            flare_commanded_speed_tau_s: 0.3,
+            feedforward_tau_s: 0.0,
         }
     }
 }
@@ -144,6 +159,8 @@ impl AutopilotParams {
             "ap-vfloor" => self.speed_floor_mps = value,
             "ap-vfloor-gain" => self.speed_floor_gain_rad_per_mps = value,
             "ap-kdv" => self.speed_derivative_pitch_gain_rad_per_mps2 = value,
+            "ap-flare-cmd-tau" => self.flare_commanded_speed_tau_s = value,
+            "ap-ff-tau" => self.feedforward_tau_s = value,
             _ => return false,
         }
         true
@@ -177,6 +194,8 @@ pub struct ElevatorAutopilot {
     /// trim-integral anti-windup against output saturation.
     elevator_saturated_high: bool,
     elevator_saturated_low: bool,
+    /// Low-passed trim feedforward deflection (rad).
+    feedforward_rad: Option<f64>,
 }
 
 impl ElevatorAutopilot {
@@ -203,6 +222,7 @@ impl ElevatorAutopilot {
             airspeed_rate_mps2: 0.0,
             elevator_saturated_high: false,
             elevator_saturated_low: false,
+            feedforward_rad: None,
         }
     }
 
@@ -231,19 +251,25 @@ impl ElevatorAutopilot {
 impl ControlLaw for ElevatorAutopilot {
     fn step(&mut self, input: &EstimatedState, dt_s: f64) -> ActuatorCommand {
         let scheduled_speed = self.commanded_speed_mps(input.altitude_m, input.headwind_mps);
-        // Launch ramp on the commanded speed (cruise phase only),
-        // as sf-v5: no step speed error at t = 0.
-        let commanded_speed = if input.altitude_m >= self.params.flare_start_altitude_m {
-            let ramped = self
-                .ramped_commanded_speed_mps
-                .get_or_insert(input.airspeed_mps);
-            let alpha = dt_s / (0.3 + dt_s);
-            *ramped += alpha * (scheduled_speed - *ramped);
-            *ramped
+        // Commanded-speed low-pass, continued through the flare
+        // band: the launch ramp (0.3 s, as sf-v5) removes the
+        // step speed error at t = 0, and keeping the filter in
+        // the flare stops rangefinder noise — doubled below
+        // 2.5 m and amplified by the steep flare schedule —
+        // from reaching the trim feedforward unfiltered. The
+        // flare schedule itself moves slowly (seconds), so the
+        // lag costs no schedule tracking.
+        let tau_s = if input.altitude_m >= self.params.flare_start_altitude_m {
+            0.3
         } else {
-            self.ramped_commanded_speed_mps = Some(scheduled_speed);
-            scheduled_speed
+            self.params.flare_commanded_speed_tau_s
         };
+        let ramped = self
+            .ramped_commanded_speed_mps
+            .get_or_insert(input.airspeed_mps);
+        let alpha = dt_s / (tau_s + dt_s);
+        *ramped += alpha * (scheduled_speed - *ramped);
+        let commanded_speed = *ramped;
         let (trim_pilot_position_m, trim_pitch_rad, _trim_alpha_rad) =
             trim_at(&self.trim_table, commanded_speed);
         let speed_error = commanded_speed - input.airspeed_mps;
@@ -325,8 +351,12 @@ impl ControlLaw for ElevatorAutopilot {
 
         // Inner loop: attitude/rate damper plus trim feedforward
         // and the absorbed trim offset.
-        let feedforward_rad = self.params.trim_feedforward_rad_per_m
+        let feedforward_raw = self.params.trim_feedforward_rad_per_m
             * (trim_pilot_position_m - self.fixed_pilot_position_m);
+        let feedforward_state = self.feedforward_rad.get_or_insert(feedforward_raw);
+        let ff_alpha = dt_s / (self.params.feedforward_tau_s + dt_s);
+        *feedforward_state += ff_alpha * (feedforward_raw - *feedforward_state);
+        let feedforward_rad = *feedforward_state;
         let mut elevator_rad = feedforward_rad
             + self.trim_integral_rad
             + self.params.pitch_gain * (input.pitch_rad - pitch_command)
