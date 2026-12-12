@@ -294,9 +294,7 @@ fn custom_exit_with_headwind_runs() {
     let mut lines = csv.lines();
     let header = lines.next().expect("header");
     assert!(
-        header.ends_with(
-            "pilot_velocity_mps,track_length_m,projected_distance_m"
-        ),
+        header.ends_with("pilot_velocity_mps,track_length_m,projected_distance_m"),
         "header: {header}"
     );
     // First sample: the exit state itself (airspeed 8.0, altitude 11.0,

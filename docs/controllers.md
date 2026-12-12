@@ -1,0 +1,405 @@
+# 制御則の設計詳細と改訂履歴
+
+現行 README から移設した詳細記録である。代表数値の要約は [../README.md](../README.md) を参照する。
+
+## The automatic controller
+
+The simulated flights are flown by an external automatic controller
+(`../src/control/`) through the physics tick's external control mode,
+using only the channels the real aircraft has:
+
+- **CG movement** (pilot longitudinal position) — the primary pitch/speed
+  channel, as on the real aircraft: a state-feedback speed law around the
+  trim pilot position of a commanded-speed schedule. The schedule holds a
+  cruise speed (9.35 m/s in calm air, just above best glide; raised by
+  0.45 m/s per m/s of headwind, capped at 10.7 m/s, for ground-glide
+  range) and flares to 6.95 m/s over the last 2.0 m of CG altitude with
+  an ease-out ramp entry, trading kinetic energy for float distance in
+  ground effect. The wind correction adds about 5.5 m at 2 m/s headwind
+  and about 16 m at 4 m/s in CG-only flight from either tested exit
+  state; lowering the commanded speed in the ground-effect band above
+  the flare was swept and lost distance at every setting, so cruise is
+  held until the flare. The ease-out entry cuts the flare pitch-rate
+  wave from +1.44/−0.48 to +0.87/−0.03 deg/s and lowers the contact
+  angle of attack to about 8.17° (stall break 8.55°). The feedback is proportional on speed error
+  with phase lead from the filtered speed derivative, pitch rate and
+  pitch-attitude error, plus an angle-of-attack guard term; there is no
+  integral term (pilot position sets the trim speed directly, so
+  proportional feedback has no steady-state error, and the previous PI
+  law's integral excited the phugoid through the pilot travel limits:
+  cruise airspeed std-dev 0.36 m/s, now below 0.01 m/s). Gains and
+  schedule were tuned by random search over simulated CG-only flights
+  scored on distance with oscillation penalties. The physics enforces the
+  pilot's physical travel, speed (0.3 m/s) and acceleration (0.8 m/s²)
+  limits; the commanded position reverses direction only twice in the
+  CG-only flight, so the physics' pilot-stop latch on target reversal
+  barely engages.
+- **Elevator** (tail incidence) — a direct final-angle request each tick:
+  pitch-attitude hold around the commanded speed's trim pitch with
+  pitch-rate damping, plus an angle-of-attack guard that unloads the wing
+  from 0.130 rad (the polar stalls at 0.149 rad). The airframe's structural
+  stops (±0.2 rad) and slew limit (1.0 rad/s) are applied by the physics.
+- **Rudder** — heading hold around the launch heading with yaw-rate
+  damping, clamped to ±0.06 rad. In the measured flight the rudder servo
+  channel stayed fixed within about ±0.1°, and in calm air this law stays
+  near neutral as well.
+
+Sign conventions were not assumed: `--probe` measures the response of each
+channel against the physics model (positive elevator incidence pitches the
+nose down; positive rudder incidence turns left; forward pilot travel
+raises the trim speed).
+
+Flight profile: initialize at the measured platform-exit state (airspeed
+7.6 m/s, CG altitude 11.9 m, level pitch, pilot at the 7.6 m/s trim
+position), accelerate and settle onto the schedule's cruise speed, hold
+it, then flare in ground effect to water contact. Calm air. Two runs are
+compared: the distance strategy above (cruise 9.35 m/s with flare) and a
+constant 10.60 m/s hold (the document trim speed the game's built-in
+controller holds, no flare).
+
+### Controller variants (same-model comparison)
+
+Controllers are not replaced destructively: every law is kept as a
+selectable variant so the same physics model and exit state can be
+flown under any of them. `--controller` selects the law;
+`--division` selects the actuator mask (which channels may move) and
+`--sensors` / `--realworld` the observation condition — three
+orthogonal axes. A division constrains only the data the controller
+may obtain and the actuators it may move; it does not reach into
+controller internals, and any law may fly under any mask (the runner
+overwrites disallowed channels with fixed values). Each law has a
+home mask used when `--division` is not given, and `--division`
+without `--controller` selects the established law for that mask.
+
+- `state-feedback` (default) — the distance-strategy law above:
+  state-feedback CG speed control around a cruise-plus-flare schedule.
+  Its development revisions are kept selectable by name (the steps
+  were not committed individually; the parameter sets reconstruct
+  them from the work reports, and rejected alternatives are the
+  current set plus the rejected element alone). Feedback gains never
+  changed; revisions differ only in the commanded-speed schedule:
+  - `sf-v1-initial` — cruise 9.35 m/s constant, linear flare ramp
+    from 1.85 m, no wind correction (custom exit below: 360.7 m).
+  - `sf-v2-ease-out-flare` — ease-out flare ramp from 2.00 m, no
+    wind correction (361.5 m).
+  - `sf-v3-wind-schedule` — V2 plus headwind cruise
+    correction +0.45 m/s per m/s, capped at 10.7 m/s (366.3 m).
+  - `sf-v4-exponential-flare` — V3 plus an
+    exponential-flare sink command (commanded sink
+    0.35 /s × height above a 1.28 m floor) with sink-rate damping,
+    dynamic-pressure normalization of the flare feedback,
+    angle-of-attack guard release over the last 0.2 m above
+    contact, and a small launch derivative boost against the
+    launch speed overshoot (369.2 m custom exit, 491.2 m Ryukai
+    exit; flare pitch-rate wave's negative lobe removed, contact
+    alpha about 8.4 deg, margin about 0.1 deg to the 8.55 deg
+    stall break). Swept and rejected on distance: pitch-rate
+    feedforward, high-altitude cruise bonus, flare speed below
+    6.95 m/s, earlier flare start, sink damping ≥ 0.5 (unstable).
+  - `sf-v5-transient-smoothing` — current: V4 plus two transient
+    fixes. The flare sink command is capped at the sink rate
+    captured at flare-band entry, removing the entry dive
+    (custom exit speed peak 10.35 → 10.28 m/s, q minimum
+    −0.89 → +0.01 deg/s), and the commanded speed ramps from the
+    launch airspeed with a 0.3 s first-order lag, removing the
+    launch overshoot (peak 10.34 → 10.25 m/s, drag peak
+    28.7 → 28.2 N). The smoothing costs a little distance
+    (369.1 m custom exit, 490.7 m Ryukai exit).
+  - `sf-rejected-smoothstep` — smoothstep flare ramp (365.0 m,
+    contact alpha 8.55 deg, at the stall break).
+  - `sf-rejected-pre-deceleration` — pre-flare speed reduction in
+    the ground-effect band, representative setting 4.0 m to
+    8.9 m/s (357.3 m).
+  - `sf-rejected-tailwind-correction` — symmetric wind correction;
+    identical to V3 in a headwind, and in a 2 m/s tailwind it loses
+    about 22 m against V3 (543.8 m vs 565.6 m).
+- `legacy-pi` — the previous law, preserved with its original gains and
+  clamps: PI speed hold (proportional 0.045 m per m/s, integral
+  0.004 m per (m/s·s), integral clamped to ±12 m, pilot position
+  clamped to ±0.38 m) at one fixed commanded airspeed around that
+  speed's trim pilot position, with no flare schedule. From the Ryukai
+  exit state in CG-only mode it reproduces the pre-improvement figures
+  exactly: 387.4 m, 41.96 s, cruise airspeed std-dev 0.355 m/s
+  (state-feedback sf-v5: 490.7 m).
+
+Reproduction — same exit condition, both variants:
+
+```sh
+cargo run --release -- --custom-exit --exit-speed 8.0 --exit-altitude 11.0 \
+  --exit-pitch-deg -5 --headwind 2 --controller state-feedback \
+  --out-dir results-compare/state-feedback
+cargo run --release -- --custom-exit --exit-speed 8.0 --exit-altitude 11.0 \
+  --exit-pitch-deg -5 --headwind 2 --controller legacy-pi \
+  --out-dir results-compare/legacy-pi
+# state-feedback (sf-v5): 369.1 m; legacy-pi: 293.4 m / 40.56 s
+cargo run --release -- --custom-exit --hands-off --exit-speed 8.0 \
+  --exit-altitude 11.0 --exit-pitch-deg -5 --headwind 2 \
+  --out-dir results-compare/hands-off
+# hands-off: 294.2 m / 48.28 s, max |q| 3.30 deg/s
+```
+
+`--custom-exit --hands-off` is the uncontrolled baseline for the same
+comparison: pilot position and tail incidence stay fixed at the
+exit-speed trim the controlled revisions start from, so the initial
+state matches and only the control is absent. It writes
+`sim-hands-off-custom.csv`.
+
+Control divisions are actuator masks, not laws. The established
+allocations of the sf-v5 law between the pitch channels are
+selectable as laws (rudder heading hold is common to the elevator
+masks):
+
+- CG only (`state-feedback` / `sf-*`, home mask `cg-only`): the
+  whole law drives pilot movement, tail fixed at trim by the mask.
+  Custom exit 369.1 m (sf-v5), Ryukai exit 490.7 m.
+- `elevator-only`: pilot fixed at the exit-speed trim, the whole
+  law drives the elevator through an equivalent gain of
+  0.90 rad per metre of pilot-equivalent deviation (moment
+  equivalence is about 0.47 rad/m; the sweep optimum is higher —
+  the elevator's faster response is worth more than moment
+  equivalence). Custom exit 372.6 m, Ryukai exit 489.9 m,
+  max |q| about 2.2 / 0.9 deg/s. Writes
+  `sim-elevator-only-custom.csv`.
+- `cg-plus-elevator`: frequency split — trim feedforward and the
+  proportional speed term on the CG, 15% of the damping terms
+  (speed derivative, pitch rate, pitch attitude, flare sink
+  damping) on the elevator at the same equivalent gain. Larger
+  elevator shares lost distance at every setting swept.
+  Custom exit 368.9 m, Ryukai exit 490.6 m. Writes
+  `sim-cg-plus-elevator-custom.csv`.
+
+The pre-existing auto mode (CG full law plus a separate elevator
+attitude hold plus rudder, Ryukai exit 483.3 m with sf-v5 gains)
+is the sf-v5 law under the `combined` mask (`--division auto`);
+its elevator holds attitude around trim pitch independently of
+the CG law, which fights the CG channel. It is not the combined
+allocation above, which splits one law's terms between the
+channels with no double-counting.
+
+Newer laws, by division and purpose (2026-12-12; custom / Ryukai
+exit, ideal / stage2 / stage3):
+
+- `elevator-autopilot` (elevator-only, real aircraft): a cascade
+  law designed for estimator delay instead of the CG law allocated
+  to the elevator. Outer loop: commanded-speed schedule and
+  exponential flare sink command become a low-passed pitch
+  command, so the noisy altitude/sink estimate never reaches the
+  elevator at high gain. Inner loop: pitch-attitude/pitch-rate
+  damper with trim feedforward and a command slew limit. A
+  low-bandwidth trim integral (cruise band only, anti-windup)
+  absorbs steady trim error from mass/CG/rigging/drag against the
+  nominal trim table; a speed-floor guard drives the pitch
+  command down below 8.2 m/s in cruise, covering the stall a
+  theta bias hides from the alpha proxy; the alpha-proxy guard
+  has no flare release (robust flare: lower tail before mean).
+  It defaults to the vertical-acceleration fusion estimator
+  (`--estimator vertical`; see below). Ideal 348.2 m,
+  stage2 346.5 m, stage3 313.9 m (custom exit; the earlier
+  363.5 / 349.6 / 315.3 m form is `--tune ap-flare-start=2.0
+  --tune ap-guard-threshold=0.130`). Lower-tail retune
+  (2026-12-12): decomposing the Monte Carlo worst runs
+  (p10 and below; `--mc-save-runs` saves their waveforms)
+  showed the trigger is not flare oscillation but a fast,
+  low-alpha descent that never slows down — correlation of
+  distance with the draws is lift scale +0.38 and altitude
+  bias -0.24, and the worst runs enter the flare band at
+  10 m/s or more with the altitude estimate biased high, so
+  the steep schedule starts decelerating too late and
+  contact happens at 8.5-9.6 m/s. Starting the flare
+  schedule at 3.0 m instead of 2.0 m (swept 2.5-4.0 m)
+  gives those draws room to slow down: mean 296.0 ->
+  311.1 m, p10 155.4 -> 167.9 m, at stall-break exceedance
+  2/60 (3.5-4.0 m gains more mean but exceedance rises to
+  4-5/60). Lowering the alpha-proxy guard threshold to
+  0.115 rad (`--tune ap-guard-threshold`) then halves
+  exceedance to 1/60: final Monte Carlo mean 308.6 m,
+  p50 313.9, p10 167.7, p5 120.8, min 87.0. The cost is
+  ideal-observation distance (363.5 -> 348.2 m; stage2
+  349.6 -> 346.5 m) — the robust form trades the ideal
+  ceiling for the lower tail, as intended. The remaining
+  minimum (run 22, 86-87 m under every setting swept) is a
+  gust-scale +2.2 sigma draw with pitch rate beyond
+  +/-10 deg/s from 2 s in; no gain change recovered it.
+  The flare sink term ramps in over the 0.5 m above the flare
+  start and its gain is 0.16 rad per m/s (swept: lower gains
+  calm the flare pitch-rate limit cycle and cut stall
+  exceedance, at some Monte Carlo mean cost; estimator BETA
+  and speed-derivative damping sweeps did not help). The
+  commanded-speed low-pass continues through the flare
+  band instead of releasing at the flare start: unfiltered, the
+  steep altitude schedule connected rangefinder noise straight
+  through the trim feedforward to the elevator (flare-band
+  pitch rate beyond 225 m [-3.21, +2.95] deg/s at stage2).
+  Its time constant is swept (`--tune ap-flare-cmd-tau`, 0 to
+  0.3 s): 0.3 s calms the high-frequency pitch rate
+  ([-1.82, +2.72] deg/s, stage2 353.0 m on the default seed)
+  but the added phase lag excites a roughly 3.5 s
+  altitude-loop oscillation through the steep schedule (ideal
+  361.8 m, smoothed sink-rate peak-to-peak 0.125 m/s beyond
+  240 m, Monte Carlo mean 286.8 m / p50 286.1). The 0.08 s
+  default still cuts the 10 Hz-class rangefinder noise while
+  the 0.28 Hz phase lag falls to about a quarter: ideal
+  363.5 m, sink peak-to-peak 0.083 m/s, stage2 349.6 m
+  (six-seed mean 349.2 m, ahead of 0.3 s at 347.3 m; the
+  single-seed 353.0 m was seed-specific), Monte Carlo mean
+  296.0 m / p50 299.5. The lower tail (p10 155.4, p5 121.4,
+  min 86.4) is identical across the whole sweep; stall-break
+  exceedance is 2/60 at 0.08 s against 1/60 at 0.3 s.
+  Filtering only the feedforward (`--tune ap-ff-tau`) was
+  weaker on both counts and is left off. A monotone flare
+  reference (`--tune ap-flare-monotone=1`: scheduled speed
+  from the minimum-so-far of the 0.3 s low-passed altitude
+  after flare entry) calms stage2 pitch rate to about
+  [-1.8, +1.8] deg/s and gains ideal distance (363.9 m), but
+  the ratchet pulls deeper under gust/bias draws: Monte Carlo
+  mean 288.2 m, p10 152.0, stall exceedance 6/60. It is left
+  off by default. Monte Carlo
+  (60 runs, stage-3 draws, robust retune above): custom
+  mean 308.6 m, p50 313.9, p10 167.7, p5 120.8, min 87.0,
+  stall-break exceedance 1/60 — against the allocated
+  law's 285.4 / 285.3 / 129.5 / 107.7 / 79.0 / 1. Ryukai mean 399.6, p10 212.8, p5 157.0 (allocated:
+  396.0 / 202.1 / 156.7). Error sensitivity (custom, design-exact
+  benchmark 317.9 m): worst single-item loss is profile drag
+  -17.9 m at +2 sigma and altitude bias -16.0 m; command delay
+  costs only -1.4 m and tail rigging / CG offset under 1.5 m
+  (trim integral absorption), against -40.6 / -33.5 / -33.6 m
+  for the allocated law. The remaining Monte Carlo tail is
+  early-flight collapse under combined gust + bias draws, not
+  flare oscillation.
+- `elevator-ideal-tuned` (elevator-only, ideal observation): the
+  allocated law with elevator-specific gains from a
+  coordinate-descent sweep on both exits, max alpha constrained
+  to 8.50 deg (unconstrained sweeps buy ~6 m more by contacting
+  beyond the 8.55 deg stall break). Equivalent gain 0.80 rad/m,
+  sink damping x4, pitch-rate x0.25, pitch x0.2, flare speed
+  7.0 m/s. Ideal 373.9 / 491.2 m — the theoretical ceiling is
+  only ~1.3 m past the CG gains carried over. Under stage2 it
+  collapses (217.7 m): it is a yardstick, not a flight law.
+- `cg-human` (CG-only, human pilot): sf-v5 through a pilot model
+  — 0.30 s reaction delay, 0.25 s decision refresh, altitude /
+  airspeed perception quantization 0.25 m / 0.5 m/s, stepped
+  body movement (0.02 m steps at 0.10 m/s). Ideal 276.2 /
+  393.7 m, stage3 268.0 / 361.2 m; Monte Carlo custom mean
+  229.9, p10 111.0, p5 98.1, stall exceedance 18/60 (sf-v5
+  ideal-law reference: mean 252.1, p10 137.8, 7/60). Human
+  limits cost about 90 m of the CG-only distance; slower body
+  movement (0.05 m/s) recovers part of it (288.4 / 422.8 m
+  ideal), faster movement loses more — guidance for the pilot
+  is small, slow shifts, started early.
+- `cg-human-tuned` (CG-only, human pilot, delay-retuned): the
+  same pilot model with the inner gains scaled to 0.4, a 0.01 m
+  position deadband and 0.05 m/s body movement. Ideal custom
+  297.2 m — the low-gain, slow-shift form recovers about 21 m
+  of the direct sf-v5 pilot model's PIO loss. Its flare still
+  balloons (altitude bounce to about 2.6 m, pitch rate
+  [-7.11, +5.18] deg/s beyond 240 m): raising the flare start
+  altitude to 2.5-4.0 m (`--tune human-flare-start`) loses
+  distance monotonically (284.3 to 273.3 m), and a time-based
+  flare ramp (`--tune human-flare-ramp`, synthetic altitude
+  descending by time after the trigger) gains distance only
+  through a deep-stall float (314.7 m at an 8 s ramp with max
+  alpha 13.6 deg, far beyond the 8.55 deg stall break; a
+  stronger alpha guard does not recover it through the
+  reaction delay and body-shift rate limit). Both are left as
+  experiment overrides, off by default: at human perception
+  and movement rates the altitude-based flare balloon is the
+  honest reference, and its cost is part of the human limit.
+  Reference only (defaults unchanged): raising the time-ramp
+  floor (`--tune human-flare-floor`) stops the ramp at a
+  higher target speed and avoids the stall — at an 8 s ramp,
+  floor 1.45 m gives 345.4 m with max alpha 6.89 deg (contact
+  7.86 m/s), floor 1.50 m gives 332.0 m / 5.30 deg, floor
+  1.55 m gives 300.8 m / 5.96 deg. The 1.45 m form is a
+  no-stall human-speed reference, not the default law.
+- `combined-separated` (combined, fully separated roles): CG
+  flies the sf-v5 trim/speed law; the elevator is only a
+  high-pass pitch-rate damper (gain 0.6 rad per rad/s, 1.0 s
+  corner) plus the alpha-proxy stall guard, with no steady trim
+  to fight the CG channel or pay trim drag. Ideal 365.6 /
+  485.7 m, stage2 327.7 / 461.0 m, stage3 267.9 / 363.3 m;
+  Monte Carlo custom mean 269.1, p10 126.9, p5 107.9,
+  exceedance 3/60. Better than the frequency-split allocation
+  under delay (stage2 303.8 m, MC mean 270.5 / p10 137.2) on
+  stage2 distance, still behind elevator-only in the tail: the
+  delayed CG channel is the weak element in every combined
+  form.
+
+Each run writes `sim-cg-only-custom.csv` under its `--out-dir`, including
+`alpha_deg`, `drag_n` (total aerodynamic drag from the wrench
+projection) and `induced_drag_n` / `profile_drag_n` (the static polar's
+induced/profile split at the datum angle of attack, ground-effect
+factor applied to the induced part only).
+
+### Tail profile-drag sensitivity (elevator vs CG)
+
+The physics tail proxy carries tail induced drag and the
+main-wing lift change, but tail profile drag is constant
+with deflection. The analyzer-side term
+`delta_cd_tail = k * delta_e^2` (`--trim-drag-k`, stage-1
+base, custom exit) prices the missing part: k = 0 / 0.6
+(nominal) / 1.2 / 2.4 gives elevator-autopilot
+351.4 / 351.0 / 350.6 / 349.8 m, elevator-only
+373.8 / 373.3 / 372.8 / 371.8 m, and sf-v5 (CG-only)
+369.1 m at every k. Even at four times the nominal
+coefficient the elevator laws lose under 2 m and the
+elevator-vs-CG ordering and gaps do not change materially;
+the simplification is safe at the deflection ranges these
+laws use.
+
+## Layout
+
+A division constrains only the data a controller may obtain and
+the actuators it may move. The four axes — division, control
+law, observation condition, scenario — are separate types and
+meet only in `sim::RunSpec`, which receives the controller as a
+`Box<dyn FlightController>` assembled by the factory.
+
+- `../src/division.rs` — `Division` = `ActuatorMask`
+  (allow_cg / allow_elevator / allow_rudder) + `ObservationSpec`
+  (Ideal / RealisticSensors), and nothing else; no reference to
+  any law.
+- `../src/control/` — pure-Rust control layer (no physics-crate
+  dependency; primitive types only, liftable into a `no_std`
+  crate): `mod.rs` (the `FlightController` / `ControlLaw`
+  traits, `Observation` = `Ideal(IdealState)` /
+  `Sensors(SensorFrame)` — the frame has no sink-rate or alpha
+  field — `ActuatorCommand` with optional channels,
+  `NominalAircraftInfo`), `estimator/` (legacy complementary
+  and vertical-fusion estimators, sampled-update wrapper),
+  `laws/` (state-feedback revisions, legacy PI, cascade
+  autopilot, human pilot model, separated combined, NoOp; no
+  division-named folders).
+- `../src/factory.rs` — the law catalogue (`--controller` names,
+  home masks), controller presets (`ControllerOptions`:
+  estimator, sample period, alpha-free, gain scale, flare
+  override, guard release), `--tune` experiment overrides, and
+  nominal-aircraft info assembly. The one place that knows
+  which law flies.
+- `../src/sim/` — the runner loop (`mod.rs`: plant, delay queue,
+  mask enforcement — disallowed channels overwritten with fixed
+  values unconditionally), `plant.rs` (drag record quantities),
+  `actuator.rs` (servo limits, trim drag), `sensor.rs` (sensor
+  error model), `environment.rs` (shear, gusts, RNG),
+  `realworld.rs` (plant/actuator/sensor/environment presets and
+  the error model — no controller parameters), `probe.rs`.
+- `../src/aircraft/` — REWRITE aircraft reconstruction from the
+  public API (`mod.rs`) and transcribed document values
+  (`data.rs`, provenance noted in the file header). Airframe
+  constants (contact altitude, stall break, pilot travel) live
+  here and reach the control layer as `AirframeLimits` inside
+  `NominalAircraftInfo`.
+- `../src/analysis/` — measured-log loading, shared metric
+  definitions, overlay chart rendering.
+- `../src/main.rs` — CLI parsing and scenario dispatch.
+
+CLI axes are orthogonal in `--custom-exit` mode:
+`--division cg-only|elevator-only|combined|hands-off|auto`
+(mask only; `auto` is the combined mask), `--controller <law>`
+(any law under any mask), and `--sensors ideal|realistic`
+(observation spec; `--realworld` presets remain for finer
+control of plant conditions). Defaults fill only what is left
+open: a division without a controller selects the established
+law for that mask, a controller without a division flies its
+home mask.
+
+- `../results/` — generated outputs of the current comparison.
