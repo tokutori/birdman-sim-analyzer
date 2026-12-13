@@ -166,6 +166,59 @@ pub struct AutopilotParams {
     /// the flare band. The sink command itself still reads the
     /// estimated altitude.
     pub flare_lead_s: f64,
+    /// Exponential-decay reference tracking rate lambda (1/s)
+    /// for the inner loop; 0 disables (default, established
+    /// attitude/rate form). When positive, the inner loop
+    /// demands the pitch rate that makes the attitude error
+    /// decay as e_dot = -lambda * e (plus the pitch-command
+    /// rate feedforward below), and the elevator is
+    /// `Kq * (q - q_desired)`. Intervention is continuous —
+    /// unlike the exponential-envelope damper variant, whose
+    /// peak capture left the loop absent while an excursion
+    /// grew — so the error is always being driven along the
+    /// decay reference, without a point-target overshoot.
+    /// lambda = pitch_gain / pitch_rate_gain (about 0.933)
+    /// with zero command feedforward reproduces the
+    /// established inner loop exactly.
+    pub exp_decay_lambda_per_s: f64,
+    /// Pitch-command rate feedforward weight in the
+    /// exponential-decay reference (1 = full: the reference
+    /// rate includes the filtered pitch-command rate, so a
+    /// moving command is tracked without lag error).
+    pub exp_command_ff: f64,
+    /// Flare-band speed floor (m/s); 0 disables (default).
+    /// The cruise speed floor stops at the flare band edge,
+    /// where the commanded speed itself falls toward the
+    /// flare speed; a floor inside the flare instead bounds
+    /// how far below the schedule a gust/bias draw may pull
+    /// the airspeed before the pitch command is driven down,
+    /// coordinating with the alpha guard (which a theta bias
+    /// can hide a stall from).
+    pub flare_speed_floor_mps: f64,
+    /// Pitch-command reduction per m/s below the flare speed
+    /// floor (rad per m/s).
+    pub flare_speed_floor_gain_rad_per_mps: f64,
+    /// Guard/speed coordination: alpha-guard threshold
+    /// reduction per m/s of airspeed below the coordination
+    /// reference (the flare speed floor when set, else the
+    /// flare speed); 0 disables (default). Slow flight
+    /// tightens the guard before the alpha proxy reaches the
+    /// fixed threshold, trading a little flare depth for
+    /// stall-break margin exactly in the draws that need it.
+    pub guard_speed_coord_rad_per_mps: f64,
+    /// Exponential-decay lambda inside the flare band (1/s);
+    /// 0 keeps the cruise lambda (default). The flare is where
+    /// a slow inner loop lets a gust-alpha excursion grow past
+    /// the stall break before the guard floor catches it, so
+    /// scheduling lambda up in the flare (blended over the
+    /// 0.5 m entry band) aims to keep cruise quietness while
+    /// restoring flare attitude authority.
+    pub exp_decay_lambda_flare_per_s: f64,
+    /// Lambda increase per m/s of airspeed below 8.5 m/s
+    /// (1/s per m/s); 0 disables (default). Slow flight is
+    /// where alpha margin is thin, so the decay reference
+    /// stiffens exactly there instead of everywhere.
+    pub exp_decay_lambda_slow_per_mps: f64,
 }
 
 impl Default for AutopilotParams {
@@ -196,6 +249,13 @@ impl Default for AutopilotParams {
             energy_rate_gain_rad_per_mps: 0.0,
             energy_sink_command_mps: 0.25,
             flare_lead_s: 0.0,
+            exp_decay_lambda_per_s: 0.0,
+            exp_command_ff: 1.0,
+            flare_speed_floor_mps: 0.0,
+            flare_speed_floor_gain_rad_per_mps: 0.06,
+            guard_speed_coord_rad_per_mps: 0.0,
+            exp_decay_lambda_flare_per_s: 0.0,
+            exp_decay_lambda_slow_per_mps: 0.0,
         }
     }
 }
@@ -227,6 +287,15 @@ impl AutopilotParams {
             "ap-energy-k" => self.energy_rate_gain_rad_per_mps = value,
             "ap-energy-sink" => self.energy_sink_command_mps = value,
             "ap-flare-lead-s" => self.flare_lead_s = value.clamp(0.0, 5.0),
+            "ap-exp-lambda" => self.exp_decay_lambda_per_s = value.clamp(0.0, 5.0),
+            "ap-exp-ff" => self.exp_command_ff = value.clamp(0.0, 2.0),
+            "ap-flare-vfloor" => self.flare_speed_floor_mps = value.clamp(0.0, 12.0),
+            "ap-flare-vfloor-gain" => {
+                self.flare_speed_floor_gain_rad_per_mps = value.clamp(0.0, 0.5)
+            }
+            "ap-guard-vcoord" => self.guard_speed_coord_rad_per_mps = value.clamp(0.0, 0.1),
+            "ap-exp-lambda-flare" => self.exp_decay_lambda_flare_per_s = value.clamp(0.0, 5.0),
+            "ap-exp-lambda-slow" => self.exp_decay_lambda_slow_per_mps = value.clamp(0.0, 2.0),
             _ => return false,
         }
         true
@@ -273,6 +342,10 @@ pub struct ElevatorAutopilot {
     /// Effective guard threshold at the most recent update
     /// (altitude-released), for guard evaluation.
     last_guard_threshold_rad: f64,
+    /// Previous low-passed pitch command and its filtered
+    /// rate, for the exponential-decay reference feedforward.
+    previous_pitch_command_rad: Option<f64>,
+    pitch_command_rate_rad_s: f64,
 }
 
 impl ElevatorAutopilot {
@@ -307,6 +380,8 @@ impl ElevatorAutopilot {
             filtered_altitude_m: None,
             flare_reference_altitude_m: None,
             last_guard_threshold_rad,
+            previous_pitch_command_rad: None,
+            pitch_command_rate_rad_s: 0.0,
         }
     }
 
@@ -450,6 +525,13 @@ impl ControlLaw for ElevatorAutopilot {
             pitch_command_raw -= self.params.speed_floor_gain_rad_per_mps
                 * (self.params.speed_floor_mps - input.airspeed_mps);
         }
+        if in_flare
+            && self.params.flare_speed_floor_mps > 0.0
+            && input.airspeed_mps < self.params.flare_speed_floor_mps
+        {
+            pitch_command_raw -= self.params.flare_speed_floor_gain_rad_per_mps
+                * (self.params.flare_speed_floor_mps - input.airspeed_mps);
+        }
         let pitch_command_raw = pitch_command_raw.clamp(-0.12, 0.16);
         // Pitch-command low-pass: outer-loop noise and estimation
         // steps reach the elevator only through this filter.
@@ -457,6 +539,12 @@ impl ControlLaw for ElevatorAutopilot {
         let alpha = dt_s / (self.params.pitch_command_tau_s + dt_s);
         *pitch_command += alpha * (pitch_command_raw - *pitch_command);
         let pitch_command = *pitch_command;
+        if let Some(previous) = self.previous_pitch_command_rad {
+            let raw_rate = (pitch_command - previous) / dt_s;
+            let alpha = dt_s / (0.15 + dt_s);
+            self.pitch_command_rate_rad_s += alpha * (raw_rate - self.pitch_command_rate_rad_s);
+        }
+        self.previous_pitch_command_rad = Some(pitch_command);
 
         // Trim integral: cruise band only, small errors only,
         // conditional integration against saturation.
@@ -491,10 +579,30 @@ impl ControlLaw for ElevatorAutopilot {
         let ff_alpha = dt_s / (self.params.feedforward_tau_s + dt_s);
         *feedforward_state += ff_alpha * (feedforward_raw - *feedforward_state);
         let feedforward_rad = *feedforward_state;
-        let mut elevator_rad = feedforward_rad
-            + self.trim_integral_rad
-            + self.params.pitch_gain * (input.pitch_rad - pitch_command)
-            + self.params.pitch_rate_gain * input.pitch_rate_rad_s;
+        let inner_rad = if self.params.exp_decay_lambda_per_s > 0.0 {
+            // Exponential-decay reference: demand the pitch
+            // rate that decays the attitude error as
+            // e_dot = -lambda * e along the moving command.
+            let error_rad = input.pitch_rad - pitch_command;
+            // Lambda schedule: blend toward the flare lambda
+            // over the entry band, stiffen when slow.
+            let mut lambda = self.params.exp_decay_lambda_per_s;
+            if self.params.exp_decay_lambda_flare_per_s > 0.0 {
+                let entry = ((self.params.flare_start_altitude_m + 0.5 - lead_altitude_m) / 0.5)
+                    .clamp(0.0, 1.0);
+                let weight = entry * entry * (3.0 - 2.0 * entry);
+                lambda += weight * (self.params.exp_decay_lambda_flare_per_s - lambda);
+            }
+            lambda +=
+                self.params.exp_decay_lambda_slow_per_mps * (8.5 - input.airspeed_mps).max(0.0);
+            let desired_rate_rad_s =
+                self.params.exp_command_ff * self.pitch_command_rate_rad_s - lambda * error_rad;
+            self.params.pitch_rate_gain * (input.pitch_rate_rad_s - desired_rate_rad_s)
+        } else {
+            self.params.pitch_gain * (input.pitch_rad - pitch_command)
+                + self.params.pitch_rate_gain * input.pitch_rate_rad_s
+        };
+        let mut elevator_rad = feedforward_rad + self.trim_integral_rad + inner_rad;
         // Stall protection floor on the alpha proxy.
         let band = self.params.alpha_guard_release_band_m;
         let guard_threshold = if band > 0.0 {
@@ -504,6 +612,17 @@ impl ControlLaw for ElevatorAutopilot {
                 + fraction * (self.limits.stall_alpha_rad - self.params.alpha_guard_threshold_rad)
         } else {
             self.params.alpha_guard_threshold_rad
+        };
+        let guard_threshold = if self.params.guard_speed_coord_rad_per_mps > 0.0 {
+            let reference_mps = if self.params.flare_speed_floor_mps > 0.0 {
+                self.params.flare_speed_floor_mps
+            } else {
+                self.params.flare_speed_mps
+            };
+            let deficit_mps = (reference_mps - input.airspeed_mps).max(0.0);
+            (guard_threshold - self.params.guard_speed_coord_rad_per_mps * deficit_mps).max(0.06)
+        } else {
+            guard_threshold
         };
         self.last_guard_threshold_rad = guard_threshold;
         elevator_rad = elevator_rad.max(alpha_guard_floor_rad(
@@ -532,5 +651,34 @@ impl ControlLaw for ElevatorAutopilot {
             elevator_rad: Some(elevator_rad),
             rudder_rad: Some(rudder_heading_hold(input, self.launch_heading_rad)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AutopilotParams;
+
+    #[test]
+    fn exp_and_flare_coordination_tune_keys_apply() {
+        let mut params = AutopilotParams::default();
+        assert_eq!(params.exp_decay_lambda_per_s, 0.0);
+        assert_eq!(params.flare_speed_floor_mps, 0.0);
+        assert_eq!(params.guard_speed_coord_rad_per_mps, 0.0);
+        for (key, value) in [
+            ("ap-exp-lambda", 0.7),
+            ("ap-exp-ff", 0.5),
+            ("ap-flare-vfloor", 8.0),
+            ("ap-flare-vfloor-gain", 0.1),
+            ("ap-guard-vcoord", 0.02),
+            ("ap-exp-lambda-flare", 1.2),
+            ("ap-exp-lambda-slow", 0.3),
+        ] {
+            assert!(params.apply_tune(key, value), "{key}");
+        }
+        assert_eq!(params.exp_decay_lambda_per_s, 0.7);
+        assert_eq!(params.flare_speed_floor_mps, 8.0);
+        // Clamps keep sweeps inside the designed ranges.
+        assert!(params.apply_tune("ap-exp-lambda", 99.0));
+        assert_eq!(params.exp_decay_lambda_per_s, 5.0);
     }
 }

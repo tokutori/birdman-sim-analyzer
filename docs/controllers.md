@@ -708,3 +708,127 @@ against unsmoothed 257.6 / 171.8 / 6 / 6.9 / 0.773 and
 276.0 / 163.9 / 6 / 7.0 / 0.741: p10 held or improved,
 activity and HF down, mean -1 to -4 m. This is the
 quiet-leaning human configuration; defaults unchanged.
+
+### Exponential-decay inner loop, flare coordination, damper Pareto (2026-12-13)
+
+Inner-loop exponential-decay reference tracking
+(`ap-exp-lambda`, `ap-exp-ff`; default off): the elevator
+demands the pitch rate that decays the attitude error as
+e_dot = -lambda*e, continuously — no peak capture, so the
+envelope variant's absent-intervention failure does not
+apply. Lambda = 0.933 with ff 0 reproduces slew010 exactly
+(stage2 347.6 m, travel 17.2 deg). Command-rate feedforward
+ff 1 is rejected: pitch-command noise differentiates into
+the elevator (travel 66-70 deg, qHF 1.8-2.1). At ff 0,
+training MC60 (mean / p10 / stall / travel / qHF / elHF;
+slew010 base 311.5 / 174.1 / 3 / 37.8 / 0.882 / 0.319):
+lambda 0.5 gives 302.3 / 172.2 / 1 / 24.5 / 0.685 / 0.229,
+lambda 0.6 gives 311.6 / 176.4 / 1 / 27.7 / 0.713 / 0.245,
+lambda 0.7 gives 310.3 / 175.6 / 2 / 31.0 / 0.760 / 0.267,
+lambda 0.8 gives 311.5 / 175.0 / 2 / 33.8 / 0.810 / 0.289.
+Seed separation tempers lambda 0.6: validation
+311.7 / 210.8 / 4 / 26.2 / 0.671 against base
+319.7 / 212.9 / 6 / 37.1 / 0.839, test 341.2 / 220.5 / 10 /
+28.5 / 0.661 against 347.9 / 218.0 / 7 / 41.8 / 0.848 —
+travel and HF fall about 30% / 20% in every set and p10
+holds, but mean falls 5-8 m and test stall rises. Lambda
+0.7 is milder (validation 315.5 / 213.2 / 5, test
+340.3 / 220.1 / 7). Preserved by name as
+`elevator-autopilot-exp06`, the quiet variant; not the
+default.
+
+Flare guard/speed-floor coordination (`ap-flare-vfloor`,
+`ap-flare-vfloor-gain`, `ap-guard-vcoord`; default off) is
+inert at floors 7.6-8.0 m/s and costs mean at 8.4 m/s
+(310.6): flare airspeed rarely falls below the floor, and
+stall exceedances are gust-alpha events in long flights,
+not slow-flight events. The effective stall lever remains
+the guard threshold itself: 0.105 rad gives training
+307.7 / 174.3 / 0, validation 316.2 / 214.1 / 1, test
+342.9 / 218.1 / 6 against base stall 3 / 6 / 7, at about
+4-5 m of mean. Combining exp06 with guard 0.105 restores
+stall (2 / 6 validation/test) but mean falls further
+(310.6 / 336.8). Flare speed 7.0 m/s raises training p10
+to 182.1 with stall 4; with exp06, 311.9 / 177.3 / 2
+training, stall 5 / 10 validation/test. No combination
+dominates; guard 0.105 is the stall-leaning recipe.
+
+Damper + cruise-only human smoothing Pareto (base: slew
+2 deg/s, tau 0.3, release 3.0 m; training 252.0 / 130.3 /
+2 / 6.4 / 0.674 / 0.100, stage2 287.5 m): no single-axis
+move dominates. Kq 0.15 quiets stage2 (qHF 0.359) at
+similar MC; tau 0.45 gives 252.1 / 129.0 / 4 / 6.0 /
+0.662 training and validation 252.9 / 173.6 / 6, test
+274.1 / 163.7 / 6 — quieter, p10 slightly down. Flare
+scale 0.5 gives training 253.1 / 130.5 / 4, validation
+257.5 / 177.5 / 5, test 274.7 / 164.0 / 6 — mean up,
+stall up. The base configuration remains the balanced
+quiet-leaning human setup; defaults unchanged.
+
+### Lambda schedule, guard intermediates, current best set (2026-12-13)
+
+Test-set stall classification for exp06 (10/60) against
+slew010 (7/60), same draws: about half the exceedances are
+shared gust/CG-offset events (deeper, max alpha mean
+9.3 deg, shorter flights); the exp06-only exceedances are
+marginal (max alpha 8.6-9.1 deg) in long flights
+(286-436 m) with low stall-alpha / CLmax draws — the slow
+inner loop lets a near-limit alpha drift over the break
+late in the flare, rather than a gust event it fails to
+catch. That points at flare-band authority, not cruise
+gain.
+
+Lambda scheduling (`ap-exp-lambda-flare`,
+`ap-exp-lambda-slow`; default off): raising lambda only in
+the flare band (smoothstep blend over the entry band)
+halves test stall at flare lambda 0.93 (10 -> 5) and holds
+mean/p10, but travel returns to slew010 levels
+(28.5 -> 36.4 deg, qHF 0.661 -> 0.824): most of exp06's
+activity saving was in the flare band itself. Flare lambda
+0.75 is the intermediate: training 311.1 / 176.2 / 1 /
+31.3, validation 313.7 / 210.3 / 3 / 29.8, test
+339.1 / 221.0 / 7 / 32.1 / qHF 0.730 — stall back to the
+slew010 level with travel still about 20% below it.
+Speed-scheduled lambda (`ap-exp-lambda-slow`, stiffening
+below 8.5 m/s) is inert on stall (test 10) at 0.2 and 0.4:
+the marginal exceedances are alpha-margin events, not
+slow-flight events.
+
+Guard intermediates on exp06: 0.110 rad gives training
+307.3 / 170.9 / 1, validation 312.0 / 211.1 / 3, test
+339.5 / 220.5 / 6 / travel 28.8 — most of the 0.105 stall
+benefit (test 6) without its test p10 loss (220.5 vs
+204.5). Combining flare lambda 0.75-0.8 with guard 0.110
+keeps test stall 6 and p10 221.0 at travel 32-34, but
+training mean falls to 306.3; no combination dominates
+exp06+g0.110 on quietness or flare-lambda-0.75 on mean.
+
+Current best set (MC60 mean / p10 / stall / travel,
+training / validation / test; defaults unchanged, all
+preserved by name or tune recipe):
+
+| variant | training | validation | test |
+|---|---|---|---|
+| slew015 (distance) | 313.7/182.2/4/56.8 | 320.5/215.8/-/— | 348.1/217.6/-/— |
+| slew010 (balanced) | 311.5/174.1/3/37.8 | 319.7/212.9/6/37.1 | 347.9/218.0/7/41.8 |
+| exp06 (quiet) | 311.6/176.4/1/27.7 | 311.7/210.8/4/26.2 | 341.2/220.5/10/28.5 |
+| exp06+flareλ0.75 | 311.1/176.2/1/31.3 | 313.7/210.3/3/29.8 | 339.1/221.0/7/32.1 |
+| exp06+g0.110 (stall-leaning quiet) | 307.3/170.9/1/27.6 | 312.0/211.1/3/27.5 | 339.5/220.5/6/28.8 |
+| slew010+g0.105 (stall-leaning) | 307.7/174.3/0/— | 316.2/214.1/1/36.6 | 342.9/218.1/6/40.4 |
+| human smooth+damper slew2 (human quiet) | 252.0/130.3/2/6.4 | 253.2/177.5/4/6.2 | 274.7/164.3/6/6.4 |
+
+Named variants formalized (2026-12-13):
+`elevator-autopilot-exp06-flare075` (flare lambda 0.75)
+and `elevator-autopilot-exp06-g0110` (guard 0.110 rad);
+defaults unchanged. Single-run confirmation, custom exit
+(distance m / elevator travel deg):
+
+| variant | ideal | stage1 | stage2 | stage3 | Ryukai ideal | Ryukai stage2 |
+|---|---|---|---|---|---|---|
+| slew010 | 348.2/6.2 | 351.0/4.7 | 347.6/17.2 | 317.0/23.5 | 461.4/4.7 | 459.0/16.4 |
+| exp06 | 348.4/5.7 | 351.6/3.7 | 348.3/9.2 | 315.3/14.6 | 460.8/4.4 | 459.7/11.6 |
+| exp06-flare075 | 348.6/5.7 | 351.5/3.7 | 347.3/10.7 | 316.1/18.8 | 461.0/4.4 | 458.4/15.1 |
+| exp06-g0110 | 345.1/5.7 | 348.6/3.7 | 348.5/9.5 | 314.8/13.8 | 456.3/6.0 | 459.1/12.6 |
+
+MC60 seed-separated values are in the best-set table
+above; the named forms reproduce the tune recipes.

@@ -294,7 +294,7 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
                 let value = iter.next().ok_or("--controller needs a value")?;
                 controller_explicit = true;
                 controller_kind = ControllerKind::parse(value).ok_or_else(|| {
-                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, cg-plus-elevator, elevator-autopilot, elevator-autopilot-slew010, elevator-autopilot-slew015, elevator-energy, elevator-ideal-tuned, cg-human, cg-human-tuned, combined-separated, or cg-human-damper)")
+                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, cg-plus-elevator, elevator-autopilot, elevator-autopilot-slew010, elevator-autopilot-slew015, elevator-energy, elevator-autopilot-exp06, elevator-autopilot-exp06-flare075, elevator-autopilot-exp06-g0110, elevator-ideal-tuned, cg-human, cg-human-tuned, combined-separated, or cg-human-damper)")
                 })?;
             }
             "--division" => {
