@@ -140,6 +140,32 @@ pub struct AutopilotParams {
     /// exceedance 1/60 against 2/60; 0.10 rad reaches 0/60
     /// but p10 falls to 141.9 m).
     pub alpha_guard_threshold_rad: f64,
+    /// Elevator-command low-pass tau (s); 0 disables (default,
+    /// established behaviour). Activity-suppression variant:
+    /// filters noise-following inner-loop motion before slew.
+    pub command_tau_s: f64,
+    /// Energy-height-rate outer-loop gain (rad pitch command
+    /// per m/s of energy-height rate error); 0 disables
+    /// (default). He = h + V^2/(2g); its filtered rate is
+    /// compared with `-energy_sink_command_mps`. Energy height
+    /// falling faster than commanded pitches the command up
+    /// (trade speed for altitude, cut sink); falling slower
+    /// pitches down. This regulates total-energy decay
+    /// directly instead of speed alone, so phugoid energy
+    /// exchange (h <-> V) is not chased as a speed error.
+    pub energy_rate_gain_rad_per_mps: f64,
+    /// Commanded energy-height decay rate magnitude (m/s).
+    pub energy_sink_command_mps: f64,
+    /// Flare-start lead time (s); 0 disables (default). The
+    /// flare schedule and flare-entry test read a lead altitude
+    /// `h - max(0, sink - 0.2) * lead`, so a positive altitude
+    /// estimation bias (which delays the altitude-triggered
+    /// flare while the sink channel stays comparatively honest)
+    /// is partly compensated by sink-based anticipation: the
+    /// deceleration starts before the biased altitude reaches
+    /// the flare band. The sink command itself still reads the
+    /// estimated altitude.
+    pub flare_lead_s: f64,
 }
 
 impl Default for AutopilotParams {
@@ -166,6 +192,10 @@ impl Default for AutopilotParams {
             feedforward_tau_s: 0.0,
             flare_monotone_altitude: 0.0,
             alpha_guard_threshold_rad: 0.115,
+            command_tau_s: 0.0,
+            energy_rate_gain_rad_per_mps: 0.0,
+            energy_sink_command_mps: 0.25,
+            flare_lead_s: 0.0,
         }
     }
 }
@@ -193,6 +223,10 @@ impl AutopilotParams {
             "ap-ff-tau" => self.feedforward_tau_s = value,
             "ap-flare-monotone" => self.flare_monotone_altitude = value,
             "ap-guard-threshold" => self.alpha_guard_threshold_rad = value,
+            "ap-cmd-tau" => self.command_tau_s = value.clamp(0.0, 2.0),
+            "ap-energy-k" => self.energy_rate_gain_rad_per_mps = value,
+            "ap-energy-sink" => self.energy_sink_command_mps = value,
+            "ap-flare-lead-s" => self.flare_lead_s = value.clamp(0.0, 5.0),
             _ => return false,
         }
         true
@@ -219,6 +253,9 @@ pub struct ElevatorAutopilot {
     trim_integral_rad: f64,
     /// Previous elevator command, for the slew limit.
     previous_elevator_rad: f64,
+    command_lp_rad: Option<f64>,
+    previous_energy_height_m: Option<f64>,
+    energy_rate_mps: f64,
     /// Previous airspeed and its filtered rate, for the outer
     /// loop's speed-derivative damping.
     previous_airspeed_mps: Option<f64>,
@@ -259,6 +296,9 @@ impl ElevatorAutopilot {
             flare: crate::control::laws::flare::FlareStateMachine::new(),
             trim_integral_rad: 0.0,
             previous_elevator_rad: 0.0,
+            command_lp_rad: None,
+            previous_energy_height_m: None,
+            energy_rate_mps: 0.0,
             previous_airspeed_mps: None,
             airspeed_rate_mps2: 0.0,
             elevator_saturated_high: false,
@@ -305,6 +345,8 @@ impl ControlLaw for ElevatorAutopilot {
         let filtered_altitude = self.filtered_altitude_m.get_or_insert(input.altitude_m);
         let alt_alpha = dt_s / (0.3 + dt_s);
         *filtered_altitude += alt_alpha * (input.altitude_m - *filtered_altitude);
+        let lead_altitude_m =
+            input.altitude_m - (input.sink_mps - 0.2).max(0.0) * self.params.flare_lead_s;
         let schedule_altitude_m = if self.params.flare_monotone_altitude > 0.0
             && input.altitude_m < self.params.flare_start_altitude_m + 0.5
         {
@@ -314,7 +356,7 @@ impl ControlLaw for ElevatorAutopilot {
             *reference = reference.min(*filtered_altitude);
             *reference
         } else {
-            input.altitude_m
+            lead_altitude_m
         };
         let scheduled_speed = self.commanded_speed_mps(schedule_altitude_m, input.headwind_mps);
         // Commanded-speed low-pass, continued through the flare
@@ -331,7 +373,7 @@ impl ControlLaw for ElevatorAutopilot {
         // 0.08 s still cuts the 10 Hz-class rangefinder noise
         // and keeps ideal 363.5 m and Monte Carlo mean 296.0 m;
         // the lower tail is identical across the sweep.
-        let tau_s = if input.altitude_m >= self.params.flare_start_altitude_m {
+        let tau_s = if lead_altitude_m >= self.params.flare_start_altitude_m {
             0.3
         } else {
             self.params.flare_commanded_speed_tau_s
@@ -358,16 +400,30 @@ impl ControlLaw for ElevatorAutopilot {
         // command. Too slow pitches down; sinking faster than
         // the exponential flare command pitches up.
         self.flare.update(
-            input.altitude_m,
+            lead_altitude_m,
             input.sink_mps,
             self.params.flare_start_altitude_m,
             self.limits.contact_altitude_m,
             dt_s,
         );
         let in_flare = self.flare.in_flare();
+        // Energy-height rate (filtered 0.5 s: altitude and
+        // pitot noise must not reach the pitch command).
+        let energy_height_m =
+            input.altitude_m + input.airspeed_mps * input.airspeed_mps / (2.0 * 9.80665);
+        if let Some(previous) = self.previous_energy_height_m {
+            let raw_rate = (energy_height_m - previous) / dt_s;
+            let alpha = dt_s / (0.5 + dt_s);
+            self.energy_rate_mps += alpha * (raw_rate - self.energy_rate_mps);
+        } else {
+            self.energy_rate_mps = -self.params.energy_sink_command_mps;
+        }
+        self.previous_energy_height_m = Some(energy_height_m);
         let mut pitch_command_raw = trim_pitch_rad
             - self.params.speed_pitch_gain_rad_per_mps * speed_error
-            + self.params.speed_derivative_pitch_gain_rad_per_mps2 * self.airspeed_rate_mps2;
+            + self.params.speed_derivative_pitch_gain_rad_per_mps2 * self.airspeed_rate_mps2
+            - self.params.energy_rate_gain_rad_per_mps
+                * (self.energy_rate_mps + self.params.energy_sink_command_mps);
         if in_flare {
             let mut sink_command_mps = (self.params.flare_sink_rate_gain_per_s
                 * (input.altitude_m - self.params.flare_floor_altitude_m))
@@ -380,7 +436,7 @@ impl ControlLaw for ElevatorAutopilot {
             // band edge: a step in the pitch command at entry,
             // where the rangefinder noise also doubles, excites
             // the flare limit cycle.
-            let entry = ((self.params.flare_start_altitude_m + 0.5 - input.altitude_m) / 0.5)
+            let entry = ((self.params.flare_start_altitude_m + 0.5 - lead_altitude_m) / 0.5)
                 .clamp(0.0, 1.0);
             let entry_weight = entry * entry * (3.0 - 2.0 * entry);
             pitch_command_raw += entry_weight
@@ -457,6 +513,12 @@ impl ControlLaw for ElevatorAutopilot {
         self.elevator_saturated_high = elevator_rad >= ELEVATOR_LIMIT_RAD;
         self.elevator_saturated_low = elevator_rad <= -ELEVATOR_LIMIT_RAD;
         elevator_rad = elevator_rad.clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD);
+        if self.params.command_tau_s > 0.0 {
+            let state = self.command_lp_rad.get_or_insert(elevator_rad);
+            let a = dt_s / (self.params.command_tau_s + dt_s);
+            *state += a * (elevator_rad - *state);
+            elevator_rad = *state;
+        }
         // ActuatorCommand slew limit.
         let max_step = self.params.command_slew_rad_s * dt_s;
         elevator_rad = self.previous_elevator_rad

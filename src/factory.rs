@@ -53,6 +53,14 @@ pub enum ControllerKind {
     /// speed-floor stall protection. Designed for estimator
     /// delay; defaults to the vertical-fusion estimator.
     ElevatorAutopilot,
+    /// Autopilot with command slew 0.10 rad/s (activity-
+    /// suppression variant, preserved by name).
+    ElevatorAutopilotSlew010,
+    /// Autopilot with command slew 0.15 rad/s.
+    ElevatorAutopilotSlew015,
+    /// Autopilot (slew 0.10) plus energy-height-rate outer
+    /// loop term (`ap-energy-k`).
+    ElevatorEnergy,
     /// Elevator-allocated state-feedback law with
     /// elevator-specific tuned gains: the ideal-observation
     /// theoretical-ceiling baseline.
@@ -73,7 +81,10 @@ pub enum ControllerKind {
     /// Human-constrained CG law (tuned) plus an automatic
     /// elevator pitch-rate damper `delta_e = Kq * q`
     /// (`--tune damper-kq`, `--tune damper-hp-tau` for the
-    /// high-pass form). Home mask combined: CG by the pilot,
+    /// high-pass form, `--tune damper-backlash-deg` for the
+    /// linkage-play compensation, `--tune damper-flare-alt` /
+    /// `damper-flare-scale` for the altitude gain schedule).
+    /// Home mask combined: CG by the pilot,
     /// elevator by the damper.
     CgHumanDamper,
     /// No demand on any channel (the uncontrolled division).
@@ -93,6 +104,9 @@ impl ControllerKind {
             "elevator-only" => Some(Self::ElevatorOnly),
             "cg-plus-elevator" => Some(Self::Combined),
             "elevator-autopilot" => Some(Self::ElevatorAutopilot),
+            "elevator-autopilot-slew010" => Some(Self::ElevatorAutopilotSlew010),
+            "elevator-autopilot-slew015" => Some(Self::ElevatorAutopilotSlew015),
+            "elevator-energy" => Some(Self::ElevatorEnergy),
             "elevator-ideal-tuned" => Some(Self::ElevatorIdealTuned),
             "cg-human" => Some(Self::CgHuman),
             "cg-human-tuned" => Some(Self::CgHumanTuned),
@@ -111,6 +125,9 @@ impl ControllerKind {
             Self::ElevatorOnly => "elevator-only",
             Self::Combined => "cg-plus-elevator",
             Self::ElevatorAutopilot => "elevator-autopilot",
+            Self::ElevatorAutopilotSlew010 => "elevator-autopilot-slew010",
+            Self::ElevatorAutopilotSlew015 => "elevator-autopilot-slew015",
+            Self::ElevatorEnergy => "elevator-energy",
             Self::ElevatorIdealTuned => "elevator-ideal-tuned",
             Self::CgHuman => "cg-human",
             Self::CgHumanTuned => "cg-human-tuned",
@@ -128,9 +145,12 @@ impl ControllerKind {
             Self::StateFeedback(_) | Self::LegacyPi | Self::CgHuman | Self::CgHumanTuned => {
                 ActuatorMask::CG_ONLY
             }
-            Self::ElevatorOnly | Self::ElevatorAutopilot | Self::ElevatorIdealTuned => {
-                ActuatorMask::ELEVATOR_ONLY
-            }
+            Self::ElevatorOnly
+            | Self::ElevatorAutopilot
+            | Self::ElevatorAutopilotSlew010
+            | Self::ElevatorAutopilotSlew015
+            | Self::ElevatorEnergy
+            | Self::ElevatorIdealTuned => ActuatorMask::ELEVATOR_ONLY,
             Self::Combined | Self::CombinedSeparated | Self::CgHumanDamper => {
                 ActuatorMask::COMBINED
             }
@@ -145,7 +165,10 @@ impl ControllerKind {
     /// so their stage-2/3 numbers reproduce.
     const fn default_estimator(self) -> EstimatorKind {
         match self {
-            Self::ElevatorAutopilot => EstimatorKind::VerticalFusion,
+            Self::ElevatorAutopilot
+            | Self::ElevatorAutopilotSlew010
+            | Self::ElevatorAutopilotSlew015
+            | Self::ElevatorEnergy => EstimatorKind::VerticalFusion,
             _ => EstimatorKind::Legacy,
         }
     }
@@ -233,6 +256,10 @@ pub const TUNE_KEYS: &[&str] = &[
     "ap-ff-tau",
     "ap-flare-monotone",
     "ap-guard-threshold",
+    "ap-cmd-tau",
+    "ap-energy-k",
+    "ap-energy-sink",
+    "ap-flare-lead-s",
     "est-beta",
     "human-delay",
     "human-decision",
@@ -247,10 +274,25 @@ pub const TUNE_KEYS: &[&str] = &[
     "human-flare-trigger",
     "human-flare-floor",
     "human-alpha-guard-scale",
+    "human-command-tau",
+    "human-command-release-alt",
     "sep-kq",
     "sep-hp-tau",
+    "sep-slew-deg-s",
+    "sep-cmd-tau",
     "damper-kq",
     "damper-hp-tau",
+    "damper-backlash-deg",
+    "damper-flare-alt",
+    "damper-flare-scale",
+    "damper-cmd-deadband-deg",
+    "damper-cmd-quant-deg",
+    "damper-cmd-hold-s",
+    "damper-cmd-slew-deg-s",
+    "damper-exp-lambda",
+    "damper-exp-band-deg-s",
+    "damper-exp-robust",
+    "damper-exp-hold-s",
 ];
 
 /// Nominal aircraft knowledge for one scenario, assembled from
@@ -442,8 +484,20 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
             )
             .with_limits(info.limits),
         ),
-        ControllerKind::ElevatorAutopilot => {
+        ControllerKind::ElevatorAutopilot
+        | ControllerKind::ElevatorAutopilotSlew010
+        | ControllerKind::ElevatorAutopilotSlew015
+        | ControllerKind::ElevatorEnergy => {
             let mut params = AutopilotParams::default();
+            match spec.kind {
+                ControllerKind::ElevatorAutopilotSlew010 => params.command_slew_rad_s = 0.10,
+                ControllerKind::ElevatorAutopilotSlew015 => params.command_slew_rad_s = 0.15,
+                ControllerKind::ElevatorEnergy => {
+                    params.command_slew_rad_s = 0.10;
+                    params.energy_rate_gain_rad_per_mps = 0.02;
+                }
+                _ => {}
+            }
             for (key, value) in spec.tune {
                 params.apply_tune(key, *value);
             }
@@ -530,5 +584,23 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
             ))
         }
         ControllerKind::NoOp => Box::new(NoOpLaw),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ControllerKind;
+
+    #[test]
+    fn slew_and_energy_variants_round_trip_by_name() {
+        for name in [
+            "elevator-autopilot",
+            "elevator-autopilot-slew010",
+            "elevator-autopilot-slew015",
+            "elevator-energy",
+        ] {
+            let kind = ControllerKind::parse(name).expect(name);
+            assert_eq!(kind.name(), name);
+        }
     }
 }

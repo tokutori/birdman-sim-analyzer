@@ -9,6 +9,9 @@
 use std::error::Error;
 
 use crate::aircraft;
+use crate::analysis::elevator_activity::{
+    COMPOSITE_K_M_PER_DEG, HIGH_FREQUENCY_CUTOFF_HZ, elevator_activity, high_frequency_rms,
+};
 use crate::cli::Scenario;
 use crate::division::{ActuatorMask, Division};
 use crate::factory::{BuildSpec, ControllerKind, build_controller};
@@ -74,10 +77,15 @@ pub(crate) fn run_monte_carlo(
     let mut e_alpha_rms = Vec::new();
     let mut guard_missed = Vec::new();
     let mut stall_exceeded = Vec::new();
+    let mut elevator_travels = Vec::new();
+    let mut elevator_rate_rms = Vec::new();
+    let mut elevator_reversals = Vec::new();
+    let mut q_hf_rms = Vec::new();
+    let mut elevator_hf_rms = Vec::new();
     let mut non_finite_runs = 0_usize;
     let mut time_limit_runs = 0_usize;
     let mut rows = String::from(
-        "run,seed,distance_m,flight_time_s,contact_alpha_deg,max_alpha_deg,termination",
+        "run,seed,distance_m,flight_time_s,contact_alpha_deg,max_alpha_deg,termination,elevator_travel_deg,elevator_rate_rms_deg_s,elevator_max_abs_deg,elevator_sign_reversals,q_hf_rms_deg_s,elevator_hf_rms_deg",
     );
     for item in ERROR_ITEMS {
         rows.push_str(&format!(",z_{}", item.name));
@@ -120,6 +128,23 @@ pub(crate) fn run_monte_carlo(
             .iter()
             .map(|sample| sample.alpha_deg)
             .fold(f64::MIN, f64::max);
+        let activity = elevator_activity(
+            run.samples
+                .iter()
+                .map(|sample| (sample.t_s, sample.elevator_deg)),
+        );
+        let run_q_hf_rms = high_frequency_rms(
+            run.samples
+                .iter()
+                .map(|sample| (sample.t_s, sample.pitch_rate_deg_s)),
+            HIGH_FREQUENCY_CUTOFF_HZ,
+        );
+        let run_elevator_hf_rms = high_frequency_rms(
+            run.samples
+                .iter()
+                .map(|sample| (sample.t_s, sample.elevator_deg)),
+            HIGH_FREQUENCY_CUTOFF_HZ,
+        );
         // Only water-contact runs enter the distance/contact
         // statistics. A time-capped run is right-censored: its
         // distance so far is a lower bound, and its final alpha is
@@ -136,6 +161,11 @@ pub(crate) fn run_monte_carlo(
                 guard_missed.push(run.alpha_evaluation.guard_missed_s);
                 // Exceedance against this draw's own (varied)
                 // stall break, not the nominal one.
+                elevator_travels.push(activity.total_travel_deg);
+                elevator_rate_rms.push(activity.rate_rms_deg_s);
+                elevator_reversals.push(activity.sign_reversals as f64);
+                q_hf_rms.push(run_q_hf_rms);
+                elevator_hf_rms.push(run_elevator_hf_rms);
                 stall_exceeded.push(
                     max_alpha
                         > stall_break_deg + config.variations.stall_alpha_offset_rad.to_degrees(),
@@ -145,7 +175,7 @@ pub(crate) fn run_monte_carlo(
             McInclusion::NumericalFailure => non_finite_runs += 1,
         }
         rows.push_str(&format!(
-            "{},{},{:.2},{},{:.3},{:.3},{}",
+            "{},{},{:.2},{},{:.3},{:.3},{},{:.2},{:.3},{:.3},{},{:.4},{:.4}",
             run_index,
             seed,
             last.distance_m,
@@ -153,7 +183,13 @@ pub(crate) fn run_monte_carlo(
                 .map_or("".into(), |t| format!("{t:.2}")),
             last.alpha_deg,
             max_alpha,
-            run.termination.label()
+            run.termination.label(),
+            activity.total_travel_deg,
+            activity.rate_rms_deg_s,
+            activity.max_abs_deg,
+            activity.sign_reversals,
+            run_q_hf_rms,
+            run_elevator_hf_rms
         ));
         for z in zs {
             rows.push_str(&format!(",{z:.3}"));
@@ -236,6 +272,27 @@ pub(crate) fn run_monte_carlo(
         percentile(&e_alpha_rms, 1.0),
         guard_missed.iter().sum::<f64>() / guard_missed.len() as f64,
         percentile(&guard_missed, 1.0)
+    );
+    let mean_of = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+    println!(
+        "elevator activity: total travel mean {:.1} deg (p90 {:.1}), rate RMS mean {:.2} deg/s, sign reversals mean {:.0}",
+        mean_of(&elevator_travels),
+        percentile(&elevator_travels, 0.90),
+        mean_of(&elevator_rate_rms),
+        mean_of(&elevator_reversals)
+    );
+    println!(
+        "high-frequency RMS (> {HIGH_FREQUENCY_CUTOFF_HZ} Hz): pitch rate q mean {:.3} deg/s, elevator mean {:.3} deg",
+        mean_of(&q_hf_rms),
+        mean_of(&elevator_hf_rms)
+    );
+    let composite: Vec<String> = COMPOSITE_K_M_PER_DEG
+        .iter()
+        .map(|k| format!("k={k}: {:.1} m", mean - k * mean_of(&elevator_travels)))
+        .collect();
+    println!(
+        "composite mean distance - k*mean travel [{}]",
+        composite.join(", ")
     );
     if time_limit_runs > 0 {
         println!(

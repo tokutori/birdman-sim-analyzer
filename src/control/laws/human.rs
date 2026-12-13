@@ -60,6 +60,18 @@ pub struct HumanParams {
     pub flare_trigger_altitude_m: f64,
     /// Contact altitude (m) the synthetic altitude descends to.
     pub flare_contact_altitude_m: f64,
+    /// First-order lag (s) on the pilot-position command; 0
+    /// disables. A pilot who deliberately moves smoothly —
+    /// low-frequency weight shift only, not reacting to every
+    /// perception-quantization step — is modelled by a strong
+    /// lag here plus a low rate limit, leaving oscillatory
+    /// damping to the automatic elevator damper.
+    pub command_tau_s: f64,
+    /// Altitude (m) at/below which command smoothing is fully
+    /// released (tau -> 0 over the 1 m band above it), so the
+    /// flare pull is not delayed by cruise smoothing. 0 keeps
+    /// smoothing at all altitudes (previous behaviour).
+    pub command_release_altitude_m: f64,
 }
 
 impl Default for HumanParams {
@@ -75,6 +87,8 @@ impl Default for HumanParams {
             flare_time_ramp_s: 0.0,
             flare_trigger_altitude_m: 2.0,
             flare_contact_altitude_m: 1.32,
+            command_tau_s: 0.0,
+            command_release_altitude_m: 0.0,
         }
     }
 }
@@ -93,6 +107,8 @@ impl HumanParams {
             "human-flare-ramp" => self.flare_time_ramp_s = value,
             "human-flare-trigger" => self.flare_trigger_altitude_m = value,
             "human-flare-floor" => self.flare_contact_altitude_m = value,
+            "human-command-tau" => self.command_tau_s = value.max(0.0),
+            "human-command-release-alt" => self.command_release_altitude_m = value.max(0.0),
             _ => return false,
         }
         true
@@ -119,6 +135,8 @@ pub struct HumanCgController {
     since_decision_s: f64,
     /// Stepped pilot-position command state (m).
     commanded_position_m: Option<f64>,
+    /// Low-passed pilot-position command state (m).
+    smoothed_position_m: Option<f64>,
     /// Elapsed time (s) since the time-based flare triggered.
     flare_elapsed_s: Option<f64>,
 }
@@ -132,6 +150,7 @@ impl HumanCgController {
             perceived: None,
             since_decision_s: f64::INFINITY,
             commanded_position_m: None,
+            smoothed_position_m: None,
             flare_elapsed_s: None,
         }
     }
@@ -193,10 +212,45 @@ impl ControlLaw for HumanCgController {
             let max_step = self.params.position_rate_mps * dt_s;
             *position += (target - *position).clamp(-max_step, max_step);
         }
+        // Cruise-only smoothing: tau fades to zero through the
+        // 1 m band above the release altitude (smoothstep), so
+        // the flare pull executes at full human rate while
+        // cruise weight shift stays low-frequency only.
+        let tau_eff_s = if self.params.command_release_altitude_m > 0.0 {
+            let f =
+                ((input.altitude_m - self.params.command_release_altitude_m) / 1.0).clamp(0.0, 1.0);
+            self.params.command_tau_s * f * f * (3.0 - 2.0 * f)
+        } else {
+            self.params.command_tau_s
+        };
+        let output_position_m = if tau_eff_s > 0.0 {
+            let smoothed = self.smoothed_position_m.get_or_insert(*position);
+            let alpha = dt_s / (tau_eff_s + dt_s);
+            *smoothed += alpha * (*position - *smoothed);
+            *smoothed
+        } else {
+            self.smoothed_position_m = Some(*position);
+            *position
+        };
         ActuatorCommand {
-            pilot_position_m: Some(*position),
+            pilot_position_m: Some(output_position_m),
             elevator_rad: command.elevator_rad,
             rudder_rad: command.rudder_rad,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HumanParams;
+
+    #[test]
+    fn cruise_smoothing_release_tune_keys() {
+        let mut params = HumanParams::default();
+        assert!(params.apply_tune("human-command-tau", 0.5));
+        assert!(params.apply_tune("human-command-release-alt", 3.0));
+        assert_eq!(params.command_tau_s, 0.5);
+        assert_eq!(params.command_release_altitude_m, 3.0);
+        assert!(!params.apply_tune("human-command-unknown", 1.0));
     }
 }

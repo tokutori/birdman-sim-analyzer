@@ -466,3 +466,245 @@ Findings:
   the same interference nets positive because A's flare
   collapses (contact alpha 1.05 deg, 6.2 s below 2.5 m)
   while B Kq=0.2 keeps 2.28 deg and 9.6 s.
+
+### Elevator activity and high-frequency metrics (2026-12-13)
+
+Distance alone rewards laws that buy metres with constant
+fine surface motion. Every custom-exit run and Monte Carlo
+run now also records elevator activity, computed on the
+held surface incidence after the actuator model
+(`src/analysis/elevator_activity.rs`):
+
+- total travel `sum |delta[i+1] - delta[i]|` (deg);
+- surface-rate RMS (deg/s), max |delta| (deg), and sign
+  reversals of the surface increment;
+- high-frequency RMS of pitch rate q and of elevator
+  incidence above 0.5 Hz (one-pole high-pass; the phugoid
+  band near 0.1 Hz is attenuated, chattering and
+  noise-following pass). The requirement is that the
+  control itself does not excite high-frequency oscillation
+  while it damps the low-frequency band;
+- composite `distance - k * total_travel` for
+  k = 0.01 / 0.05 / 0.1 / 0.5 m/deg, as a sensitivity.
+
+Custom exit, ideal / stage2 single runs (travel in deg,
+q/elevator HF RMS in deg/s / deg):
+
+| config | ideal dist / travel / qHF / elHF | stage2 dist / travel / qHF / elHF |
+|---|---|---|
+| hands-off | 294.2 / 0.0 / 0.195 / 0.000 | 294.2 / 0.0 / 0.195 / 0.000 |
+| human only | 296.7 / 0.0 / 0.634 / 0.000 | 248.9 / 0.0 / 0.551 / 0.000 |
+| damper B Kq=0.2 (old) | 285.3 / 6.6 / 0.353 / 0.070 | 277.8 / 1.0 / 0.517 / 0.031 |
+| damper, step comp (pre-fix, archived) | 292.1 / 567.3 / 0.282 / 0.198 | 254.1 / 6.1 / 0.365 / 0.069 |
+| damper, smooth comp + flare scale (fixed) | 282.3 / 8.1 / 0.367 / 0.089 | 276.1 / 2.5 / 0.427 / 0.062 |
+| fixed + command slew 2 deg/s | 283.1 / 7.9 / 0.397 / 0.079 | 294.8 / 1.9 / 0.452 / 0.040 |
+| smooth human tau0.5 + fixed | 271.1 / 7.6 / 0.338 / 0.094 | 275.9 / 3.2 / 0.452 / 0.061 |
+| combined-separated | 365.7 / 9.3 / 0.150 / 0.100 | 313.2 / 51.4 / 1.097 / 0.402 |
+| elevator-autopilot | 348.2 / 9.2 / 0.291 / 0.102 | 345.8 / 68.7 / 0.644 / 0.404 |
+
+The pre-fix step compensation is the cautionary case: in
+ideal observation it travelled 567 deg with 1070 sign
+reversals (rate RMS 28.7 deg/s) — PWM-like dithering across
+the linkage play — for 292.1 m. The smooth compensation
+cut travel to 8.1 deg and elevator HF RMS from 0.198 to
+0.089 deg. Note the stage2 single-seed ordering of laws
+inverts against Monte Carlo means; single runs are not
+used for selection below.
+
+Monte Carlo 60 (stage-3 draws, training seeds; mean travel
+and HF RMS over runs):
+
+| config | mean / p10 [m] | stall | travel mean [deg] | qHF / elHF |
+|---|---|---|---|---|
+| human only | 239.7 / 115.8 | 5/60 | 0.3 | 0.870 / 0.024 |
+| damper B Kq=0.2 (old) | 246.3 / 120.3 | 2/60 | 3.4 | 0.766 / 0.062 |
+| fixed damper | 254.1 / 132.4 | 5/60 | 9.2 | 0.689 / 0.119 |
+| fixed + slew 2 deg/s | 252.1 / 131.9 | 3/60 | 7.2 | 0.733 / 0.110 |
+| fixed + slew 1.5 deg/s | 254.8 / 128.1 | 6/60 | 6.6 | 0.765 / 0.104 |
+| fixed + slew 2, comp 0.25 deg | 253.4 / 126.8 | 6/60 | 4.7 | 0.765 / 0.081 |
+| fixed + hold 0.1 s + slew 2 | 253.6 / 132.2 | 4/60 | 7.1 | 0.745 / 0.110 |
+| smooth human + fixed | 247.5 / 120.2 | 3/60 | 7.5 | 0.579 / 0.104 |
+| combined-separated | 267.1 / 148.3 | 2/60 | 73.6 | 1.432 / 0.586 |
+| elevator-autopilot | 307.8 / 175.1 | 4/60 | 167.7 | 1.749 / 0.792 |
+
+Command shaping variants (`--tune damper-cmd-*`, all
+default off so established numbers are unchanged):
+deadband and quantization *increased* travel and reversals
+(step on/off at the threshold), minimum hold alone helped
+single runs but raised ideal travel, and the slew limit
+was the only shaping that reduced travel, rate RMS and
+elevator HF RMS together. Validation seeds confirm the
+ordering (fixed 253.5 / p10 170.2, slew 2: 257.6 / 171.8,
+slew 2 + comp 0.25: 255.5 / 172.5, travel 4.7 deg); test
+seeds: fixed 276.8 / 163.3, slew 2: 276.0 / 163.9,
+slew 2 + comp 0.25: 272.2 / 162.8 with stall 4/60 and
+travel 4.7 deg. The slew-limited damper is therefore
+Pareto-equal in distance and strictly quieter; it remains
+a tune variant until adopted as default.
+
+Exponential-envelope (tolerance tube) mode
+(`--tune damper-exp-lambda`, `--tune damper-exp-band-deg-s`):
+the reference pitch rate is captured at each peak and
+decays as `dq_ref/dt = -lambda q_ref`; the damper
+intervenes only outside the tube, with command
+`Kq * (q - q_ref)` beyond the band, so onset is continuous
+and convergence toward the envelope is monotone without
+overshoot. In single runs the best form (lambda 0.3,
+Kq 0.5, band 0.2 deg/s) reached 287.5 m ideal at 5.5 deg
+travel, but Monte Carlo collapsed (mean 160.0 m, stall
+16/60; milder lambda 0.05-0.1 forms 200-201 m): peak
+capture is fragile under gust/sensor variation, and
+half-cycle-only intervention does not hold the phugoid
+band under stage-3 draws. The mode is preserved as a
+selectable variant, not adopted. All variants above remain
+selectable by name/tune; none was deleted.
+
+### Activity suppression follow-up (2026-12-13)
+
+New tune axes, all default-off so established numbers are
+unchanged: `ap-cmd-tau` (autopilot elevator-command low-pass),
+`sep-slew-deg-s` / `sep-cmd-tau` (combined-separated command
+shaping), `damper-exp-robust` / `damper-exp-hold-s` (robust
+envelope peak capture). Monte Carlo 60, training seeds:
+
+| config | mean / p10 [m] | stall | travel [deg] | qHF / elHF |
+|---|---|---|---|---|
+| autopilot base (slew 0.6 rad/s) | 307.8 / 175.1 | 4/60 | 167.7 | 1.749 / 0.792 |
+| autopilot slew 0.15 rad/s | 313.7 / 182.2 | 4/60 | 56.8 | 0.932 / 0.364 |
+| autopilot slew 0.1 rad/s | 311.5 / 174.1 | 3/60 | 37.8 | 0.882 / 0.319 |
+| autopilot slew 0.05 rad/s | 295.2 / 153.1 | 0/60 | 23.5 | 0.847 / 0.277 |
+| combined base | 267.1 / 148.3 | 2/60 | 73.6 | 1.432 / 0.586 |
+| combined kq 0.45, hp-tau 0.5 | 256.3 / 140.9 | 3/60 | 49.0 | 1.759 / 0.425 |
+| damper slew 2 (reference) | 252.1 / 131.9 | 3/60 | 7.2 | 0.733 / 0.110 |
+| damper slew 2, flare-scale 0.5 | 255.6 / 131.7 | 5/60 | 7.5 | 0.736 / 0.112 |
+| exp-envelope robust hold 0.05 | 206.3 / 108.3 | 13/60 | 14.9 | 0.879 / 0.185 |
+
+The autopilot's 0.6 rad/s command slew was effectively no
+limit; 0.1-0.15 rad/s is Pareto-better (mean and p10 held or
+improved, travel cut by 66-77%, HF roughly halved). Validation
+/ test seeds at slew 0.1: 319.7 / p10 212.9, travel 37.1 and
+347.9 / 218.0, travel 41.8. Command low-pass on top of slew
+did not help (travel and qHF rose). For combined-separated,
+command slew/low-pass add phase lag to a channel whose value
+is phase: stage2 distance fell 313.2 -> 284.6 m at slew
+2 deg/s and qHF doubled; only gain/hp retune (kq 0.45,
+hp-tau 0.5) cut travel (73.6 -> 49.0) at a mean cost of
+about 11 m, validation 258.3 / 177.1, test 287.8 / 176.8.
+
+Exponential envelope: robust capture (sustained exceedance
+beyond band + 20% for hold time before recapture) improved
+Monte Carlo mean 160.0 -> 206.3 m but stall exceedance
+stayed 13/60 and ideal-observation travel rose sharply.
+The collapse is structural: intervention begins only after
+decay already lags the envelope, so under gust draws the
+damper is absent during the excursion growth that sets up
+the stall, and delayed recapture then commands late and
+large. Not adopted; preserved as a selectable variant.
+
+Damper sweep around slew 2: flare-scale 0.5 gave the best
+training mean (255.6) at equal travel; validation
+259.6 / 172.8, test 276.9 / 164.0, comparable to slew 2
+alone (257.6 / 171.8, 276.0 / 163.9) with stall 3-5/60.
+No Pareto improvement beyond noise; defaults unchanged.
+
+### Slew variants, cruise-only human smoothing, energy outer loop (2026-12-13)
+
+`elevator-autopilot-slew010` / `-slew015` are now named
+variants (command slew 0.10 / 0.15 rad/s; base 0.6).
+Custom-exit single runs (dist / travel / qHF / elHF):
+stage1 slew010 351.0 / 4.7 / 0.231 / 0.070, slew015
+351.0 / 5.0 / 0.245 / 0.073 (base 351.0 / 6.5);
+stage2 347.6 / 17.2 / 0.403 / 0.159 and
+347.7 / 27.7 / 0.440 / 0.186 (base 345.8 / 68.7);
+stage3 317.0 / 23.5 and 316.7 / 31.8 (base 316.3 / 51.5).
+Ryukai exit (7.6 m/s, 11.9 m): ideal 461.4 m for all;
+stage2 base 455.2 / 68.3, slew010 459.0 / 16.4,
+slew015 458.2 / 30.6. Monte Carlo 60 mean / p10 / stall /
+travel / qHF / elHF — training: slew010 311.5 / 174.1 /
+3 / 37.8 / 0.882 / 0.319, slew015 313.7 / 182.2 / 4 /
+56.8 / 0.932 / 0.364; validation: 319.7 / 212.9 / 6 /
+37.1 and 320.5 / 215.8 / 5 / 57.2; test: 347.9 / 218.0 /
+7 / 41.8 and 348.1 / 217.6 / 8 / 58.9. Slew015 holds the
+best mean/p10, slew010 the least activity; both dominate
+the base on activity and HF at equal-or-better distance.
+
+Cruise-only human smoothing (`human-command-tau` with
+`human-command-release-alt`): the command lag fades to
+zero through the 1 m band above the release altitude, so
+the flare pull is not delayed. With the slew-2 damper,
+training MC: tau 0.3 / release 3.0 m gives 252.0 /
+p10 130.3 / stall 2 / travel 6.4 / qHF 0.674 / elHF
+0.100 against 252.1 / 131.9 / 3 / 7.2 / 0.733 / 0.110
+unsmoothed; validation 253.2 / 177.5 / 4 / 6.2. Stronger
+smoothing trades tail for quiet (tau 0.5: 252.3 / 128.8 /
+4 / 6.0; tau 1.0: 253.1 / 118.6 / 8 / 5.3). Cruise-only
+release removes the earlier all-altitude smoothing loss
+(247.5 mean) while keeping the HF reduction.
+
+Energy-height outer loop (`elevator-energy`, slew 0.10
+plus `ap-energy-k` on filtered He-rate error,
+He = h + V^2/(2g)): single runs improve slightly with k
+(ideal 348.2 -> 349.4 m at k 0.08, stage2 qHF
+0.403 -> 0.368 at k 0.04), but Monte Carlo does not beat
+slew010: k 0.04 training 312.2 / 172.9 / 2 / travel 45.5,
+validation 320.8 / 210.4 / 7 / 44.9, test 344.1 / 216.7 /
+8 / 49.0 — mean held, p10 and activity worse. Preserved
+as a selectable variant, not adopted over slew010/015.
+
+### Worst-case classification and flare redundancy (2026-12-13)
+
+Monte Carlo worst cases (training, slew010/slew015) classify
+as: (1) launch-gust excursion (run 45: 28.5 m at slew010,
+rescued to 130 m at slew015 — command bandwidth, not flare);
+(2) compound sensor/drag draws (run 49: altitude bias
++1.69 sigma, command delay +2.48 sigma, profile drag
++1.91 sigma, 123 m); (3) CG-offset / pitot-bias / wind
+draws (runs 22, 9, 29, 40, 0 at 139-174 m). Worst-12 mean
+z-scores differ most in accel bias (-0.72), stall-alpha
+draw (+0.80), wind initial error (+0.38) and CG offset
+(+0.34); altitude bias alone is not the dominant tail
+driver. Stall-break exceedances (3/60 slew010, 4/60
+slew015) occur mostly in long flights (280-402 m), not in
+the distance tail.
+
+Countermeasures on slew010 (training MC60 mean / p10 /
+stall / travel / qHF / elHF; base 311.5 / 174.1 / 3 /
+37.8 / 0.882 / 0.319): flare start 3.5 m gives
+317.5 / 181.0 / 4 / 39.8 / 0.863 / 0.315, plus speed floor
+8.6 m/s gives 317.9 / 181.0 / 2 / 41.0 / 0.882 / 0.321;
+flare start 4.0 m 319.1 / 179.6 / 5; speed floor alone is
+inert (311.6 / 174.6); flare speed 7.4 m/s trades distance
+for stall (309.8 / 173.9 / 1); guard threshold 0.10 rad
+reaches stall 0 at 303.6 / 168.3. New sink-anticipatory
+flare lead (`ap-flare-lead-s`, default 0: schedule reads
+`h - max(0, sink-0.2)*lead`) at lead 1 s gives
+312.0 / 180.9 / 3 but travel 43.5 and qHF 1.002; lead
+2-3 s gains mean (319.5-320.2) with stall 5-6, travel
+50.7-56.1 and qHF 1.145-1.266 — the sink channel's noise
+reaches the schedule. Lead is preserved as a tune variant,
+not adopted: it buys tail with activity and HF, against
+the activity objective.
+
+Seed separation for flare35+vfloor86: validation
+320.4 / 215.1 / 7 / 38.7 against base 319.7 / 212.9 / 6 /
+37.1; test 348.9 / 217.9 / 9 / 42.0 against base
+347.9 / 218.0 / 7 / 41.8. The training p10 gain does not
+replicate and stall worsens; not adopted as default,
+preserved as a tune recipe. Adding flare speed 7.4
+restores stall (training 1, validation 5, test 7) at
+316.1 / 174.3, 317.2 / 211.8, 346.9 / 217.9 — the
+stall-leaning alternative. Slew015+flare35+vfloor86 has
+the best test mean (355.1) but stall 11/60 and travel
+59.9; rejected on stall/activity.
+
+Cruise-only human smoothing grid (slew-2 damper, training):
+tau 0.2-0.45 x release 2.5-3.5 m all sit at mean
+251.9-255.0, p10 128.3-130.8, travel 5.9-6.6,
+qHF 0.661-0.698 against unsmoothed 252.1 / 131.9 / 7.2 /
+0.733. Tau 0.3 / release 3.0 (252.0 / 130.3 / stall 2 /
+6.4 / 0.674 / 0.100) on validation 253.2 / 177.5 / 4 /
+6.2 / 0.720 and test 274.7 / 164.3 / 6 / 6.4 / 0.688
+against unsmoothed 257.6 / 171.8 / 6 / 6.9 / 0.773 and
+276.0 / 163.9 / 6 / 7.0 / 0.741: p10 held or improved,
+activity and HF down, mean -1 to -4 m. This is the
+quiet-leaning human configuration; defaults unchanged.

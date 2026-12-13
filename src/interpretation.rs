@@ -15,6 +15,9 @@
 use std::error::Error;
 use std::path::Path;
 
+use crate::analysis::elevator_activity::{
+    COMPOSITE_K_M_PER_DEG, HIGH_FREQUENCY_CUTOFF_HZ, elevator_activity, high_frequency_rms,
+};
 use crate::analysis::metrics::compute_metrics;
 use crate::division::ActuatorMask;
 use crate::experiments::sim_points;
@@ -188,6 +191,43 @@ pub(crate) fn print_custom_exit_summary(
     println!(
         "contact state: airspeed {:.2} m/s, alpha {:.2} deg, drag {:.1} N",
         last.airspeed_mps, last.alpha_deg, last.drag_n
+    );
+    // Elevator activity: surface motion priced against the
+    // distance, so fine chattering cannot hide behind metres.
+    let activity = elevator_activity(
+        samples
+            .iter()
+            .map(|sample| (sample.t_s, sample.elevator_deg)),
+    );
+    let composite: Vec<String> = COMPOSITE_K_M_PER_DEG
+        .iter()
+        .map(|k| format!("k={k}: {:.1} m", activity.composite_m(last.distance_m, *k)))
+        .collect();
+    println!(
+        "elevator activity: total travel {:.1} deg, rate RMS {:.2} deg/s, max |delta| {:.2} deg, sign reversals {}; composite distance - k*travel [{}]",
+        activity.total_travel_deg,
+        activity.rate_rms_deg_s,
+        activity.max_abs_deg,
+        activity.sign_reversals,
+        composite.join(", ")
+    );
+    // High-frequency content (above the phugoid band) of the
+    // pitch rate and of the surface: the control must not
+    // excite oscillation it then has to damp.
+    let q_hf_rms = high_frequency_rms(
+        samples
+            .iter()
+            .map(|sample| (sample.t_s, sample.pitch_rate_deg_s)),
+        HIGH_FREQUENCY_CUTOFF_HZ,
+    );
+    let elevator_hf_rms = high_frequency_rms(
+        samples
+            .iter()
+            .map(|sample| (sample.t_s, sample.elevator_deg)),
+        HIGH_FREQUENCY_CUTOFF_HZ,
+    );
+    println!(
+        "high-frequency RMS (> {HIGH_FREQUENCY_CUTOFF_HZ} Hz): pitch rate q {q_hf_rms:.3} deg/s, elevator {elevator_hf_rms:.3} deg"
     );
     let alpha_eval = run.alpha_evaluation;
     println!(

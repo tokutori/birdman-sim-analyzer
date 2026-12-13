@@ -34,6 +34,10 @@ pub struct SeparatedParams {
     /// High-pass corner time constant (s): pitch-rate content
     /// slower than this belongs to the CG channel.
     pub high_pass_tau_s: f64,
+    /// Command slew limit (rad/s); 0 unlimited (default).
+    pub cmd_slew_rad_s: f64,
+    /// Command low-pass tau (s); 0 disables (default).
+    pub cmd_tau_s: f64,
 }
 
 impl Default for SeparatedParams {
@@ -41,6 +45,8 @@ impl Default for SeparatedParams {
         Self {
             damper_gain_rad_per_rad_s: 0.6,
             high_pass_tau_s: 1.0,
+            cmd_slew_rad_s: 0.0,
+            cmd_tau_s: 0.0,
         }
     }
 }
@@ -51,6 +57,8 @@ impl SeparatedParams {
         match key {
             "sep-kq" => self.damper_gain_rad_per_rad_s = value,
             "sep-hp-tau" => self.high_pass_tau_s = value,
+            "sep-slew-deg-s" => self.cmd_slew_rad_s = value.clamp(0.0, 90.0).to_radians(),
+            "sep-cmd-tau" => self.cmd_tau_s = value.clamp(0.0, 2.0),
             _ => return false,
         }
         true
@@ -64,6 +72,8 @@ pub struct CombinedSeparatedController {
     params: SeparatedParams,
     /// Low-passed pitch rate: the slow component the CG owns.
     slow_pitch_rate_rad_s: f64,
+    issued_rad: f64,
+    lp_rad: Option<f64>,
 }
 
 impl CombinedSeparatedController {
@@ -72,6 +82,8 @@ impl CombinedSeparatedController {
             cg_law,
             params,
             slow_pitch_rate_rad_s: 0.0,
+            issued_rad: 0.0,
+            lp_rad: None,
         }
     }
 }
@@ -90,9 +102,22 @@ impl ControlLaw for CombinedSeparatedController {
             alpha_proxy_rad(input),
             ALPHA_GUARD_RAD,
         ));
+        let mut elevator_rad = elevator_rad.clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD);
+        if self.params.cmd_tau_s > 0.0 {
+            let state = self.lp_rad.get_or_insert(elevator_rad);
+            let a = dt_s / (self.params.cmd_tau_s + dt_s);
+            *state += a * (elevator_rad - *state);
+            elevator_rad = *state;
+        }
+        if self.params.cmd_slew_rad_s > 0.0 {
+            let max_step = self.params.cmd_slew_rad_s * dt_s;
+            elevator_rad =
+                self.issued_rad + (elevator_rad - self.issued_rad).clamp(-max_step, max_step);
+        }
+        self.issued_rad = elevator_rad;
         ActuatorCommand {
             pilot_position_m: cg_command.pilot_position_m,
-            elevator_rad: Some(elevator_rad.clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD)),
+            elevator_rad: Some(elevator_rad),
             rudder_rad: cg_command.rudder_rad,
         }
     }
