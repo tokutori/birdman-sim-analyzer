@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Distance-axis flight graphs: all state-feedback revisions,
+"""Superseded by tools/plot/compare.py for general comparisons;
+kept for the fixed revision/damper figure set below.
+
+Distance-axis flight graphs: all state-feedback revisions,
 the latest revision alone, and the human-CG + elevator damper
 comparison.
 

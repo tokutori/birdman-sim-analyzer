@@ -87,6 +87,9 @@ README の数値は上表のみとし、更新時は physics rev と
 - `src/analysis/` — 実測ログ比較、評価指標、グラフ生成。
 - `src/factory.rs` — 制御則の組み立て。`src/main.rs` — CLI。
 - `scripts/` — 実測データ取得。`results/` — 生成した比較結果。
+- `tools/plot/` — グラフ生成。共通部品 `common.py` と用途別
+  エントリ `compare.py`（距離軸10段パネル標準形）、
+  `activity.py`（距離とエレベータ移動量の散布図）からなる。
 
 ## クイックスタート
 
@@ -108,7 +111,18 @@ cargo run --release -- --custom-exit --exit-speed 8.0 \
 cargo run --release -- --linearize      # 線形化・安定微係数・固有値
 cargo run --release -- --derivative-sensitivity  # 微係数同定感度（フゴイド周期）
 cargo test                              # スモーク試験
+python3 tools/plot/compare.py --title "題名" --output out.png \
+  ラベル=results/sim-auto-trim.csv ラベル2=results/sim-hands-off-trim.csv
+python3 tools/plot/activity.py summary.csv --output out.png
 ```
+
+グラフの標準形は距離軸10段パネル（高度、対気速度、
+ピッチレート、抗力内訳、迎角、エネルギー高度、
+力学的エネルギー内訳、沈下率、パイロット重心位置、
+エレベータ舵角）である。内訳は積み上げではなく重ね描きとし、
+実線が合計、破線と点線が内訳である。生成のたびに新しい
+出力ファイル名を使う。同名上書きはキャッシュされた旧画像が
+表示される原因になる。
 
 CLI は直交する3軸で指定する。
 

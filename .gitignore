@@ -3,3 +3,4 @@
 # The fetch script clones TORICA's repositories into a cache OUTSIDE this tree.
 /data/
 *.local.csv
+__pycache__/
