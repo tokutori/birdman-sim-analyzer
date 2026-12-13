@@ -57,6 +57,8 @@ pub(crate) fn fly_ideal(
         target_speed_mps,
         fixed_pilot_position_m,
         conditions: RealWorldConfig::ideal(),
+        record_samples: true,
+        stop_distance_m: None,
     })
 }
 
@@ -515,6 +517,9 @@ pub(crate) fn run_custom_exit(args: CustomExitArgs) -> Result<(), Box<dyn Error>
         seed_set,
         tune,
         estimator_kind,
+        mc_sigma_scale,
+        mc_exit_speed_sigma_mps,
+        mc_exit_pitch_sigma_deg,
     } = args;
     let out_dir = &out_dir;
     // --estimator selects the controller's estimator only; it does
@@ -563,6 +568,9 @@ pub(crate) fn run_custom_exit(args: CustomExitArgs) -> Result<(), Box<dyn Error>
             seed_set,
             out_dir,
             &tune,
+            mc_sigma_scale,
+            mc_exit_speed_sigma_mps,
+            mc_exit_pitch_sigma_deg,
         );
     }
     if error_sensitivity {
@@ -604,6 +612,8 @@ pub(crate) fn run_custom_exit(args: CustomExitArgs) -> Result<(), Box<dyn Error>
         target_speed_mps: target,
         fixed_pilot_position_m: None,
         conditions: scenario.conditions.unwrap_or_else(RealWorldConfig::ideal),
+        record_samples: true,
+        stop_distance_m: None,
     })?;
     std::fs::create_dir_all(out_dir)?;
     let csv_path = out_dir.join(if hands_off {

@@ -27,7 +27,7 @@ use crate::sim::environment::Rng;
 /// is the ideal observation: true values pass through unchanged.
 /// Bias fields hold the actual bias of one run; the Monte Carlo
 /// draw randomizes them.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct ObservationParams {
     /// Gyro bias (rad/s). 0.002 rad/s is about 0.11 deg/s.
     pub gyro_bias_rad_s: f64,
@@ -45,6 +45,10 @@ pub struct ObservationParams {
     pub airspeed_noise_mps: f64,
     /// Pitot response lag time constant (s).
     pub airspeed_lag_tau_s: f64,
+    /// Pitot scale factor (stress axis
+    /// `--stress pitot-scale=`); 1.0 nominal, 0.9 / 1.1 price
+    /// a +/-10% calibration error on every reading.
+    pub airspeed_scale: f64,
     /// Rangefinder altitude bias (m).
     pub altitude_bias_m: f64,
     /// Altitude noise, 1 sigma (m); doubled below 2.5 m CG
@@ -80,6 +84,34 @@ pub struct ObservationParams {
     pub accel_noise_mps2: f64,
 }
 
+impl Default for ObservationParams {
+    /// Ideal observation: every error zero, pitot scale 1.
+    fn default() -> Self {
+        Self {
+            gyro_bias_rad_s: 0.0,
+            gyro_noise_rad_s: 0.0,
+            theta_bias_rad: 0.0,
+            theta_noise_rad: 0.0,
+            airspeed_bias_mps: 0.0,
+            airspeed_noise_mps: 0.0,
+            airspeed_lag_tau_s: 0.0,
+            airspeed_scale: 1.0,
+            altitude_bias_m: 0.0,
+            altitude_noise_m: 0.0,
+            altitude_spike_prob: 0.0,
+            altitude_spike_m: 0.0,
+            altitude_dropout_prob: 0.0,
+            slant_error: false,
+            gnss_delay_s: 0.0,
+            wind_lag_tau_s: 0.0,
+            wind_noise_mps: 0.0,
+            wind_initial_error_mps: 0.0,
+            accel_bias_mps2: 0.0,
+            accel_noise_mps2: 0.0,
+        }
+    }
+}
+
 impl ObservationParams {
     /// Representative real-sensor values (deterministic stage-2 run;
     /// the Monte Carlo draw randomizes the biases around these).
@@ -91,6 +123,7 @@ impl ObservationParams {
         airspeed_bias_mps: 0.15,
         airspeed_noise_mps: 0.08,
         airspeed_lag_tau_s: 0.25,
+        airspeed_scale: 1.0,
         altitude_bias_m: 0.05,
         altitude_noise_m: 0.03,
         altitude_spike_prob: 0.005,
@@ -119,6 +152,7 @@ impl PartialEq for ObservationParams {
             && self.airspeed_bias_mps == other.airspeed_bias_mps
             && self.airspeed_noise_mps == other.airspeed_noise_mps
             && self.airspeed_lag_tau_s == other.airspeed_lag_tau_s
+            && self.airspeed_scale == other.airspeed_scale
             && self.altitude_bias_m == other.altitude_bias_m
             && self.altitude_noise_m == other.altitude_noise_m
             && self.altitude_spike_prob == other.altitude_spike_prob
@@ -329,7 +363,9 @@ impl ObservationModel {
         } else {
             *lagged = truth.airspeed_mps;
         }
-        let airspeed = *lagged + p.airspeed_bias_mps + p.airspeed_noise_mps * rng.gaussian();
+        let airspeed = *lagged * p.airspeed_scale
+            + p.airspeed_bias_mps
+            + p.airspeed_noise_mps * rng.gaussian();
 
         // Rangefinder at its underside point: slant range
         // along the body down axis (or the vertical drop for

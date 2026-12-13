@@ -19,6 +19,7 @@ mod interpretation;
 mod monte_carlo;
 mod report;
 mod sim;
+mod survival;
 
 use std::error::Error;
 use std::process::ExitCode;
@@ -54,5 +55,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         Mode::Comparison(args) => experiments::run_comparison(args),
         Mode::LogFile(args) => experiments::run_second_test(args),
         Mode::CustomExit(args) => experiments::run_custom_exit(*args),
+        Mode::Survival250(args) => survival::run_survival250(
+            args.runs,
+            args.set,
+            args.seed_set,
+            &args.axes,
+            &args.out_dir,
+        ),
     }
 }

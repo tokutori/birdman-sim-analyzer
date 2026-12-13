@@ -14,6 +14,7 @@ use crate::control::estimator::EstimatorKind;
 use crate::division::{ActuatorMask, ObservationPlan};
 use crate::factory::{ControllerKind, ControllerOptions, TUNE_KEYS};
 use crate::sim::realworld::{RealWorldConfig, RwChannel, SeedSet};
+use crate::survival::SurvivalSet;
 
 /// One scenario selection from the command line: plant
 /// conditions, the division's observation spec, and the
@@ -126,6 +127,21 @@ pub(crate) enum Mode {
     /// `--custom-exit`: one flight (or Monte Carlo / error
     /// sensitivity) from a specified exit state.
     CustomExit(Box<CustomExitArgs>),
+    /// `--survival250`: the "250 m no matter what" division
+    /// matrix (see `crate::survival`).
+    Survival250(SurvivalArgs),
+}
+
+/// Arguments of the `--survival250` mode.
+pub(crate) struct SurvivalArgs {
+    pub(crate) out_dir: PathBuf,
+    pub(crate) runs: usize,
+    pub(crate) set: SurvivalSet,
+    pub(crate) seed_set: SeedSet,
+    /// `--survival-axes a,b,c`: restrict the matrix to these
+    /// fault axes (improvement-loop iteration on the axes a
+    /// change targets). Empty = all axes.
+    pub(crate) axes: Vec<String>,
 }
 
 /// Arguments of the default comparison mode.
@@ -170,7 +186,33 @@ pub(crate) struct CustomExitArgs {
     pub(crate) seed_set: SeedSet,
     pub(crate) tune: Vec<(String, f64)>,
     pub(crate) estimator_kind: Option<EstimatorKind>,
+    /// Monte Carlo stress axes (`--stress`): error-model
+    /// widening and exit-state randomization sigmas. Neutral
+    /// defaults (1.0 / 0 / 0) reproduce the established MC.
+    pub(crate) mc_sigma_scale: f64,
+    pub(crate) mc_exit_speed_sigma_mps: f64,
+    pub(crate) mc_exit_pitch_sigma_deg: f64,
 }
+
+/// Stress-axis keys for `--stress key=value`: deterministic
+/// plant / actuator / sensor degradation applied on top of
+/// the Monte Carlo error draws (and to single runs), plus
+/// the MC-level widening keys. Every default is neutral, so
+/// representative numbers are unchanged without `--stress`.
+pub(crate) const STRESS_KEYS: &[&str] = &[
+    "tail-effectiveness",
+    "pitch-inertia-scale",
+    "cg-offset-m",
+    "servo-tau-s",
+    "command-delay-ms",
+    "elevator-limit-deg",
+    "pitot-scale",
+    "altitude-dropout-prob",
+    "airspeed-lag-tau-s",
+    "sigma-scale",
+    "exit-speed-sigma",
+    "exit-pitch-sigma-deg",
+];
 
 /// Parses one finite numeric option value, erroring on a missing
 /// or unparsable value instead of silently falling back to a
@@ -250,6 +292,14 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
     let mut seed_set: Option<SeedSet> = None;
     let mut tune: Vec<(String, f64)> = Vec::new();
     let mut estimator_kind: Option<EstimatorKind> = None;
+    let mut mc_sigma_scale = 1.0_f64;
+    let mut mc_exit_speed_sigma_mps = 0.0_f64;
+    let mut mc_exit_pitch_sigma_deg = 0.0_f64;
+    let mut stress_used = false;
+    let mut survival250 = false;
+    let mut survival_runs: usize = 10;
+    let mut survival_set = SurvivalSet::Baseline;
+    let mut survival_axes: Vec<String> = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -294,7 +344,7 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
                 let value = iter.next().ok_or("--controller needs a value")?;
                 controller_explicit = true;
                 controller_kind = ControllerKind::parse(value).ok_or_else(|| {
-                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, cg-plus-elevator, elevator-autopilot, elevator-autopilot-slew010, elevator-autopilot-slew015, elevator-energy, elevator-autopilot-exp06, elevator-autopilot-exp06-flare075, elevator-autopilot-exp06-g0110, elevator-ideal-tuned, cg-human, cg-human-tuned, combined-separated, or cg-human-damper)")
+                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, cg-plus-elevator, elevator-autopilot, elevator-autopilot-slew010, elevator-autopilot-slew015, elevator-energy, elevator-autopilot-exp06, elevator-autopilot-exp06-flare075, elevator-autopilot-exp06-g0110, elevator-autopilot-dob, elevator-ideal-tuned, cg-human, cg-human-tuned, combined-separated, or cg-human-damper)")
                 })?;
             }
             "--division" => {
@@ -364,6 +414,137 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
                 }
                 tune.push((key.to_string(), parsed));
             }
+            "--stress" => {
+                let value = iter.next().ok_or("--stress needs key=value")?;
+                let (key, raw) = value.split_once('=').ok_or("--stress needs key=value")?;
+                if !STRESS_KEYS.contains(&key) {
+                    return Err(format!(
+                        "unknown stress key: {key} (one of {})",
+                        STRESS_KEYS.join(", ")
+                    )
+                    .into());
+                }
+                let parsed: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("--stress {key} needs a numeric value, got: {raw}"))?;
+                if !parsed.is_finite() {
+                    return Err(format!("--stress {key} needs a finite value").into());
+                }
+                stress_used = true;
+                // MC-level keys do not touch the plant config.
+                match key {
+                    "sigma-scale" => {
+                        if parsed <= 0.0 {
+                            return Err("--stress sigma-scale must be positive".into());
+                        }
+                        mc_sigma_scale = parsed;
+                        continue;
+                    }
+                    "exit-speed-sigma" => {
+                        if parsed < 0.0 {
+                            return Err("--stress exit-speed-sigma must be non-negative".into());
+                        }
+                        mc_exit_speed_sigma_mps = parsed;
+                        continue;
+                    }
+                    "exit-pitch-sigma-deg" => {
+                        if parsed < 0.0 {
+                            return Err("--stress exit-pitch-sigma-deg must be non-negative".into());
+                        }
+                        mc_exit_pitch_sigma_deg = parsed;
+                        continue;
+                    }
+                    _ => {}
+                }
+                if scenario.conditions.is_none() {
+                    scenario = Scenario::stage3();
+                }
+                let conditions = scenario
+                    .conditions
+                    .as_mut()
+                    .expect("stress selects a scenario");
+                match key {
+                    "tail-effectiveness" => {
+                        if !(0.1..=1.4).contains(&parsed) {
+                            return Err(
+                                "--stress tail-effectiveness must be within 0.1..=1.4".into()
+                            );
+                        }
+                        conditions.variations.tail_effectiveness_scale = parsed;
+                    }
+                    "pitch-inertia-scale" => {
+                        if parsed <= 0.0 {
+                            return Err("--stress pitch-inertia-scale must be positive".into());
+                        }
+                        conditions.variations.pitch_inertia_scale = parsed;
+                    }
+                    "cg-offset-m" => {
+                        conditions.variations.cg_offset_m = parsed;
+                        conditions.stress_cg_offset_m = parsed;
+                    }
+                    "servo-tau-s" => {
+                        if parsed < 0.0 {
+                            return Err("--stress servo-tau-s must be non-negative".into());
+                        }
+                        conditions.elevator_servo_tau_s = parsed;
+                    }
+                    "command-delay-ms" => {
+                        if parsed < 0.0 {
+                            return Err("--stress command-delay-ms must be non-negative".into());
+                        }
+                        conditions.command_delay_s = parsed / 1000.0;
+                    }
+                    "elevator-limit-deg" => {
+                        if parsed <= 0.0 {
+                            return Err("--stress elevator-limit-deg must be positive".into());
+                        }
+                        conditions.elevator_angle_limit_rad = parsed.to_radians();
+                    }
+                    "pitot-scale" => {
+                        if parsed <= 0.0 {
+                            return Err("--stress pitot-scale must be positive".into());
+                        }
+                        conditions.observation.airspeed_scale = parsed;
+                    }
+                    "altitude-dropout-prob" => {
+                        if !(0.0..=1.0).contains(&parsed) {
+                            return Err(
+                                "--stress altitude-dropout-prob must be within 0..=1".into()
+                            );
+                        }
+                        conditions.observation.altitude_dropout_prob = parsed;
+                    }
+                    "airspeed-lag-tau-s" => {
+                        if parsed < 0.0 {
+                            return Err("--stress airspeed-lag-tau-s must be non-negative".into());
+                        }
+                        conditions.observation.airspeed_lag_tau_s = parsed;
+                    }
+                    _ => unreachable!("stress key checked above"),
+                }
+            }
+            "--survival250" => survival250 = true,
+            "--survival-runs" => {
+                let count: usize = iter
+                    .next()
+                    .ok_or("--survival-runs needs a run count")?
+                    .parse()
+                    .map_err(|_| "--survival-runs needs a positive run count")?;
+                if count == 0 {
+                    return Err("--survival-runs needs a positive run count".into());
+                }
+                survival_runs = count;
+            }
+            "--survival-set" => {
+                let value = iter.next().ok_or("--survival-set needs a value")?;
+                survival_set = SurvivalSet::parse(value).ok_or_else(|| {
+                    format!("unknown survival set: {value} (baseline, improved, or all)")
+                })?;
+            }
+            "--survival-axes" => {
+                let value = iter.next().ok_or("--survival-axes needs a comma list")?;
+                survival_axes = value.split(',').map(str::to_string).collect();
+            }
             "--monte-carlo-lhs" => monte_carlo_lhs = true,
             "--mc-save-runs" => {
                 let value = iter.next().ok_or("--mc-save-runs needs a comma list")?;
@@ -411,6 +592,20 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
                 }
                 scenario.options.alpha_guard_release = false;
             }
+            "--cg-offset-m" => {
+                // Deterministic composite-CG offset (m, airframe
+                // COM offset; composite shift is 47/104 of it),
+                // unknown to the controller: the record-attempt
+                // axis. Same wiring as `--stress cg-offset-m=`.
+                let offset: f64 = parse_finite(iter.next(), "--cg-offset-m")?;
+                if scenario.conditions.is_none() {
+                    scenario = Scenario::stage3();
+                }
+                if let Some(conditions) = &mut scenario.conditions {
+                    conditions.variations.cg_offset_m = offset;
+                    conditions.stress_cg_offset_m = offset;
+                }
+            }
             "--backlash-scale" => {
                 // Servo linkage backlash scale (1.0 = nominal
                 // 0.5 deg half-width, 0 = no play). Without an
@@ -445,8 +640,29 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
     if !mc_save_runs.is_empty() && monte_carlo.is_none() {
         return Err("--mc-save-runs requires --monte-carlo".into());
     }
-    if seed_set.is_some() && monte_carlo.is_none() {
-        return Err("--seed-set requires --monte-carlo".into());
+    if seed_set.is_some() && monte_carlo.is_none() && !survival250 {
+        return Err("--seed-set requires --monte-carlo or --survival250".into());
+    }
+    if survival250
+        && (controller_explicit
+            || division.is_some()
+            || sensors.is_some()
+            || !tune.is_empty()
+            || stress_used
+            || headwind != 0.0
+            || hands_off
+            || cg_only)
+    {
+        return Err(
+            "--survival250 defines its own controllers and conditions (no --controller/--division/--sensors/--tune/--stress/--headwind/--hands-off/--cg-only)"
+                .into(),
+        );
+    }
+    if survival250 && (custom_exit || monte_carlo.is_some() || log_file.is_some()) {
+        return Err(
+            "--survival250 is its own mode (not with --custom-exit/--monte-carlo/--log-file)"
+                .into(),
+        );
     }
     if seed_set.is_some() && rw_seed_explicit {
         return Err(
@@ -471,6 +687,14 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
     }
     if !tune.is_empty() && !custom_exit {
         return Err("--tune requires --custom-exit".into());
+    }
+    if stress_used && !custom_exit {
+        return Err("--stress requires --custom-exit".into());
+    }
+    if (mc_sigma_scale != 1.0 || mc_exit_speed_sigma_mps > 0.0 || mc_exit_pitch_sigma_deg > 0.0)
+        && monte_carlo.is_none()
+    {
+        return Err("--stress sigma-scale/exit-*-sigma require --monte-carlo".into());
     }
     if estimator_kind.is_some() && !custom_exit {
         return Err("--estimator requires --custom-exit".into());
@@ -552,6 +776,15 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
             hands_off = true;
         }
     }
+    if survival250 {
+        return Ok(Mode::Survival250(SurvivalArgs {
+            out_dir,
+            runs: survival_runs,
+            set: survival_set,
+            seed_set: seed_set.unwrap_or_default(),
+            axes: survival_axes,
+        }));
+    }
     if custom_exit {
         return Ok(Mode::CustomExit(Box::new(CustomExitArgs {
             out_dir,
@@ -571,6 +804,9 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
                 scenario
             },
             estimator_kind,
+            mc_sigma_scale,
+            mc_exit_speed_sigma_mps,
+            mc_exit_pitch_sigma_deg,
             monte_carlo,
             monte_carlo_lhs,
             mc_save_runs,

@@ -34,6 +34,9 @@ const TAIL_EFFICIENCY: f64 = 0.7;
 /// Total mass (airframe 47 kg + pilot 57 kg) and pitch
 /// inertia about the datum (document values).
 const TOTAL_MASS_KG: f64 = 104.0;
+/// Pilot mass (kg): the moving mass of the CG-shift
+/// control channel.
+const PILOT_MASS_KG: f64 = 57.0;
 const IYY_KG_M2: f64 = 50.7894;
 
 /// Interpolated polar coefficients at one alpha:
@@ -203,6 +206,185 @@ impl Linearization {
             0.0
         }
     }
+
+    /// The short-period eigenvalue: the oscillatory pair
+    /// with the larger |imag|.
+    pub fn short_period_eigenvalue(&self) -> Option<(f64, f64)> {
+        let mut oscillatory = self.eigenvalues.iter().filter(|e| e.1 > 1e-9);
+        let first = oscillatory.next()?;
+        let second = oscillatory.next()?;
+        Some(if first.1 >= second.1 { *first } else { *second })
+    }
+
+    /// Control anticipation parameter
+    /// `CAP = omega_nsp^2 / (n / alpha)` with
+    /// `n / alpha = qbar S CL_alpha / (m g)` in g/rad, the
+    /// MIL-F-8785C short-period criterion quantity.
+    pub fn cap(&self) -> Option<f64> {
+        let eigenvalue = self.short_period_eigenvalue()?;
+        let omega_nsp = eigenvalue.0.hypot(eigenvalue.1);
+        let qbar = 0.5 * AIR_DENSITY_KG_M3 * self.speed_mps * self.speed_mps;
+        let n_per_alpha = qbar * self.area_m2 * self.cl_alpha / (TOTAL_MASS_KG * GRAVITY_MPS2);
+        (n_per_alpha > 0.0).then(|| omega_nsp * omega_nsp / n_per_alpha)
+    }
+
+    /// Pitch-attitude bandwidth and phase delay
+    /// (MIL-F-8785C / ADS-33 definitions) for one control
+    /// channel: `omega_bw` is the frequency where the
+    /// phase of theta/command crosses -135 degrees, and
+    /// `tau_p = (phase drop beyond -180 deg at 2 omega_180)
+    /// / (57.3 * 2 omega_180)`. The command sign is taken
+    /// nose-up positive (negative elevator incidence,
+    /// aft pilot movement), so the DC phase is 0.
+    /// Returns `(omega_bw, tau_p)` with `None` where a
+    /// crossing does not occur below 100 rad/s.
+    pub fn pitch_bandwidth(&self, channel: PitchChannel) -> (Option<f64>, Option<f64>) {
+        let b = self.input_vector(channel);
+        // Log sweep with phase unwrapping from DC.
+        let points = 4000;
+        let mut frequencies = Vec::with_capacity(points);
+        let mut phases_deg = Vec::with_capacity(points);
+        let mut previous_phase = 0.0_f64;
+        for i in 0..points {
+            let omega = 0.01 * (10000.0_f64).powf(i as f64 / (points - 1) as f64);
+            let response = frequency_response(&self.a_matrix, &b, omega);
+            // Nose-up command: negate theta.
+            let mut phase = (-response.1).atan2(-response.0).to_degrees();
+            while phase - previous_phase > 180.0 {
+                phase -= 360.0;
+            }
+            while phase - previous_phase < -180.0 {
+                phase += 360.0;
+            }
+            previous_phase = phase;
+            frequencies.push(omega);
+            phases_deg.push(phase);
+        }
+        let crossing = |target_deg: f64| -> Option<f64> {
+            for i in 1..points {
+                if phases_deg[i - 1] > target_deg && phases_deg[i] <= target_deg {
+                    let fraction =
+                        (phases_deg[i - 1] - target_deg) / (phases_deg[i - 1] - phases_deg[i]);
+                    return Some(
+                        frequencies[i - 1] * (frequencies[i] / frequencies[i - 1]).powf(fraction),
+                    );
+                }
+            }
+            None
+        };
+        let omega_bw = crossing(-135.0);
+        let tau_p = crossing(-180.0).and_then(|omega_180| {
+            let target = 2.0 * omega_180;
+            if target > 100.0 {
+                return None;
+            }
+            // Phase at 2 omega_180 by log interpolation.
+            let mut phase_at = None;
+            for i in 1..points {
+                if frequencies[i] >= target {
+                    let fraction = (target / frequencies[i - 1]).ln()
+                        / (frequencies[i] / frequencies[i - 1]).ln();
+                    phase_at =
+                        Some(phases_deg[i - 1] + fraction * (phases_deg[i] - phases_deg[i - 1]));
+                    break;
+                }
+            }
+            phase_at.map(|phase| (-180.0 - phase).max(0.0) / (57.3 * 2.0 * omega_180))
+        });
+        (omega_bw, tau_p)
+    }
+
+    /// Input vector B for one pitch control channel, per
+    /// radian of elevator incidence (positive nose-down) or
+    /// per metre of pilot forward movement.
+    fn input_vector(&self, channel: PitchChannel) -> [f64; 4] {
+        let v = self.speed_mps;
+        let qbar = 0.5 * AIR_DENSITY_KG_M3 * v * v;
+        match channel {
+            PitchChannel::Elevator => {
+                // CL_delta_e from Cm_delta_e and the tail arm:
+                // Cm_delta_e = -CL_delta_e * l_t / c.
+                let cl_delta_e = -self.cm_delta_e * self.chord_m / TAIL_ARM_M;
+                let b_alpha = -(qbar * self.area_m2 * cl_delta_e) / (TOTAL_MASS_KG * v);
+                let moment_scale = qbar * self.area_m2 * self.chord_m / IYY_KG_M2;
+                let cm_alpha_dot_dim = self.cm_alpha_dot * self.chord_m / (2.0 * v);
+                [
+                    0.0,
+                    b_alpha,
+                    moment_scale * (self.cm_delta_e + cm_alpha_dot_dim * b_alpha),
+                    0.0,
+                ]
+            }
+            PitchChannel::PilotCg => {
+                // Pilot weight forward of the datum pitches
+                // nose-down: moment per metre of pilot travel.
+                [0.0, 0.0, -PILOT_MASS_KG * GRAVITY_MPS2 / IYY_KG_M2, 0.0]
+            }
+        }
+    }
+}
+
+/// Pitch control channel for the bandwidth evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PitchChannel {
+    /// Elevator (whole-tail incidence).
+    Elevator,
+    /// Pilot centre-of-gravity shift.
+    PilotCg,
+}
+
+/// Complex frequency response theta(i omega) / command for
+/// the state space (A, B): solves `(i omega I - A) x = B`
+/// by Gaussian elimination and returns x[3] as (re, im).
+fn frequency_response(a: &[[f64; 4]; 4], b: &[f64; 4], omega: f64) -> (f64, f64) {
+    type Complex = (f64, f64);
+    let mut m: [[Complex; 5]; 4] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            if j < 4 {
+                (-a[i][j], if i == j { omega } else { 0.0 })
+            } else {
+                (b[i], 0.0)
+            }
+        })
+    });
+    for column in 0..4 {
+        let pivot = (column..4)
+            .max_by(|&x, &y| {
+                m[x][column]
+                    .0
+                    .hypot(m[x][column].1)
+                    .total_cmp(&m[y][column].0.hypot(m[y][column].1))
+            })
+            .expect("pivot row");
+        m.swap(column, pivot);
+        let (pr, pi) = m[column][column];
+        let denominator = pr * pr + pi * pi;
+        for row in 0..4 {
+            if row == column || denominator == 0.0 {
+                continue;
+            }
+            let (fr, fi) = m[row][column];
+            let factor = (
+                (fr * pr + fi * pi) / denominator,
+                (fi * pr - fr * pi) / denominator,
+            );
+            let pivot_row = m[column];
+            for (target, &(mr, mi)) in m[row][column..].iter_mut().zip(&pivot_row[column..]) {
+                target.0 -= factor.0 * mr - factor.1 * mi;
+                target.1 -= factor.0 * mi + factor.1 * mr;
+            }
+        }
+    }
+    let (pr, pi) = m[3][3];
+    let denominator = pr * pr + pi * pi;
+    if denominator == 0.0 {
+        return (0.0, 0.0);
+    }
+    let (br, bi) = m[3][4];
+    (
+        (br * pr + bi * pi) / denominator,
+        (bi * pr - br * pi) / denominator,
+    )
 }
 
 /// Linearizes the longitudinal dynamics at the steady-glide
@@ -496,6 +678,65 @@ pub fn report(speed_mps: f64) -> String {
                 },
             ));
         }
+    }
+    text.push_str(&flying_qualities_report(&lin));
+    text
+}
+
+/// MIL-F-8785C flying-qualities evaluation of the
+/// linearization: phugoid damping level, short-period
+/// damping/CAP level (Category B, the cruise class closest
+/// to this aircraft), and pitch bandwidth / phase delay
+/// for the elevator and pilot-CG channels. The criteria
+/// are borrowed as evaluation yardsticks; this aircraft is
+/// not in the specification's classes, so the levels are
+/// comparative, not certification findings. Bandwidth and
+/// phase delay are the quantities that price human
+/// pitch-loop PIO tendency (ADS-33 definitions).
+fn flying_qualities_report(lin: &Linearization) -> String {
+    let mut text = String::from("flying qualities (MIL-F-8785C yardsticks, borrowed criteria):\n");
+    if let Some(phugoid) = lin.phugoid_eigenvalue() {
+        let zeta = Linearization::damping_ratio(phugoid);
+        let omega_n = phugoid.0.hypot(phugoid.1);
+        let level = if zeta >= 0.04 {
+            "Level 1 (zeta >= 0.04)"
+        } else if zeta >= 0.0 {
+            "Level 2 (zeta >= 0)"
+        } else if phugoid.0 > 0.0 && std::f64::consts::LN_2 / phugoid.0 >= 55.0 {
+            "Level 3 (doubling time >= 55 s)"
+        } else {
+            "below Level 3"
+        };
+        text.push_str(&format!(
+            "  phugoid: omega_n {omega_n:.3} rad/s, zeta {zeta:.3} -> {level}\n"
+        ));
+    }
+    if let (Some(short_period), Some(cap)) = (lin.short_period_eigenvalue(), lin.cap()) {
+        let zeta = Linearization::damping_ratio(short_period);
+        let omega_n = short_period.0.hypot(short_period.1);
+        let level = if (0.30..=2.0).contains(&zeta) && (0.085..=3.6).contains(&cap) {
+            "Level 1 (Category B)"
+        } else if (0.20..=2.0).contains(&zeta) && (0.038..=10.0).contains(&cap) {
+            "Level 2 (Category B)"
+        } else if zeta >= 0.15 && (0.038..=10.0).contains(&cap) {
+            "Level 3 (Category B)"
+        } else {
+            "below Level 3 (Category B)"
+        };
+        text.push_str(&format!(
+            "  short-period: omega_n {omega_n:.3} rad/s, zeta {zeta:.3}, CAP {cap:.3} 1/(s^2 g/rad) -> {level}\n"
+        ));
+    }
+    for (name, channel) in [
+        ("elevator", PitchChannel::Elevator),
+        ("pilot-CG", PitchChannel::PilotCg),
+    ] {
+        let (omega_bw, tau_p) = lin.pitch_bandwidth(channel);
+        text.push_str(&format!(
+            "  pitch bandwidth ({name}): omega_BW {} rad/s, phase delay tau_p {} s\n",
+            omega_bw.map_or("none <100".to_string(), |w| format!("{w:.2}")),
+            tau_p.map_or("n/a".to_string(), |t| format!("{t:.3}")),
+        ));
     }
     text
 }

@@ -22,6 +22,7 @@
 
 use crate::sim::actuator::TrimDrag;
 use crate::sim::environment::{EnvironmentParams, Rng};
+use crate::sim::fault::FaultSpec;
 use crate::sim::sensor::{ObservationParams, SensorInstallation};
 
 /// Aircraft uncertainty variations, applied in the analyzer's
@@ -62,6 +63,17 @@ pub struct AircraftVariations {
     /// so a rigging error shows up as a trim-speed shift the law
     /// must absorb. Sigma 0.007 rad is about 0.4 deg.
     pub tail_incidence_offset_rad: f64,
+    /// Horizontal-tail effectiveness scale (stress axis, set
+    /// via `--stress tail-effectiveness=`; 1.0 nominal). Scales
+    /// the applied elevator incidence deviation plant-side
+    /// (the Cm_delta_e proxy) and the hybrid tail efficiency;
+    /// the controller's trim table stays nominal, so this
+    /// prices control-effectiveness mis-estimation against
+    /// laws that lean on tail authority.
+    pub tail_effectiveness_scale: f64,
+    /// Pitch inertia (Iyy) scale (stress axis, set via
+    /// `--stress pitch-inertia-scale=`; 1.0 nominal).
+    pub pitch_inertia_scale: f64,
 }
 
 impl Default for AircraftVariations {
@@ -75,6 +87,8 @@ impl Default for AircraftVariations {
             clmax_scale: 1.0,
             stall_alpha_offset_rad: 0.0,
             tail_incidence_offset_rad: 0.0,
+            tail_effectiveness_scale: 1.0,
+            pitch_inertia_scale: 1.0,
         }
     }
 }
@@ -158,6 +172,24 @@ pub struct RealWorldConfig {
     /// nominal 0.5 deg). Drawn lognormally in the error model:
     /// backlash cannot be negative.
     pub backlash_scale: f64,
+    /// Elevator servo lag time constant (s); nominal 0.06.
+    /// Stress axis `--stress servo-tau-s=`.
+    pub elevator_servo_tau_s: f64,
+    /// Elevator servo angle limit (rad); nominal 0.19.
+    /// Stress axis `--stress elevator-limit-deg=`.
+    pub elevator_angle_limit_rad: f64,
+    /// Fault injection for the 250 m survival division
+    /// (see `crate::sim::fault`): orthogonal to the division
+    /// and to the error model. `FaultSpec::NONE` reproduces
+    /// every established result; Monte Carlo draws preserve
+    /// it, so a fault cell prices the same fault against the
+    /// same error draws for every controller.
+    pub fault: FaultSpec,
+    /// Deterministic CG offset (m) added on top of the drawn
+    /// `cg_offset` error item in Monte Carlo draws (stress
+    /// axis `--stress cg-offset-m=`); 0 nominal. Kept outside
+    /// `variations` so `nominal_errors` does not reset it.
+    pub stress_cg_offset_m: f64,
 }
 
 impl RealWorldConfig {
@@ -178,6 +210,10 @@ impl RealWorldConfig {
             variations: AircraftVariations::default(),
             seed: 1,
             backlash_scale: 1.0,
+            elevator_servo_tau_s: 0.06,
+            elevator_angle_limit_rad: 0.19,
+            stress_cg_offset_m: 0.0,
+            fault: FaultSpec::NONE,
         }
     }
 
@@ -311,12 +347,27 @@ impl RealWorldConfig {
     /// items only when the base environment is non-calm, and the
     /// delay item only when the base delay is non-zero, so a
     /// stage-1 base does not silently acquire stage-2/3 errors.
-    pub fn draw_around(base: Self, seed: u64, zs: &[f64]) -> Self {
+    /// Every error item is widened by
+    /// `sigma_scale` (stress axis `--stress sigma-scale=`):
+    /// deviates are scaled before applying and the truncation
+    /// widens with them, so 1.5 / 2.0 price the whole error
+    /// model at 1.5x / 2x its representative sigmas. The
+    /// deterministic stress axes carried on the base (tail
+    /// effectiveness, pitch inertia, CG offset, servo and
+    /// sensor degradation) are inherited unchanged.
+    pub fn draw_around_scaled(base: Self, seed: u64, zs: &[f64], sigma_scale: f64) -> Self {
         let mut config = base.nominal_errors();
         config.seed = seed;
+        config.variations.tail_effectiveness_scale = base.variations.tail_effectiveness_scale;
+        config.variations.pitch_inertia_scale = base.variations.pitch_inertia_scale;
         for (item, &z) in ERROR_ITEMS.iter().zip(zs) {
-            item.apply(&mut config, &base, z.clamp(-3.0, 3.0));
+            item.apply(
+                &mut config,
+                &base,
+                (z * sigma_scale).clamp(-3.0 * sigma_scale, 3.0 * sigma_scale),
+            );
         }
+        config.variations.cg_offset_m += base.stress_cg_offset_m;
         config
     }
 }
@@ -349,7 +400,7 @@ fn observation_active(base: &RealWorldConfig) -> bool {
 
 /// The error items, in reporting order. Aircraft items always
 /// apply; sensor/environment/delay items respect the base config
-/// (see [`RealWorldConfig::draw_around`]).
+/// (see [`RealWorldConfig::draw_around_scaled`]).
 pub const ERROR_ITEMS: &[ErrorItem] = &[
     ErrorItem {
         name: "pilot_mass",
@@ -676,6 +727,28 @@ mod tests {
         }
         assert_eq!(SeedSet::parse("test"), Some(SeedSet::Test));
         assert_eq!(SeedSet::parse("holdout"), None);
+    }
+
+    #[test]
+    fn stress_axes_survive_the_draw_and_sigma_scale_widens() {
+        let mut base = RealWorldConfig::stage3();
+        base.variations.tail_effectiveness_scale = 0.6;
+        base.variations.pitch_inertia_scale = 1.3;
+        base.stress_cg_offset_m = 0.04;
+        base.elevator_servo_tau_s = 0.16;
+        let zs = vec![1.0; ERROR_ITEMS.len()];
+        let drawn = RealWorldConfig::draw_around_scaled(base, 7, &zs, 1.0);
+        assert_eq!(drawn.variations.tail_effectiveness_scale, 0.6);
+        assert_eq!(drawn.variations.pitch_inertia_scale, 1.3);
+        assert_eq!(drawn.elevator_servo_tau_s, 0.16);
+        // cg item at z=1 is 0.0125 m, plus the 0.04 m stress.
+        assert!((drawn.variations.cg_offset_m - 0.0525).abs() < 1e-12);
+        let wide = RealWorldConfig::draw_around_scaled(base, 7, &zs, 2.0);
+        assert!((wide.variations.cg_offset_m - 0.065).abs() < 1e-12);
+        // Neutral stress reproduces the established draw.
+        let plain = RealWorldConfig::draw_around_scaled(RealWorldConfig::stage3(), 7, &zs, 1.0);
+        assert_eq!(plain.variations.tail_effectiveness_scale, 1.0);
+        assert!((plain.variations.cg_offset_m - 0.0125).abs() < 1e-12);
     }
 
     #[test]

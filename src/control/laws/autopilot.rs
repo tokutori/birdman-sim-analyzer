@@ -219,6 +219,28 @@ pub struct AutopilotParams {
     /// where alpha margin is thin, so the decay reference
     /// stiffens exactly there instead of everywhere.
     pub exp_decay_lambda_slow_per_mps: f64,
+    /// Trim disturbance-observer (DOB) limit (rad incidence);
+    /// 0 disables (default, established trim integral with its
+    /// 0.04 rad clamp). When positive, the trim integral state
+    /// becomes a disturbance estimate with this wider clamp
+    /// (the DOB variant uses 0.14 rad): an unknown composite-CG
+    /// offset of +/-15 cm needs roughly +/-0.06 rad of steady
+    /// elevator, beyond the established clamp, so the law
+    /// otherwise flies with a permanent speed/attitude error
+    /// and, aft, with the guard floor as its only protection.
+    pub dob_limit_rad: f64,
+    /// DOB estimation rate (rad incidence per (m/s) per s of
+    /// cruise speed error), faster than the trim integral so
+    /// the estimate converges inside the cruise segment.
+    pub dob_rate_rad_per_mps_s: f64,
+    /// Command slew ceiling (rad/s) the DOB variant relaxes
+    /// toward as |disturbance estimate| grows past the
+    /// established trim clamp: a large estimated trim error
+    /// means the nominal model is wrong (aft CG toward static
+    /// instability), where the quiet 0.10 rad/s slew is too
+    /// slow to hold attitude. Relaxation is smooth in the
+    /// estimate, so nominal flights keep the quiet slew.
+    pub dob_slew_max_rad_s: f64,
 }
 
 impl Default for AutopilotParams {
@@ -256,6 +278,9 @@ impl Default for AutopilotParams {
             guard_speed_coord_rad_per_mps: 0.0,
             exp_decay_lambda_flare_per_s: 0.0,
             exp_decay_lambda_slow_per_mps: 0.0,
+            dob_limit_rad: 0.0,
+            dob_rate_rad_per_mps_s: 0.012,
+            dob_slew_max_rad_s: 0.35,
         }
     }
 }
@@ -296,6 +321,9 @@ impl AutopilotParams {
             "ap-guard-vcoord" => self.guard_speed_coord_rad_per_mps = value.clamp(0.0, 0.1),
             "ap-exp-lambda-flare" => self.exp_decay_lambda_flare_per_s = value.clamp(0.0, 5.0),
             "ap-exp-lambda-slow" => self.exp_decay_lambda_slow_per_mps = value.clamp(0.0, 2.0),
+            "ap-dob-limit" => self.dob_limit_rad = value.clamp(0.0, 0.19),
+            "ap-dob-rate" => self.dob_rate_rad_per_mps_s = value.clamp(0.0, 0.2),
+            "ap-dob-slew-max" => self.dob_slew_max_rad_s = value.clamp(0.0, 1.0),
             _ => return false,
         }
         true
@@ -547,15 +575,30 @@ impl ControlLaw for ElevatorAutopilot {
         self.previous_pitch_command_rad = Some(pitch_command);
 
         // Trim integral: cruise band only, small errors only,
-        // conditional integration against saturation.
-        let cruise_band = input.altitude_m > self.params.flare_start_altitude_m + 1.0;
-        if cruise_band && speed_error.abs() < 1.5 {
-            let candidate = self.trim_integral_rad
-                + self.params.trim_integral_rad_per_mps_s * speed_error * dt_s;
-            let clamped = candidate.clamp(
-                -self.params.trim_integral_limit_rad,
-                self.params.trim_integral_limit_rad,
-            );
+        // conditional integration against saturation. With the
+        // DOB enabled the same state is the disturbance
+        // estimate: wider clamp, faster rate, wider error gate
+        // and integration down to the flare band edge, because
+        // a large unknown CG offset presents as a large speed
+        // error that the established gates would refuse to
+        // learn from.
+        let dob = self.params.dob_limit_rad > 0.0;
+        let cruise_band =
+            input.altitude_m > self.params.flare_start_altitude_m + if dob { 0.0 } else { 1.0 };
+        let error_gate_mps = if dob { 3.0 } else { 1.5 };
+        if cruise_band && speed_error.abs() < error_gate_mps {
+            let rate = if dob {
+                self.params.dob_rate_rad_per_mps_s
+            } else {
+                self.params.trim_integral_rad_per_mps_s
+            };
+            let limit = if dob {
+                self.params.dob_limit_rad
+            } else {
+                self.params.trim_integral_limit_rad
+            };
+            let candidate = self.trim_integral_rad + rate * speed_error * dt_s;
+            let clamped = candidate.clamp(-limit, limit);
             // Anti-windup: accept the step only if it does not
             // push further into the integral clamp, and not while
             // the final elevator output is saturated in the
@@ -638,8 +681,23 @@ impl ControlLaw for ElevatorAutopilot {
             *state += a * (elevator_rad - *state);
             elevator_rad = *state;
         }
-        // ActuatorCommand slew limit.
-        let max_step = self.params.command_slew_rad_s * dt_s;
+        // ActuatorCommand slew limit. DOB variant: relax the
+        // slew smoothly toward the ceiling as the disturbance
+        // estimate grows past the established trim clamp —
+        // large estimate, wrong nominal model, attitude
+        // authority before quietness.
+        let slew_rad_s = if self.params.dob_limit_rad > 0.0 {
+            let excess = ((self.trim_integral_rad.abs() - self.params.trim_integral_limit_rad)
+                / 0.06)
+                .clamp(0.0, 1.0);
+            let weight = excess * excess * (3.0 - 2.0 * excess);
+            self.params.command_slew_rad_s
+                + weight
+                    * (self.params.dob_slew_max_rad_s - self.params.command_slew_rad_s).max(0.0)
+        } else {
+            self.params.command_slew_rad_s
+        };
+        let max_step = slew_rad_s * dt_s;
         elevator_rad = self.previous_elevator_rad
             + (elevator_rad - self.previous_elevator_rad).clamp(-max_step, max_step);
         self.previous_elevator_rad = elevator_rad;
@@ -680,5 +738,8 @@ mod tests {
         // Clamps keep sweeps inside the designed ranges.
         assert!(params.apply_tune("ap-exp-lambda", 99.0));
         assert_eq!(params.exp_decay_lambda_per_s, 5.0);
+        assert_eq!(params.dob_limit_rad, 0.0);
+        assert!(params.apply_tune("ap-dob-limit", 0.14));
+        assert_eq!(params.dob_limit_rad, 0.14);
     }
 }

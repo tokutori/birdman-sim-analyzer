@@ -13,6 +13,7 @@ use std::error::Error;
 
 pub mod actuator;
 pub mod environment;
+pub mod fault;
 pub mod plant;
 pub mod probe;
 pub mod realworld;
@@ -35,7 +36,8 @@ use crate::aircraft::{
 use crate::control::{ActuatorCommand, FlightController, IdealState, Observation};
 use crate::division::{Division, ObservationSpec};
 use crate::sim::actuator::{ServoModel, ServoParams, TrimDrag};
-use crate::sim::environment::{GustState, Rng};
+use crate::sim::environment::{EnvironmentParams, GustState, Rng};
+use crate::sim::fault::{FaultExposure, FaultInjector};
 use crate::sim::plant::{drag_n, polar_drag_breakdown};
 use crate::sim::realworld::RealWorldConfig;
 use crate::sim::sensor::{
@@ -153,6 +155,11 @@ pub enum FlightTermination {
     TimeLimit { time_s: f64 },
     /// Non-finite state encountered; the run is unusable.
     NumericalFailure,
+    /// Stopped early at a projected-distance threshold
+    /// (survival division): the pass is already decided and
+    /// the recorded distance is right-censored at the
+    /// threshold, not a flight distance.
+    PassThreshold { time_s: f64 },
 }
 
 impl FlightTermination {
@@ -170,6 +177,7 @@ impl FlightTermination {
             Self::WaterContact { .. } => "water_contact",
             Self::TimeLimit { .. } => "time_limit",
             Self::NumericalFailure => "numerical_failure",
+            Self::PassThreshold { .. } => "pass_threshold",
         }
     }
 }
@@ -182,6 +190,13 @@ pub struct FlightRun {
     pub termination: FlightTermination,
     /// Alpha estimation / guard evaluation aggregates.
     pub alpha_evaluation: AlphaEvaluation,
+    /// Fault-environment exposure actually received (wind
+    /// cell encounter, non-finite command holds). Zero for
+    /// fault-free runs.
+    pub fault_exposure: FaultExposure,
+    /// Final horizontal displacement from the exit point
+    /// (m), recorded whether or not per-tick samples were.
+    pub final_distance_m: f64,
 }
 
 impl FlightRun {
@@ -241,6 +256,18 @@ pub struct RunSpec {
     /// Plant/actuator/sensor/environment conditions
     /// (`RealWorldConfig::ideal()` is the unconstrained plant).
     pub conditions: RealWorldConfig,
+    /// Record per-tick samples. The survival division flies
+    /// thousands of trials and needs only the final
+    /// distance, termination and exposure; skipping sample
+    /// recording (and the per-tick drag breakdown) is its
+    /// main speed lever.
+    pub record_samples: bool,
+    /// Stop the flight once the projected distance reaches
+    /// this threshold (m). `None` flies to water contact.
+    /// The survival division sets it above its pass
+    /// threshold: most passing flights are long, and their
+    /// remaining float cannot un-pass them.
+    pub stop_distance_m: Option<f64>,
 }
 
 /// Applies the additional tail (trim) drag as an aerodynamic
@@ -320,6 +347,8 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         target_speed_mps,
         fixed_pilot_position_m,
         conditions,
+        record_samples,
+        stop_distance_m,
     } = spec;
     // Plant vs controller knowledge: the physics flies the
     // variations-applied aircraft, but the trim references (the
@@ -328,7 +357,30 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     // factory built the controller from. A controller that knew
     // the as-built mass/CG/drag trim table would erase exactly
     // the design/manufacturing error the evaluation prices.
-    let rewrite = RewriteAircraft::with_variations(&conditions.variations);
+    // Fault spec (250 m survival division): extreme CG
+    // offset joins the plant variations, gust/shear scaling
+    // joins the environment. `FaultSpec::NONE` leaves both
+    // untouched, so established results reproduce.
+    let fault = conditions.fault;
+    let mut variations = conditions.variations;
+    variations.cg_offset_m += fault.cg_offset_m;
+    let mut environment = conditions.environment;
+    if fault.gust_scale > 0.0 {
+        environment.gust_sigma_mps = EnvironmentParams::STAGE3.gust_sigma_mps * fault.gust_scale;
+        environment.vertical_gust_sigma_mps =
+            EnvironmentParams::STAGE3.vertical_gust_sigma_mps * fault.gust_scale;
+    }
+    if fault.dryden_w20_mps > 0.0 {
+        environment.dryden_w20_mps = fault.dryden_w20_mps;
+    }
+    if fault.shear_surface_fraction < 1.0 {
+        environment.shear_surface_fraction = fault.shear_surface_fraction;
+        if environment.shear_reference_height_m <= 0.0 {
+            environment.shear_reference_height_m =
+                EnvironmentParams::STAGE3.shear_reference_height_m;
+        }
+    }
+    let rewrite = RewriteAircraft::with_variations(&variations);
     let nominal = RewriteAircraft::new();
     let aircraft = rewrite.aircraft();
     let surfaces = rewrite.surfaces();
@@ -401,6 +453,8 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         conditions.installation,
     );
     let mut elevator_servo = ServoModel::new(ServoParams {
+        tau_s: conditions.elevator_servo_tau_s,
+        angle_limit_rad: conditions.elevator_angle_limit_rad,
         backlash_rad: ServoParams::ELEVATOR.backlash_rad * conditions.backlash_scale,
         ..ServoParams::ELEVATOR
     });
@@ -409,6 +463,10 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         ..ServoParams::RUDDER
     });
     let mut gust = GustState::default();
+    let mut fault_injector = FaultInjector::new(fault, conditions.seed);
+    let mut fault_exposure = FaultExposure::default();
+    let mut cell_origin_x_m: Option<f64> = None;
+    let mut cell_vertical_wind_mps: f64;
     // Delayed commands are released by integer tick, not by a
     // floating-point time comparison: `now + delay <= later_now`
     // can miss by one ulp and hold a command a whole tick (10 ms)
@@ -416,6 +474,11 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     let mut command_queue: Vec<(u64, ActuatorCommand)> = Vec::new();
     let mut held_command = ActuatorCommand::none();
     let mut effective_headwind_mps = headwind_mps;
+    // Dryden shaping filters need the flight speed and the
+    // span (q_g averaging lag); speed is the previous tick's
+    // telemetry, span the polar reference span.
+    let span_m = rewrite.polar().reference().span_meters();
+    let mut current_airspeed_mps = exit.airspeed_mps;
     // Previous body angular velocity, for the IMU mounting
     // tangential term (angular acceleration by difference).
     let mut previous_angular_velocity_body: Option<[f64; 3]> = None;
@@ -432,6 +495,7 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     let mut origin: Option<[f64; 2]> = None;
     let mut previous_cg: Option<[f64; 2]> = None;
     let mut track_length_m = 0.0_f64;
+    let mut final_distance_m = 0.0_f64;
     let mut termination = FlightTermination::TimeLimit {
         time_s: MAX_FLIGHT_SECONDS,
     };
@@ -439,15 +503,36 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     loop {
         // Composite-CG altitude for the shear factor, derived
         // from the state before the load is rebuilt.
-        let cg_altitude_m = {
+        let (cg_altitude_m, cg_x_m) = {
             let flight_state = state.flight_state();
-            let datum_altitude_m = -flight_state.datum_position_ned().components()[2];
+            let datum_position = flight_state.datum_position_ned().components();
+            let datum_altitude_m = -datum_position[2];
             let rotation = body_to_ned_matrix(flight_state.attitude_body_to_ned().components());
             let cg_frd_m = aircraft
                 .composite_center_of_mass(flight_state.pilot_position_m())
                 .map(|offset| offset.components())
                 .unwrap_or([0.0; 3]);
-            datum_altitude_m - rotate(&rotation, cg_frd_m)[2]
+            let cg_offset_ned = rotate(&rotation, cg_frd_m);
+            (
+                datum_altitude_m - cg_offset_ned[2],
+                datum_position[0] + cg_offset_ned[0],
+            )
+        };
+        // Distance-triggered local wind cell: guaranteed
+        // encounter by construction, exposure logged.
+        cell_vertical_wind_mps = match fault.wind_cell {
+            Some(cell) => {
+                let origin_x = *cell_origin_x_m.get_or_insert(cg_x_m);
+                let wind = cell.vertical_wind_mps(cg_x_m - origin_x);
+                fault_exposure.cell_max_abs_wind_mps =
+                    fault_exposure.cell_max_abs_wind_mps.max(wind.abs());
+                fault_exposure.cell_integral_abs_wind_m += wind.abs() * PHYSICS_DT_SECONDS;
+                if wind != 0.0 {
+                    fault_exposure.cell_time_s += PHYSICS_DT_SECONDS;
+                }
+                wind
+            }
+            None => 0.0,
         };
         // Environment layer first: wind shear and gusts
         // rebuild the aerodynamic load before anything reads
@@ -458,30 +543,50 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         // observation/advance used the new one.) The shear is a linear gradient field matched
         // to the shear factor at the CG altitude; gusts shift the
         // reference wind.
-        if !conditions.environment.is_calm() {
-            gust.step(&conditions.environment, PHYSICS_DT_SECONDS, &mut rng);
-            let shear = conditions.environment.shear_factor(cg_altitude_m);
+        if !environment.is_calm() || fault.wind_cell.is_some() {
+            gust.step(
+                &environment,
+                PHYSICS_DT_SECONDS,
+                current_airspeed_mps,
+                cg_altitude_m,
+                span_m,
+                &mut rng,
+            );
+            let shear = environment.shear_factor(cg_altitude_m);
             effective_headwind_mps = headwind_mps * shear + gust.headwind_mps;
-            let slope = if conditions.environment.shear_surface_fraction < 1.0 {
-                headwind_mps * (1.0 - conditions.environment.shear_surface_fraction)
-                    / conditions.environment.shear_reference_height_m
+            let slope = if environment.shear_surface_fraction < 1.0 {
+                headwind_mps * (1.0 - environment.shear_surface_fraction)
+                    / environment.shear_reference_height_m
             } else {
                 0.0
             };
             // Wind NED: north = -(headwind at height), down =
             // vertical gust. d(wind_north)/d(down) = +slope because
             // the headwind weakens as height (=-down) decreases.
+            // The Dryden equivalent pitch-rate gust q_g enters
+            // as d(wind_down)/d(north): flying north at V, the
+            // spatial gradient is the temporal derivative the
+            // q_g filter represents, divided by V.
             let reference = NedPoint::try_new(0.0, 0.0, -cg_altitude_m)?;
             let wind = WindField::linear_gradient(
                 reference,
-                NedVector::try_new(-effective_headwind_mps, 0.0, gust.vertical_mps)?,
-                [[0.0, 0.0, slope], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                NedVector::try_new(
+                    -effective_headwind_mps,
+                    0.0,
+                    gust.vertical_mps + cell_vertical_wind_mps,
+                )?,
+                [
+                    [0.0, 0.0, slope],
+                    [0.0, 0.0, 0.0],
+                    [gust.pitch_rate_rad_s, 0.0, 0.0],
+                ],
             )?;
             load = HybridAerodynamicLoad::try_new(model, AIR_DENSITY_KG_M3, wind)?;
         }
 
         let sensors = observe_tail_controller(&aircraft, state, &load)?;
         let telemetry = sensors.telemetry;
+        current_airspeed_mps = telemetry.airspeed_mps;
         let cg = telemetry.composite_cg_position_ned_m.components();
         let origin = *origin.get_or_insert([cg[0], cg[1]]);
         let tick = state.tick_index();
@@ -493,43 +598,58 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
             termination = FlightTermination::NumericalFailure;
             break;
         }
-        let (induced_drag_n, profile_drag_n) = polar_drag_breakdown(
-            &rewrite,
-            &surfaces,
-            state,
-            &sensors,
-            [-effective_headwind_mps, 0.0, gust.vertical_mps],
-        );
-        samples.push(SimSample {
-            t_s: tick as f64 * PHYSICS_DT_SECONDS,
-            altitude_m: telemetry.altitude_m,
-            airspeed_mps: telemetry.airspeed_mps,
-            pitch_deg: telemetry.pitch_rad.to_degrees(),
-            sink_mps: sensors.composite_cg_velocity_ned_mps.components()[2],
-            distance_m: (cg[0] - origin[0]).hypot(cg[1] - origin[1]),
-            track_length_m,
-            projected_distance_m: cg[0] - origin[0],
-            pilot_position_m: state.flight_state().pilot_position_m(),
-            elevator_deg: state.incidence().elevator_rad().to_degrees(),
-            rudder_deg: state.incidence().rudder_rad().to_degrees(),
-            alpha_deg: sensors.datum_alpha_rad.map_or(f64::NAN, f64::to_degrees),
-            drag_n: drag_n(&aircraft, &sensors)
-                + TrimDrag {
-                    k_tail: conditions.trim_drag_k_tail,
-                    ..TrimDrag::DEFAULT
-                }
-                .force_n(
-                    0.5 * AIR_DENSITY_KG_M3 * telemetry.airspeed_mps * telemetry.airspeed_mps,
-                    state.incidence().elevator_rad(),
-                ),
-            induced_drag_n,
-            profile_drag_n,
-            pitch_rate_deg_s: state.flight_state().angular_velocity_body().components()[1]
-                .to_degrees(),
-            pilot_velocity_mps: state.flight_state().pilot_velocity_mps(),
-            alpha_hat_deg: f64::NAN,
-            e_alpha_deg: f64::NAN,
-        });
+        final_distance_m = (cg[0] - origin[0]).hypot(cg[1] - origin[1]);
+        if record_samples {
+            let (induced_drag_n, profile_drag_n) = polar_drag_breakdown(
+                &rewrite,
+                &surfaces,
+                state,
+                &sensors,
+                [
+                    -effective_headwind_mps,
+                    0.0,
+                    gust.vertical_mps + cell_vertical_wind_mps,
+                ],
+            );
+            samples.push(SimSample {
+                t_s: tick as f64 * PHYSICS_DT_SECONDS,
+                altitude_m: telemetry.altitude_m,
+                airspeed_mps: telemetry.airspeed_mps,
+                pitch_deg: telemetry.pitch_rad.to_degrees(),
+                sink_mps: sensors.composite_cg_velocity_ned_mps.components()[2],
+                distance_m: (cg[0] - origin[0]).hypot(cg[1] - origin[1]),
+                track_length_m,
+                projected_distance_m: cg[0] - origin[0],
+                pilot_position_m: state.flight_state().pilot_position_m(),
+                elevator_deg: state.incidence().elevator_rad().to_degrees(),
+                rudder_deg: state.incidence().rudder_rad().to_degrees(),
+                alpha_deg: sensors.datum_alpha_rad.map_or(f64::NAN, f64::to_degrees),
+                drag_n: drag_n(&aircraft, &sensors)
+                    + TrimDrag {
+                        k_tail: conditions.trim_drag_k_tail,
+                        ..TrimDrag::DEFAULT
+                    }
+                    .force_n(
+                        0.5 * AIR_DENSITY_KG_M3 * telemetry.airspeed_mps * telemetry.airspeed_mps,
+                        state.incidence().elevator_rad(),
+                    ),
+                induced_drag_n,
+                profile_drag_n,
+                pitch_rate_deg_s: state.flight_state().angular_velocity_body().components()[1]
+                    .to_degrees(),
+                pilot_velocity_mps: state.flight_state().pilot_velocity_mps(),
+                alpha_hat_deg: f64::NAN,
+                e_alpha_deg: f64::NAN,
+            });
+        }
+        if let Some(stop_distance_m) = stop_distance_m
+            && cg[0] - origin[0] >= stop_distance_m
+        {
+            termination = FlightTermination::PassThreshold {
+                time_s: tick as f64 * PHYSICS_DT_SECONDS,
+            };
+            break;
+        }
         if tick >= max_ticks {
             break;
         }
@@ -566,14 +686,14 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
                 // that height plus the gust state (the load's
                 // field, sampled at the sensor point).
                 let wind_ned_at = |altitude_m: f64| -> [f64; 3] {
-                    if conditions.environment.is_calm() {
+                    if environment.is_calm() && fault.wind_cell.is_none() {
                         [-headwind_mps, 0.0, 0.0]
                     } else {
                         [
-                            -(headwind_mps * conditions.environment.shear_factor(altitude_m)
+                            -(headwind_mps * environment.shear_factor(altitude_m)
                                 + gust.headwind_mps),
                             0.0,
-                            gust.vertical_mps,
+                            gust.vertical_mps + cell_vertical_wind_mps,
                         ]
                     }
                 };
@@ -630,10 +750,11 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
                     yaw_rate_rad_s: body[2],
                 };
                 previous_angular_velocity_body = Some(body);
-                Observation::Sensors(observation_model.measure(
-                    &truth,
+                let frame = observation_model.measure(&truth, PHYSICS_DT_SECONDS, &mut rng);
+                Observation::Sensors(fault_injector.apply_sensor_faults(
+                    frame,
+                    state.tick_index() as f64 * PHYSICS_DT_SECONDS,
                     PHYSICS_DT_SECONDS,
-                    &mut rng,
                 ))
             }
         };
@@ -693,6 +814,28 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         } else {
             0.0
         };
+        // Servo-driver failsafe: a non-finite demand (the
+        // unvalidated-NaN path from a corrupted sensor frame)
+        // holds the channel at its fixed value instead of
+        // poisoning the physics state. Counted in the fault
+        // exposure; fault-free controllers never trigger it.
+        let mut sanitize = |demand: f64, fixed: f64| {
+            if demand.is_finite() {
+                demand
+            } else {
+                fault_exposure.nonfinite_command_ticks += 1;
+                fixed
+            }
+        };
+        let pilot_position_m = sanitize(pilot_position_m, initial_pilot_position_m);
+        let elevator_demand_rad = sanitize(elevator_demand_rad, TRIM_INCIDENCE_RAD);
+        let rudder_demand_rad = sanitize(rudder_demand_rad, 0.0);
+        // Actuator fault: reversed wiring / gain loss act on
+        // the demand, the stuck surface on the applied
+        // incidence.
+        let tick_time_s = tick as f64 * PHYSICS_DT_SECONDS;
+        let elevator_demand_rad =
+            fault_injector.transform_elevator_demand(elevator_demand_rad, tick_time_s);
         let (elevator_rad, rudder_rad) = if conditions.servo {
             (
                 elevator_servo.step(elevator_demand_rad, PHYSICS_DT_SECONDS),
@@ -701,12 +844,20 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         } else {
             (elevator_demand_rad, rudder_demand_rad)
         };
+        let elevator_rad = fault_injector.apply_stuck(elevator_rad, tick_time_s);
         // Tail rigging offset (manufacturing error): the physical
         // surface sits this far from the servo zero, so it adds to
         // every applied elevator incidence — including the fixed
         // trim incidence of the CG-only / uncontrolled divisions —
         // and the controller does not know it.
-        let elevator_rad = elevator_rad + conditions.variations.tail_incidence_offset_rad;
+        // Tail effectiveness stress: the physical surface
+        // incidence deviation is scaled plant-side, which is
+        // the Cm_delta_e mis-estimation the law cannot see
+        // (scaling the hybrid tail efficiency alone barely
+        // moves the strip lift increment). Neutral at 1.0.
+        let elevator_rad = TRIM_INCIDENCE_RAD
+            + conditions.variations.tail_effectiveness_scale * (elevator_rad - TRIM_INCIDENCE_RAD)
+            + conditions.variations.tail_incidence_offset_rad;
         let pilot_target = PilotPositionTarget::try_new(&aircraft, pilot_position_m)?;
         let intent = mapping.normalized_target(pilot_target)?;
         let input = TailFlightTickInput::new(
@@ -725,7 +876,11 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
             k_tail: conditions.trim_drag_k_tail,
             ..TrimDrag::DEFAULT
         };
-        let wind_ned_mps = [-effective_headwind_mps, 0.0, gust.vertical_mps];
+        let wind_ned_mps = [
+            -effective_headwind_mps,
+            0.0,
+            gust.vertical_mps + cell_vertical_wind_mps,
+        ];
         if trim_drag_active {
             state = apply_trim_drag_impulse(
                 &aircraft,
@@ -769,54 +924,63 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
                 let sensors = observe_tail_controller(&aircraft, terminal, &load)?;
                 let telemetry = sensors.telemetry;
                 let cg = telemetry.composite_cg_position_ned_m.components();
-                let (induced_drag_n, profile_drag_n) = polar_drag_breakdown(
-                    &rewrite,
-                    &surfaces,
-                    terminal,
-                    &sensors,
-                    [-effective_headwind_mps, 0.0, gust.vertical_mps],
-                );
-                samples.push(SimSample {
-                    t_s: t_contact,
-                    altitude_m: telemetry.altitude_m,
-                    airspeed_mps: telemetry.airspeed_mps,
-                    pitch_deg: telemetry.pitch_rad.to_degrees(),
-                    sink_mps: sensors.composite_cg_velocity_ned_mps.components()[2],
-                    distance_m: (cg[0] - origin[0]).hypot(cg[1] - origin[1]),
-                    track_length_m: track_length_m
-                        + previous_cg.map_or(0.0, |previous| {
-                            (cg[0] - previous[0]).hypot(cg[1] - previous[1])
-                        }),
-                    projected_distance_m: cg[0] - origin[0],
-                    pilot_position_m: terminal.flight_state().pilot_position_m(),
-                    elevator_deg: terminal.incidence().elevator_rad().to_degrees(),
-                    rudder_deg: terminal.incidence().rudder_rad().to_degrees(),
-                    alpha_deg: sensors.datum_alpha_rad.map_or(f64::NAN, f64::to_degrees),
-                    drag_n: drag_n(&aircraft, &sensors)
-                        + TrimDrag {
-                            k_tail: conditions.trim_drag_k_tail,
-                            ..TrimDrag::DEFAULT
-                        }
-                        .force_n(
-                            0.5 * AIR_DENSITY_KG_M3
-                                * telemetry.airspeed_mps
-                                * telemetry.airspeed_mps,
-                            state.incidence().elevator_rad(),
-                        ),
-                    induced_drag_n,
-                    profile_drag_n,
-                    pitch_rate_deg_s: terminal.flight_state().angular_velocity_body().components()
-                        [1]
-                    .to_degrees(),
-                    pilot_velocity_mps: terminal.flight_state().pilot_velocity_mps(),
-                    // No controller update happens at the
-                    // contact instant, so there is no alpha_hat
-                    // contemporaneous with this sample; pairing
-                    // the held estimate with terminal true alpha
-                    // would misstate e_alpha.
-                    alpha_hat_deg: f64::NAN,
-                    e_alpha_deg: f64::NAN,
-                });
+                final_distance_m = (cg[0] - origin[0]).hypot(cg[1] - origin[1]);
+                if record_samples {
+                    let (induced_drag_n, profile_drag_n) = polar_drag_breakdown(
+                        &rewrite,
+                        &surfaces,
+                        terminal,
+                        &sensors,
+                        [
+                            -effective_headwind_mps,
+                            0.0,
+                            gust.vertical_mps + cell_vertical_wind_mps,
+                        ],
+                    );
+                    samples.push(SimSample {
+                        t_s: t_contact,
+                        altitude_m: telemetry.altitude_m,
+                        airspeed_mps: telemetry.airspeed_mps,
+                        pitch_deg: telemetry.pitch_rad.to_degrees(),
+                        sink_mps: sensors.composite_cg_velocity_ned_mps.components()[2],
+                        distance_m: (cg[0] - origin[0]).hypot(cg[1] - origin[1]),
+                        track_length_m: track_length_m
+                            + previous_cg.map_or(0.0, |previous| {
+                                (cg[0] - previous[0]).hypot(cg[1] - previous[1])
+                            }),
+                        projected_distance_m: cg[0] - origin[0],
+                        pilot_position_m: terminal.flight_state().pilot_position_m(),
+                        elevator_deg: terminal.incidence().elevator_rad().to_degrees(),
+                        rudder_deg: terminal.incidence().rudder_rad().to_degrees(),
+                        alpha_deg: sensors.datum_alpha_rad.map_or(f64::NAN, f64::to_degrees),
+                        drag_n: drag_n(&aircraft, &sensors)
+                            + TrimDrag {
+                                k_tail: conditions.trim_drag_k_tail,
+                                ..TrimDrag::DEFAULT
+                            }
+                            .force_n(
+                                0.5 * AIR_DENSITY_KG_M3
+                                    * telemetry.airspeed_mps
+                                    * telemetry.airspeed_mps,
+                                state.incidence().elevator_rad(),
+                            ),
+                        induced_drag_n,
+                        profile_drag_n,
+                        pitch_rate_deg_s: terminal
+                            .flight_state()
+                            .angular_velocity_body()
+                            .components()[1]
+                            .to_degrees(),
+                        pilot_velocity_mps: terminal.flight_state().pilot_velocity_mps(),
+                        // No controller update happens at the
+                        // contact instant, so there is no alpha_hat
+                        // contemporaneous with this sample; pairing
+                        // the held estimate with terminal true alpha
+                        // would misstate e_alpha.
+                        alpha_hat_deg: f64::NAN,
+                        e_alpha_deg: f64::NAN,
+                    });
+                }
                 break;
             }
         }
@@ -843,6 +1007,8 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         samples,
         termination,
         alpha_evaluation,
+        fault_exposure,
+        final_distance_m,
     })
 }
 
@@ -872,6 +1038,8 @@ mod tests {
             target_speed_mps: 9.25,
             fixed_pilot_position_m: None,
             conditions: RealWorldConfig::ideal(),
+            record_samples: true,
+            stop_distance_m: None,
         })
         .expect("flight runs");
         assert!(run.samples.len() > 100);
@@ -899,6 +1067,8 @@ mod tests {
             target_speed_mps: 9.25,
             fixed_pilot_position_m: None,
             conditions: RealWorldConfig::ideal(),
+            record_samples: true,
+            stop_distance_m: None,
         })
         .expect("flight runs");
         let pilot = run.samples[0].pilot_position_m;

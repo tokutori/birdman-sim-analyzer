@@ -63,6 +63,7 @@ pub struct RewriteAircraft {
     tail_proxies: Vec<HybridProxy>,
     fin_proxies: Vec<HybridProxy>,
     rows: Vec<StaticPolarRow>,
+    tail_effectiveness_scale: f64,
 }
 
 struct SurfaceSpec {
@@ -74,7 +75,7 @@ struct SurfaceSpec {
     tail_aerodynamics: Option<TailAerodynamics>,
 }
 
-fn surface_specs() -> [SurfaceSpec; 3] {
+fn surface_specs(tail_effectiveness_scale: f64) -> [SurfaceSpec; 3] {
     [
         SurfaceSpec {
             role: HybridSurfaceRole::MainWing,
@@ -91,8 +92,12 @@ fn surface_specs() -> [SurfaceSpec; 3] {
             lift_anchor: TAIL_LIFT_ANCHOR,
             mirror_span: TAIL_MIRROR_SPAN,
             tail_aerodynamics: Some(
-                TailAerodynamics::try_new(TAIL_TAIL_CD0, TAIL_TAIL_EFFICIENCY, TAIL_TAIL_CM)
-                    .expect("document tail aerodynamics are valid"),
+                TailAerodynamics::try_new(
+                    TAIL_TAIL_CD0,
+                    TAIL_TAIL_EFFICIENCY * tail_effectiveness_scale,
+                    TAIL_TAIL_CM,
+                )
+                .expect("document tail aerodynamics are valid"),
             ),
         },
         SurfaceSpec {
@@ -187,8 +192,12 @@ impl RewriteAircraft {
     pub fn with_variations(variations: &crate::sim::realworld::AircraftVariations) -> Self {
         let aircraft = AircraftModel::try_new(
             47.0,
-            InertiaTensor::diagonal(993.02176, 50.7894, 1028.25364)
-                .expect("document inertia is valid"),
+            InertiaTensor::diagonal(
+                993.02176,
+                50.7894 * variations.pitch_inertia_scale,
+                1028.25364,
+            )
+            .expect("document inertia is valid"),
             57.0 + variations.pilot_mass_delta_kg,
             0.0,
             -PILOT_TRAVEL_LIMIT_M,
@@ -205,7 +214,7 @@ impl RewriteAircraft {
         )
         .expect("document mass model is valid");
 
-        let specs = surface_specs();
+        let specs = surface_specs(variations.tail_effectiveness_scale);
         let mut sections = [
             build_sections(specs[0].sections),
             build_sections(specs[1].sections),
@@ -283,6 +292,7 @@ impl RewriteAircraft {
             tail_proxies: std::mem::take(&mut proxies[1]),
             fin_proxies: std::mem::take(&mut proxies[2]),
             rows,
+            tail_effectiveness_scale: variations.tail_effectiveness_scale,
         }
     }
 
@@ -293,7 +303,7 @@ impl RewriteAircraft {
 
     /// Borrows the three prepared surfaces in canonical order.
     pub fn surfaces(&self) -> [HybridSurface<'_>; 3] {
-        let specs = surface_specs();
+        let specs = surface_specs(self.tail_effectiveness_scale);
         let storages: [(&Vec<HybridSection>, &Vec<HybridProxy>); 3] = [
             (&self.wing_sections, &self.wing_proxies),
             (&self.tail_sections, &self.tail_proxies),

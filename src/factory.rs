@@ -74,6 +74,13 @@ pub enum ControllerKind {
     /// most of the 0.105 stall benefit without its test
     /// p10 loss (stall-leaning quiet variant).
     ElevatorAutopilotExp06G0110,
+    /// Autopilot (slew 0.10) with trim disturbance observer:
+    /// disturbance estimate clamp 0.14 rad (against the
+    /// established 0.04 trim-integral clamp) and slew
+    /// relaxation toward 0.35 rad/s as the estimate grows.
+    /// For unknown composite-CG offset: record attempts with
+    /// the CG position not known exactly.
+    ElevatorAutopilotDob,
     /// Elevator-allocated state-feedback law with
     /// elevator-specific tuned gains: the ideal-observation
     /// theoretical-ceiling baseline.
@@ -123,6 +130,7 @@ impl ControllerKind {
             "elevator-autopilot-exp06" => Some(Self::ElevatorAutopilotExp06),
             "elevator-autopilot-exp06-flare075" => Some(Self::ElevatorAutopilotExp06Flare075),
             "elevator-autopilot-exp06-g0110" => Some(Self::ElevatorAutopilotExp06G0110),
+            "elevator-autopilot-dob" => Some(Self::ElevatorAutopilotDob),
             "elevator-ideal-tuned" => Some(Self::ElevatorIdealTuned),
             "cg-human" => Some(Self::CgHuman),
             "cg-human-tuned" => Some(Self::CgHumanTuned),
@@ -147,6 +155,7 @@ impl ControllerKind {
             Self::ElevatorAutopilotExp06 => "elevator-autopilot-exp06",
             Self::ElevatorAutopilotExp06Flare075 => "elevator-autopilot-exp06-flare075",
             Self::ElevatorAutopilotExp06G0110 => "elevator-autopilot-exp06-g0110",
+            Self::ElevatorAutopilotDob => "elevator-autopilot-dob",
             Self::ElevatorIdealTuned => "elevator-ideal-tuned",
             Self::CgHuman => "cg-human",
             Self::CgHumanTuned => "cg-human-tuned",
@@ -172,6 +181,7 @@ impl ControllerKind {
             | Self::ElevatorAutopilotExp06
             | Self::ElevatorAutopilotExp06Flare075
             | Self::ElevatorAutopilotExp06G0110
+            | Self::ElevatorAutopilotDob
             | Self::ElevatorIdealTuned => ActuatorMask::ELEVATOR_ONLY,
             Self::Combined | Self::CombinedSeparated | Self::CgHumanDamper => {
                 ActuatorMask::COMBINED
@@ -193,7 +203,8 @@ impl ControllerKind {
             | Self::ElevatorEnergy
             | Self::ElevatorAutopilotExp06
             | Self::ElevatorAutopilotExp06Flare075
-            | Self::ElevatorAutopilotExp06G0110 => EstimatorKind::VerticalFusion,
+            | Self::ElevatorAutopilotExp06G0110
+            | Self::ElevatorAutopilotDob => EstimatorKind::VerticalFusion,
             _ => EstimatorKind::Legacy,
         }
     }
@@ -292,6 +303,9 @@ pub const TUNE_KEYS: &[&str] = &[
     "ap-guard-vcoord",
     "ap-exp-lambda-flare",
     "ap-exp-lambda-slow",
+    "ap-dob-limit",
+    "ap-dob-rate",
+    "ap-dob-slew-max",
     "est-beta",
     "human-delay",
     "human-decision",
@@ -522,10 +536,15 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
         | ControllerKind::ElevatorEnergy
         | ControllerKind::ElevatorAutopilotExp06
         | ControllerKind::ElevatorAutopilotExp06Flare075
-        | ControllerKind::ElevatorAutopilotExp06G0110 => {
+        | ControllerKind::ElevatorAutopilotExp06G0110
+        | ControllerKind::ElevatorAutopilotDob => {
             let mut params = AutopilotParams::default();
             match spec.kind {
                 ControllerKind::ElevatorAutopilotSlew010 => params.command_slew_rad_s = 0.10,
+                ControllerKind::ElevatorAutopilotDob => {
+                    params.command_slew_rad_s = 0.10;
+                    params.dob_limit_rad = 0.14;
+                }
                 ControllerKind::ElevatorAutopilotSlew015 => params.command_slew_rad_s = 0.15,
                 ControllerKind::ElevatorEnergy => {
                     params.command_slew_rad_s = 0.10;
@@ -649,6 +668,7 @@ mod tests {
             "elevator-autopilot-exp06",
             "elevator-autopilot-exp06-flare075",
             "elevator-autopilot-exp06-g0110",
+            "elevator-autopilot-dob",
         ] {
             let kind = ControllerKind::parse(name).expect(name);
             assert_eq!(kind.name(), name);

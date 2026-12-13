@@ -16,6 +16,7 @@ use crate::cli::Scenario;
 use crate::division::{ActuatorMask, Division};
 use crate::factory::{BuildSpec, ControllerKind, build_controller};
 use crate::report::{provenance, write_sim_csv};
+use crate::sim::environment::Rng;
 use crate::sim::realworld::{
     ERROR_ITEMS, RealWorldConfig, SeedSet, error_draws, wilson_interval_95,
 };
@@ -65,6 +66,9 @@ pub(crate) fn run_monte_carlo(
     seed_set: SeedSet,
     out_dir: &std::path::Path,
     tune: &[(String, f64)],
+    sigma_scale: f64,
+    exit_speed_sigma_mps: f64,
+    exit_pitch_sigma_deg: f64,
 ) -> Result<(), Box<dyn Error>> {
     let base_conditions = base.conditions.unwrap_or_else(RealWorldConfig::stage3);
     // Stall break from the single aircraft constant, not a rounded
@@ -93,7 +97,23 @@ pub(crate) fn run_monte_carlo(
     rows.push('\n');
     for (run_index, zs) in draws.iter().enumerate() {
         let seed = seed_base + run_index as u64;
-        let config = RealWorldConfig::draw_around(base_conditions, seed, zs);
+        let config = RealWorldConfig::draw_around_scaled(base_conditions, seed, zs, sigma_scale);
+        // Exit-state randomization (stress axes): drawn from a
+        // seed stream disjoint from the error items and the
+        // in-flight noise, truncated at +/-3 sigma. The
+        // controller still builds against the nominal exit.
+        let run_exit = if exit_speed_sigma_mps > 0.0 || exit_pitch_sigma_deg > 0.0 {
+            let mut exit_rng = Rng::new(seed ^ 0xE417_57A7);
+            ExitState {
+                airspeed_mps: exit.airspeed_mps
+                    + exit_speed_sigma_mps * exit_rng.truncated_gaussian(),
+                pitch_rad: exit.pitch_rad
+                    + exit_pitch_sigma_deg.to_radians() * exit_rng.truncated_gaussian(),
+                ..exit
+            }
+        } else {
+            exit
+        };
         let run = run_flight(RunSpec {
             division: Division::new(mask, base.observation),
             controller: build_controller(&BuildSpec {
@@ -106,11 +126,13 @@ pub(crate) fn run_monte_carlo(
                 options: base.options,
                 tune,
             }),
-            exit,
+            exit: run_exit,
             headwind_mps,
             target_speed_mps,
             fixed_pilot_position_m: None,
             conditions: config,
+            record_samples: true,
+            stop_distance_m: None,
         })?;
         if save_runs.contains(&run_index) {
             std::fs::create_dir_all(out_dir)?;
@@ -217,7 +239,7 @@ pub(crate) fn run_monte_carlo(
         (distances.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / distances.len() as f64).sqrt();
     let stall_runs = stall_exceeded.iter().filter(|exceeded| **exceeded).count();
     println!(
-        "monte carlo: {} runs{}, division {}, controller {}, estimator {}, exit airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s, base gain_scale {:.2}, flare_speed_override {:.2} m/s, guard_release {}, trim_drag_k {:.2}, seed_set {}, seed_base {}",
+        "monte carlo: {} runs{}, division {}, controller {}, estimator {}, exit airspeed {:.2} m/s, altitude {:.2} m, pitch {:+.1} deg, headwind {:.2} m/s, base gain_scale {:.2}, flare_speed_override {:.2} m/s, guard_release {}, trim_drag_k {:.2}, seed_set {}, seed_base {}, sigma_scale {:.2}, exit_speed_sigma {:.2} m/s, exit_pitch_sigma {:.2} deg",
         runs,
         if latin_hypercube {
             " (latin hypercube)"
@@ -238,7 +260,10 @@ pub(crate) fn run_monte_carlo(
         base.options.alpha_guard_release,
         base_conditions.trim_drag_k_tail,
         seed_set.name(),
-        seed_base
+        seed_base,
+        sigma_scale,
+        exit_speed_sigma_mps,
+        exit_pitch_sigma_deg
     );
     println!(
         "distance: mean {:.1} m, std {:.1} m, p50 {:.1} m, p10 {:.1} m, p5 {:.1} m, min {:.1} m, max {:.1} m",
@@ -355,6 +380,8 @@ pub(crate) fn run_error_sensitivity(
                 target_speed_mps,
                 fixed_pilot_position_m: None,
                 conditions: config,
+                record_samples: true,
+                stop_distance_m: None,
             })?;
             let last = run.samples.last().ok_or("empty flight")?;
             let max_alpha = run

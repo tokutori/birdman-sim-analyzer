@@ -25,6 +25,7 @@
 //! the real aircraft or the simulator ABI.
 
 pub mod estimator;
+pub mod fdi;
 pub mod laws;
 
 /// How the angle of attack fed to a law's guard terms is

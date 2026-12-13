@@ -230,3 +230,29 @@ messages. Physics is unchanged.
    total drag; stall alpha (sigma 0.5 deg) and CLmax (sigma
    3%) are separate Monte Carlo parameters, exceedance
    judged against each draw's own stall break.
+
+### Stress axes (`--stress key=value`, 2026-12-13)
+
+The 19 Monte Carlo error items leave several plant axes fixed
+that a tail-dependent law leans on. `--stress` adds
+deterministic degradation on top of the draws (single runs
+included); every default is neutral, so representative
+numbers are unchanged without it. Plant: `tail-effectiveness`
+(0.1..=1.4, scales the applied elevator incidence deviation
+plant-side — the Cm_delta_e proxy, since scaling the hybrid
+tail efficiency alone barely moves the strip lift increment —
+plus the tail efficiency; the controller trim table stays
+nominal),
+`pitch-inertia-scale` (Iyy), `cg-offset-m` (added to the drawn
+CG item). Actuator/interface: `servo-tau-s` (nominal 0.06),
+`command-delay-ms` (nominal 60; the draw still scales it
+lognormally), `elevator-limit-deg` (nominal about 10.9).
+Sensor degradation: `pitot-scale` (multiplicative calibration
+error), `altitude-dropout-prob` (nominal 0.02),
+`airspeed-lag-tau-s` (nominal 0.25). Monte Carlo level:
+`sigma-scale` widens all 19 items (truncation widens with
+them), `exit-speed-sigma` / `exit-pitch-sigma-deg` randomize
+the exit state per run (truncated, disjoint seed stream; the
+controller still builds against the nominal exit). Tolerance
+curves over these axes are recorded in
+[controllers.md](controllers.md).

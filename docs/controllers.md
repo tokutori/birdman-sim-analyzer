@@ -832,3 +832,68 @@ defaults unchanged. Single-run confirmation, custom exit
 
 MC60 seed-separated values are in the best-set table
 above; the named forms reproduce the tune recipes.
+
+### Robustness extension (2026-12-13): existing-CLI axes, stress axes, unknown CG
+
+Custom exit (8.0 m/s, 11.0 m, -5 deg, headwind 2 m/s),
+stage3 MC60 training unless noted; mean / p10 / stall
+exceedance / travel / qHF. Full tables:
+`~/workspace/flight-graphs/robustness-stage1-20261213/`,
+`robustness-stage2-20261213/`, `cg-sweep-20261213/`.
+
+**Stage 1 (existing CLI, 5 laws).** The only collapse is
+the low-speed nose-up exit (6.5 m/s, pitch +8 deg): stall
+exceedance 60/60 for every law; slew010/015 mean
+33.6/34.4 m, p10 16.2/15.0 m (bimodal), while CG-channel
+laws partly recover (human+damper 197.1/86.5,
+combined-separated 204.9/32.0, cg-human-tuned 153.5/26.1).
+Headwind is monotone (no collapse; low headwind raises
+human-law stall counts to 15-17/60). Backlash x3 costs
+slew010 mean -10.8 / p10 -21.4 m; trim-drag k 2.4 is
+inert. MC120 LHS validation: p10 equal or better, stall
+rate 5.8-6.7%. Error sensitivity: autopilot losses are
+small and monotone (largest profile drag +2 sigma, about
+-10 m); human/combined rows are single-seed mode switches
+and do not rank items.
+
+**Stage 2 (stress axes, slew010 / human+damper /
+combined-separated).** Mean distance never collapses;
+collapse appears in p10, stall and activity.
+combined-separated is the most fragile: command delay
+200 ms mean -44.0, travel 328.5 deg, qHF 5.669 (collapse
+already at 120 ms); pitot scale 0.9 mean -42.1; exit
+randomization (speed sigma 1.0, pitch sigma 3.0) p10
+-46.6, stall 16/60 for all three laws. slew010 holds
+distance best but pitot scale 1.1 explodes stall
+3 -> 21/60 while mean rises (a stall collapse that looks
+like improvement in the mean), and exit randomization
+costs p10 -41.9. Human+damper is delay-insensitive but
+stall-fragile (sigma-scale 2.0: 19/60; aft CG -0.05 m:
+19/60). Sigma-scale alone: mean unchanged, p10 down
+(slew010 2.0: -29.9). Inert axes: pitch inertia +/-30%,
+servo tau to 0.20 s, elevator limit 6 deg, altitude
+dropout 0.3. Tail effectiveness (incidence-gain wiring):
+distance holds 0.6-1.4, activity scales with gain
+(slew010 travel 20.3 deg at 0.6 to 83.4 at 1.4).
+
+**Unknown CG (`--cg-offset-m`, airframe COM offset;
+composite shift is 47/104 of it; negative = aft).**
+Deterministic stage2 sweep -15..+15 cm: hands-off
+collapses aft (20.8 m at -15 cm) and forward (41.8 m at
++15 cm); cg-human-tuned survives aft by pilot travel
+(178-312 m) and decays forward (110.9 m at +15 cm);
+slew010 holds the whole range (327.3-349.4 m).
+`elevator-autopilot-dob` (trim disturbance observer,
+clamp 0.14 rad, rate 0.012, slew relaxation toward
+0.35 rad/s as the estimate grows) flattens the map
+further aft (342.5 m at -15 cm against slew010 339.5)
+at a small forward cost (329.4 against 327.3 at +15 cm
+deterministic; MC60 mean 298.3 against 283.6). MC60:
+aft stall exceedance falls with the DOB (-15 cm:
+19 -> 13/60; -10 cm: 10 -> 7/60), forward mean rises
+(+15 cm: +14.7 m), travel rises (59.8/70.3 deg at the
+extremes against 41.1/48.6). Nominal MC60 is unchanged
+within noise (310.2/172.2/3 against 311.5/174.1/3).
+For a record attempt with CG not known exactly, the DOB
+variant is the distance-remaining choice; slew010 stays
+the quiet balanced default.

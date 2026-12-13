@@ -172,3 +172,8 @@ seed は `--seed-set training|validation|test` で区分し、
   （速度と高度が周期的に入れ替わる振動）の切り分け。
 - [docs/physics-boundary.md](docs/physics-boundary.md) — 物理 crate
   公開 API で可能だったことと不足していたこと。
+- [docs/survival-250.md](docs/survival-250.md) — 「何が何でも
+  250m飛ばす部門」の定義、故障軸、L90 / L50 評価、FDI と
+  FHA/FMEA 網羅性点検。
+- [docs/standards.md](docs/standards.md) — 航空規格・評価手法の適用
+  （飛行性基準、Dryden 乱流、1-cosine 離散ガスト、借用範囲）。
