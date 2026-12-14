@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""飛行 CSV の比較グラフ（距離軸10段パネル標準形）を生成する。
+"""飛行 CSV の比較グラフ（距離軸12段パネル標準形）を生成する。
 
 使い方:
     python3 tools/plot/compare.py --title "題名" --output out.png \

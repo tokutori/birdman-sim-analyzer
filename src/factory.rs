@@ -82,6 +82,23 @@ pub enum ControllerKind {
     /// turb181 on distance, travel and HF; training MC60
     /// mean/p10/travel also lead (see docs/controllers.md).
     ElevatorAutopilotCruise87Slew009,
+    /// cruise87-slew009 plus the turb199 flare package
+    /// (ksink 0.12, monotone flare schedule, flare pitch
+    /// command tau 0.6 s) and pitch-rate gain 0.45: the
+    /// all-panel vibration form (stage 32). Altitude,
+    /// airspeed, pitch, alpha, sink and elevator band RMS
+    /// are jointly minimised; see docs/controllers.md.
+    ElevatorAutopilotCruise87Slew009Flare,
+    /// Stage-32 all-panel form with the low-frequency
+    /// (phugoid-band) damping restored (stage 33): pitch
+    /// gain 0.80, speed-derivative gain 0.01, flare pitch
+    /// command tau 0.5 s. The stage-32 form cut the
+    /// above-0.5 Hz band to about a quarter of turb170 but
+    /// left the 0.05-0.5 Hz band larger than
+    /// cruise87-slew009 in the stage2 flare; this form
+    /// brings both bands down together at a small travel
+    /// and HF price. See docs/controllers.md.
+    ElevatorAutopilotCruise87Slew009Flare05Kt08Kdv001,
     /// Autopilot (slew 0.10) plus energy-height-rate outer
     /// loop term (`ap-energy-k`).
     ElevatorEnergy,
@@ -216,6 +233,12 @@ impl ControllerKind {
                 Some(Self::ElevatorAutopilotSlew015GuardKqCruise85)
             }
             "elevator-autopilot-cruise87-slew009" => Some(Self::ElevatorAutopilotCruise87Slew009),
+            "elevator-autopilot-cruise87-slew009-flare" => {
+                Some(Self::ElevatorAutopilotCruise87Slew009Flare)
+            }
+            "elevator-autopilot-cruise87-slew009-flare05-kt08-kdv001" => {
+                Some(Self::ElevatorAutopilotCruise87Slew009Flare05Kt08Kdv001)
+            }
             "elevator-energy" => Some(Self::ElevatorEnergy),
             "elevator-autopilot-exp06" => Some(Self::ElevatorAutopilotExp06),
             "elevator-autopilot-exp06-flare075" => Some(Self::ElevatorAutopilotExp06Flare075),
@@ -265,6 +288,12 @@ impl ControllerKind {
                 "elevator-autopilot-slew015-guardkq-cruise85"
             }
             Self::ElevatorAutopilotCruise87Slew009 => "elevator-autopilot-cruise87-slew009",
+            Self::ElevatorAutopilotCruise87Slew009Flare => {
+                "elevator-autopilot-cruise87-slew009-flare"
+            }
+            Self::ElevatorAutopilotCruise87Slew009Flare05Kt08Kdv001 => {
+                "elevator-autopilot-cruise87-slew009-flare05-kt08-kdv001"
+            }
             Self::ElevatorEnergy => "elevator-energy",
             Self::ElevatorAutopilotExp06 => "elevator-autopilot-exp06",
             Self::ElevatorAutopilotExp06Flare075 => "elevator-autopilot-exp06-flare075",
@@ -307,6 +336,8 @@ impl ControllerKind {
             | Self::ElevatorAutopilotSlew015GuardKqCruise87
             | Self::ElevatorAutopilotSlew015GuardKqCruise85
             | Self::ElevatorAutopilotCruise87Slew009
+            | Self::ElevatorAutopilotCruise87Slew009Flare
+            | Self::ElevatorAutopilotCruise87Slew009Flare05Kt08Kdv001
             | Self::ElevatorEnergy
             | Self::ElevatorAutopilotExp06
             | Self::ElevatorAutopilotExp06Flare075
@@ -342,6 +373,8 @@ impl ControllerKind {
             | Self::ElevatorAutopilotSlew015GuardKqCruise87
             | Self::ElevatorAutopilotSlew015GuardKqCruise85
             | Self::ElevatorAutopilotCruise87Slew009
+            | Self::ElevatorAutopilotCruise87Slew009Flare
+            | Self::ElevatorAutopilotCruise87Slew009Flare05Kt08Kdv001
             | Self::ElevatorEnergy
             | Self::ElevatorAutopilotExp06
             | Self::ElevatorAutopilotExp06Flare075
@@ -469,6 +502,9 @@ pub const TUNE_KEYS: &[&str] = &[
     "ap-capture-heading",
     "ap-theta-tau-flare",
     "ap-sink-tau",
+    "ap-kq-lf",
+    "ap-kq-lf-tau",
+    "ap-flare-monotone-leak",
     "est-beta",
     "human-delay",
     "human-decision",
@@ -718,6 +754,8 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
         | ControllerKind::ElevatorAutopilotSlew015GuardKqCruise87
         | ControllerKind::ElevatorAutopilotSlew015GuardKqCruise85
         | ControllerKind::ElevatorAutopilotCruise87Slew009
+        | ControllerKind::ElevatorAutopilotCruise87Slew009Flare
+        | ControllerKind::ElevatorAutopilotCruise87Slew009Flare05Kt08Kdv001
         | ControllerKind::ElevatorEnergy
         | ControllerKind::ElevatorAutopilotExp06
         | ControllerKind::ElevatorAutopilotExp06Flare075
@@ -751,6 +789,22 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
                 }
                 ControllerKind::ElevatorAutopilotCruise87Slew009 => {
                     params.command_slew_rad_s = 0.09
+                }
+                ControllerKind::ElevatorAutopilotCruise87Slew009Flare => {
+                    params.command_slew_rad_s = 0.09;
+                    params.sink_pitch_gain_rad_per_mps = 0.12;
+                    params.flare_monotone_altitude = 1.0;
+                    params.flare_pitch_command_tau_s = 0.6;
+                    params.pitch_rate_gain = 0.45;
+                }
+                ControllerKind::ElevatorAutopilotCruise87Slew009Flare05Kt08Kdv001 => {
+                    params.command_slew_rad_s = 0.09;
+                    params.sink_pitch_gain_rad_per_mps = 0.12;
+                    params.flare_monotone_altitude = 1.0;
+                    params.flare_pitch_command_tau_s = 0.5;
+                    params.pitch_rate_gain = 0.45;
+                    params.pitch_gain = 0.80;
+                    params.speed_derivative_pitch_gain_rad_per_mps2 = 0.01;
                 }
                 ControllerKind::ElevatorEnergy => {
                     params.command_slew_rad_s = 0.10;
@@ -823,7 +877,9 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
                     _ => {}
                 }
             }
-            if spec.kind == ControllerKind::ElevatorAutopilotCruise87Slew009
+            if (spec.kind == ControllerKind::ElevatorAutopilotCruise87Slew009
+                || spec.kind == ControllerKind::ElevatorAutopilotCruise87Slew009Flare
+                || spec.kind == ControllerKind::ElevatorAutopilotCruise87Slew009Flare05Kt08Kdv001)
                 && !spec.tune.iter().any(|(key, _)| key == "sf-cruise-speed")
             {
                 schedule.cruise_speed_mps = 8.7;
@@ -1022,6 +1078,7 @@ mod tests {
             "elevator-autopilot-slew015-guardkq-cruise87",
             "elevator-autopilot-slew015-guardkq-cruise85",
             "elevator-autopilot-cruise87-slew009",
+            "elevator-autopilot-cruise87-slew009-flare",
             "elevator-energy",
             "elevator-autopilot-exp06",
             "elevator-autopilot-exp06-flare075",

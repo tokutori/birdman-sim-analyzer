@@ -356,6 +356,27 @@ pub struct AutopilotParams {
     /// response) while removing estimator noise from the
     /// pitch command.
     pub flare_sink_tau_s: f64,
+    /// Extra pitch-rate damping gain on the low-passed pitch
+    /// rate only (rad incidence per rad/s); 0 disables
+    /// (default). The plain rate gain follows estimator
+    /// noise above about 0.5 Hz, so raising it to damp the
+    /// phugoid band (about 0.1 Hz) re-excites the elevator
+    /// at high frequency; this term adds damping where the
+    /// phugoid lives and is filtered out above it. The
+    /// low-pass phase lag at 0.1 Hz is about 27 deg at the
+    /// default tau, so part of the term acts as attitude
+    /// stiffness there.
+    pub pitch_rate_lf_gain: f64,
+    /// Low-pass tau (s) for the pitch-rate LF term.
+    pub pitch_rate_lf_tau_s: f64,
+    /// Monotone flare reference leak (m/s); 0 disables
+    /// (default, strict minimum-so-far). With a leak the
+    /// reference altitude may rise back toward the filtered
+    /// altitude at at most this rate, so a sustained
+    /// balloon-up eventually restores the pitch-down
+    /// schedule response that the strict ratchet removes,
+    /// while short noise excursions stay blocked.
+    pub flare_monotone_leak_mps: f64,
 }
 
 impl Default for AutopilotParams {
@@ -412,6 +433,9 @@ impl Default for AutopilotParams {
             capture_launch_heading: 0.0,
             flare_pitch_command_tau_s: 0.0,
             flare_sink_tau_s: 0.0,
+            pitch_rate_lf_gain: 0.0,
+            pitch_rate_lf_tau_s: 0.8,
+            flare_monotone_leak_mps: 0.0,
         }
     }
 }
@@ -473,6 +497,9 @@ impl AutopilotParams {
             "ap-capture-heading" => self.capture_launch_heading = value.clamp(0.0, 1.0),
             "ap-theta-tau-flare" => self.flare_pitch_command_tau_s = value.clamp(0.0, 3.0),
             "ap-sink-tau" => self.flare_sink_tau_s = value.clamp(0.0, 3.0),
+            "ap-kq-lf" => self.pitch_rate_lf_gain = value.clamp(0.0, 3.0),
+            "ap-kq-lf-tau" => self.pitch_rate_lf_tau_s = value.clamp(0.05, 3.0),
+            "ap-flare-monotone-leak" => self.flare_monotone_leak_mps = value.clamp(0.0, 1.0),
             _ => return false,
         }
         true
@@ -536,6 +563,8 @@ pub struct ElevatorAutopilot {
     maccready_excess_mps: f64,
     /// Low-passed sink estimate for the flare sink term.
     flare_sink_lp_mps: Option<f64>,
+    /// Low-passed pitch rate for the LF damping term.
+    pitch_rate_lp_rad_s: Option<f64>,
 }
 
 impl ElevatorAutopilot {
@@ -577,6 +606,7 @@ impl ElevatorAutopilot {
             elapsed_s: 0.0,
             maccready_excess_mps: 0.0,
             flare_sink_lp_mps: None,
+            pitch_rate_lp_rad_s: None,
         }
     }
 
@@ -636,6 +666,10 @@ impl ControlLaw for ElevatorAutopilot {
                 .flare_reference_altitude_m
                 .get_or_insert(*filtered_altitude);
             *reference = reference.min(*filtered_altitude);
+            if self.params.flare_monotone_leak_mps > 0.0 {
+                *reference = (*reference + self.params.flare_monotone_leak_mps * dt_s)
+                    .min(*filtered_altitude);
+            }
             *reference
         } else {
             lead_altitude_m
@@ -888,7 +922,16 @@ impl ControlLaw for ElevatorAutopilot {
                 let weight = launch_weight(self.elapsed_s, self.params.launch_fade_s);
                 rate_gain += weight * (self.params.launch_pitch_rate_gain - rate_gain);
             }
-            gain * error_rad + rate_gain * input.pitch_rate_rad_s
+            let mut inner = gain * error_rad + rate_gain * input.pitch_rate_rad_s;
+            if self.params.pitch_rate_lf_gain > 0.0 {
+                let lp = self
+                    .pitch_rate_lp_rad_s
+                    .get_or_insert(input.pitch_rate_rad_s);
+                let a = dt_s / (self.params.pitch_rate_lf_tau_s + dt_s);
+                *lp += a * (input.pitch_rate_rad_s - *lp);
+                inner += self.params.pitch_rate_lf_gain * *lp;
+            }
+            inner
         };
         let mut elevator_rad = feedforward_rad + self.trim_integral_rad + inner_rad;
         // Stall protection floor on the alpha proxy.

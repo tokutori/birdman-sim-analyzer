@@ -2267,6 +2267,25 @@ fn improved_entrants() -> Vec<Entrant> {
             tune: Vec::new(),
             wrapper: Wrapper::GuardReversalProbe,
         },
+        // Stage 33: all-panel vibration lineage priced on
+        // the survival axes. The stage-32 form and its
+        // low-frequency-damped descendant, behind the same
+        // FDI wrapper and heading capture as the other
+        // stage-26/31 entrants.
+        Entrant {
+            name: "elevator-autopilot-cruise87-slew009-flare+fdi2",
+            kind: ControllerKind::ElevatorAutopilotCruise87Slew009Flare,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![("ap-capture-heading".to_string(), 1.0)],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+        },
+        Entrant {
+            name: "elevator-autopilot-cruise87-slew009-flare05-kt08-kdv001+fdi2",
+            kind: ControllerKind::ElevatorAutopilotCruise87Slew009Flare05Kt08Kdv001,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![("ap-capture-heading".to_string(), 1.0)],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+        },
         entrant(
             "combined-separated+fdi",
             ControllerKind::CombinedSeparated,

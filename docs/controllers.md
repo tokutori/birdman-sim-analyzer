@@ -1582,3 +1582,108 @@ no single candidate wins every division. Data:
 `~/workspace/flight-graphs/tournament-20261215/` and
 `tournament-20261215-final-comparison-v2.png`;
 genealogy `controller-phylogeny-20261215e.md`.
+
+### All-panel vibration: cruise87-slew009-flare (2026-12-15, stage 32)
+
+The quiet metric covered elevator travel and q HF only;
+the user required vibration reduction on every panel
+(altitude, airspeed, pitch, alpha, sink, elevator).
+Metric: band RMS 0.05-0.5 Hz and >0.5 Hz per channel
+(altitude, airspeed, pitch, q, alpha, sink, elevator,
+drag, energy height), t >= 5 s, ideal + stage2
+custom-exit, composite = geometric mean ratio against
+turb170. About 50 candidates were priced (turb199
+flare package, slew tightening, cruise speed, ksink,
+sink/theta/command tau, kq, ktheta, energy-k,
+MacCready, and transplants onto cruise87-slew009 and
+guardkq-cruise87). Findings: the turb199 flare package
+(ksink 0.12, monotone flare, flare pitch tau 0.6 s)
+cuts stage2 HF band RMS to about 0.06-0.10 of turb170
+on every channel, at the price of LF sink/airspeed
+band rising to about 1.2-1.3; keeping ksink 0.24 with
+sink tau does not recover it (composite worse).
+quiet1 is worst on LF altitude/airspeed/sink
+(1.3-1.9 of turb170) despite low travel, confirming
+the metric gap. Best composite forms: turb199+kq0.55
+(0.520), cruise87-slew009+flare+kq0.45 (0.521),
+guardkq+flare (0.532); turb199 alone 0.538,
+cruise87-slew009 0.690, quiet1 0.817, turb170 1.000.
+
+Named form `elevator-autopilot-cruise87-slew009-flare`
+(cruise 8.7 m/s, slew 0.09 rad/s, ksink 0.12, monotone
+flare, flare pitch tau 0.6 s, kq 0.45; tune overrides
+apply) reproduces the recipe exactly: ideal 344.4 m /
+travel 6.3 deg, stage2 350.8 m / travel 6.2 deg /
+qHF 0.267 deg/s, against turb170 stage2 346.2 m /
+35.8 deg and quiet1 348.4 m / 6.9 deg. MC30 stage3
+training: mean 291.1 m, p10 175.5 m, stall exceedance
+3/30, travel 16.6 deg, qHF 0.582 deg/s, against
+turb199 305.1 / 172.1 / 7/30 / 28.3 deg / 0.735 and
+guardkq+flare 292.7 / 166.0 / 3/30 / 17.6 deg. The
+price against turb199 is MC mean; the gain is travel,
+HF and stall margin. Existing controllers are
+unchanged. Data: `~/workspace/flight-graphs/allpanel-20261215/`
+(sweep.py, sweep1.json, mc-*.log,
+allpanel-standard10-20261215b.png).
+
+### Low-frequency damping: cruise87-slew009-flare05-kt08-kdv001 (2026-12-15, stage 33)
+
+The user observed that the stage-32 form's vibration
+had shifted to the low-frequency side. Quantified with
+band RMS (LF 0.05-0.5 Hz, HF 0.5-5 Hz, linear detrend,
+cruise window t >= 5 s and altitude > 3.5 m, flare
+window altitude <= 3.5 m; 12 channels including pitch
+angle, pitch rate and pitch acceleration): the main
+scene is the stage2 flare, where HF fell to about
+0.03-0.07 of turb170 while LF rose to a median 1.11 of
+turb170 and 1.35 of cruise87-slew009 (pitch LF 2.37x,
+sink LF 1.99x against cruise87-slew009), so the shift
+is mostly the HF removal with a real LF increase on
+top. Stage2 cruise LF also rose against
+cruise87-slew009 (median 2.26x) but stayed below
+turb170 (0.90x). Ablation attributes the cruise rise
+mainly to the pitch-rate gain cut 0.75 -> 0.45 and the
+flare rise to the flare package (ksink 0.12, monotone
+schedule, flare pitch tau 0.6 s phase lag).
+
+About 70 candidates were priced (kv, kdv, energy-k,
+ksink/sink-tau, pitch-command tau, ktheta, kq, slew,
+exp-lambda, MacCready, trim integral, cruise speed,
+plus two new tune terms: `ap-kq-lf`/`ap-kq-lf-tau`,
+extra damping on the low-passed pitch rate only, and
+`ap-flare-monotone-leak`, a leak on the monotone flare
+reference; both default off and reproduce the previous
+behaviour exactly). Raising kv, energy-k, ksink or
+exp-lambda did not damp the LF band; kdv and ktheta
+did, at HF/travel cost, and kdv alone cost Monte Carlo
+mean.
+
+Named form
+`elevator-autopilot-cruise87-slew009-flare05-kt08-kdv001`
+(stage-32 form with pitch gain 0.80, speed-derivative
+gain 0.01, flare pitch tau 0.5 s; tune overrides
+apply). Stage2 band RMS against the stage-32 form,
+geometric mean over 12 channels: cruise LF 0.59, flare
+LF 0.69, HF 1.30 (still about a third of turb170);
+ideal cruise LF 0.60, flare LF 0.96. Stage2 single
+flight 349.3 m / travel 7.1 deg against 350.8 m /
+6.2 deg. MC60 stage3 training: mean 310.0 m, p10
+175.3 m, stall exceedance 6/60, travel 21.5 deg, qHF
+0.687 deg/s, against the stage-32 form 309.6 / 175.4 /
+5/60 / 18.0 / 0.631. The price is travel, HF and one
+stall-exceedance run; distance and p10 are unchanged.
+Survival spot check (10 runs/cell, training,
+slow-launch / cg-aft / dryden-turbulence / sensor-noise
+/ composite-chaos): L90 2/2/2/3/0, identical to the
+stage-32 form and below turb212 (6/4/2/4/0) on
+slow-launch and cg-aft; the LF change does not worsen
+the weak axes, and does not fix them either. Both
+forms are registered as survival entrants behind the
+fdi2 wrapper. Existing controllers are unchanged.
+Data: `~/workspace/flight-graphs/lowfreq-20261215/`
+(sweep_lf.py, sweep_lf.json, analyze_lowfreq.py,
+results.json, tables.md, mc*.log, survival-spot/,
+lowfreq-standard12-compare-20261215a.png,
+lowfreq-standard12-lf1-only-20261215a.png). The plot
+standard form is now 12 panels (pitch angle and pitch
+acceleration added).

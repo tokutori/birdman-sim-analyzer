@@ -5,13 +5,14 @@ analyzer が出力する飛行 CSV（``sim-*.csv``）の読み込み、派生量
 パネルの標準形をここへ集約する。用途別エントリ
 （``compare.py``、``activity.py``）はこのモジュールだけを使う。
 
-標準形のパネルは次の10段である。抗力内訳と力学的エネルギー
+標準形のパネルは次の12段である。抗力内訳と力学的エネルギー
 内訳は積み上げではなく重ね描きとし、実線が合計、破線と点線が
 内訳である。
 
-1. 高度、2. 対気速度、3. ピッチレート q、4. 抗力内訳、
-5. 迎角、6. エネルギー高度、7. 力学的エネルギー内訳、
-8. 沈下率、9. パイロット重心位置、10. エレベータ舵角
+1. 高度、2. 対気速度、3. ピッチ角 θ、4. ピッチレート q、
+5. ピッチ角加速度 dq/dt、6. 抗力内訳、7. 迎角、
+8. エネルギー高度、9. 力学的エネルギー内訳、10. 沈下率、
+11. パイロット重心位置、12. エレベータ舵角
 """
 
 from __future__ import annotations
@@ -89,6 +90,21 @@ class Flight:
                 h + k
                 for h, k in zip(self.columns["altitude_m"], self.series("kinetic_height_m"))
             ]
+        if name == "pitch_accel_deg_s2":
+            t = self.columns["t_s"]
+            q = self.columns["pitch_rate_deg_s"]
+            out = []
+            for i in range(len(q)):
+                if i == 0:
+                    dt = t[1] - t[0]
+                    out.append((q[1] - q[0]) / dt if dt > 0 else 0.0)
+                elif i == len(q) - 1:
+                    dt = t[-1] - t[-2]
+                    out.append((q[-1] - q[-2]) / dt if dt > 0 else 0.0)
+                else:
+                    dt = t[i + 1] - t[i - 1]
+                    out.append((q[i + 1] - q[i - 1]) / dt if dt > 0 else 0.0)
+            return out
         raise KeyError(f"unknown series: {name}")
 
 
@@ -112,28 +128,30 @@ def load_flight(path: str | Path, label: str, index: int = 0) -> Flight:
     return Flight(label, columns, color, linestyle, linewidth)
 
 
-# (列名, 軸ラベル) の単一系列パネル。添字は10段中の位置である。
+# (列名, 軸ラベル) の単一系列パネル。添字は12段中の位置である。
 _SIMPLE_PANELS: tuple[tuple[int, str, str], ...] = (
     (0, "altitude_m", "高度 [m]"),
     (1, "airspeed_mps", "対気速度 [m/s]"),
-    (2, "pitch_rate_deg_s", "ピッチレート q [deg/s]"),
-    (4, "alpha_deg", "迎角 [deg]"),
-    (5, "energy_height_m", "エネルギー高度 He [m]"),
-    (7, "sink_mps", "沈下率 [m/s]"),
-    (8, "pilot_position_m", "パイロット重心位置 [m]"),
-    (9, "elevator_deg", "エレベータ舵角 [deg]"),
+    (2, "pitch_deg", "ピッチ角 θ [deg]"),
+    (3, "pitch_rate_deg_s", "ピッチレート q [deg/s]"),
+    (4, "pitch_accel_deg_s2", "ピッチ角加速度 dq/dt [deg/s²]"),
+    (6, "alpha_deg", "迎角 [deg]"),
+    (7, "energy_height_m", "エネルギー高度 He [m]"),
+    (9, "sink_mps", "沈下率 [m/s]"),
+    (10, "pilot_position_m", "パイロット重心位置 [m]"),
+    (11, "elevator_deg", "エレベータ舵角 [deg]"),
 )
 
 # 内訳パネル。(位置, 軸ラベル, 合計列, [(内訳列, 線種), ...])
 _BREAKDOWN_PANELS: tuple[tuple[int, str, str, tuple[tuple[str, str], ...]], ...] = (
     (
-        3,
+        5,
         "抗力内訳 [N]\n(実線=合計, 破線=誘導, 点線=形状)",
         "drag_n",
         (("induced_drag_n", "--"), ("profile_drag_n", ":")),
     ),
     (
-        6,
+        8,
         "力学的エネルギー高度 [m]\n(実線=KE+PE, 破線=KE, 点線=PE)",
         "energy_height_m",
         (("kinetic_height_m", "--"), ("altitude_m", ":")),
@@ -142,9 +160,9 @@ _BREAKDOWN_PANELS: tuple[tuple[int, str, str, tuple[tuple[str, str], ...]], ...]
 
 
 def plot_standard_figure(flights: list[Flight], title: str, output: str | Path) -> Path:
-    """距離軸10段パネルの標準形を描き、``output`` へ保存する。"""
+    """距離軸12段パネルの標準形を描き、``output`` へ保存する。"""
     setup_japanese_font()
-    fig, axes = plt.subplots(10, 1, sharex=True, figsize=(14, 24))
+    fig, axes = plt.subplots(12, 1, sharex=True, figsize=(14, 28))
     fig.suptitle(title, fontsize=15)
 
     for position, column, ylabel in _SIMPLE_PANELS:
