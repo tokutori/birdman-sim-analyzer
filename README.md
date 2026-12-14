@@ -47,6 +47,20 @@
   振動を抑えられる。低高度からの急な引き起こし（フレア）は
   バルーニング（浮き上がって失速に近づく現象）を起こしやすく、
   引き切りすぎない手順が有効である。詳細は操縦指針を参照する。
+- 「何が何でも250m飛ばす部門」は、距離の最大化ではなく、
+  どれだけ過酷・異常な環境でも 250 m に到達できるかを競う。
+  異常軸は全31軸（センサ・昇降舵の故障、重心ズレ、乱流・
+  下降流、低速発進・追い風発進、初期条件、複合）であり、指標は
+  L90 / L50（到達率90% / 50%以上を保つ最大レベル）である。
+  現行の均衡型は昇降舵のみの `turb170`（turb124 にエネルギー項・姿勢ゲイン・初期方位捕捉を加えたもの）であり、故障検知・隔離
+  （FDI。センサ検証、代替推定、逆接続検知、全系統喪失時の
+  固定指令）を持つ。全18軸時点の L90 / L50 合計は
+  validation seed で 58 / 71、test seed で 57 / 72 であり、
+  過適合の兆候はない。発進条件軸では低速発進
+  6.0 m/s・機首上げ8°まで 24/25、追い風1.0 m/sまで
+  全到達である。複合軸と中度 Dryden 乱流は現在の機体・
+  発進条件での物理的限界に近い。詳細は
+  [docs/survival-250.md](docs/survival-250.md) を参照する。
 - 実測との距離比較は定義を揃える必要がある。実測 GPS の累積航跡長
   468.85 m と始終点間の変位 428.05 m は 40.80 m 異なる。
 
@@ -94,11 +108,16 @@ README の数値は上表のみとし、更新時は physics rev と
 - `src/sim/` — 実機センサ・サーボ・風場・モンテカルロの実行層。
 - `src/aircraft/` — 機体定数と接触形状。
 - `src/analysis/` — 実測ログ比較、評価指標、グラフ生成。
+- `src/survival.rs` — 「何が何でも250m飛ばす部門」の
+  異常軸、故障注入、L90 / L50 評価。`src/control/fdi.rs` は
+  故障検知・隔離である。
 - `src/factory.rs` — 制御則の組み立て。`src/main.rs` — CLI。
 - `scripts/` — 実測データ取得。`results/` — 生成した比較結果。
 - `tools/plot/` — グラフ生成。共通部品 `common.py` と用途別
   エントリ `compare.py`（距離軸10段パネル標準形）、
-  `activity.py`（距離とエレベータ移動量の散布図）からなる。
+  `activity.py`（距離とエレベータ移動量の散布図）、
+  `robustness.py`、`survival.py`（250m部門のヒートマップと
+  耐性カーブ）からなる。
 
 ## クイックスタート
 
@@ -117,6 +136,9 @@ cargo run --release -- --custom-exit --exit-speed 8.0 \
 cargo run --release -- --custom-exit --exit-speed 8.0 \
   --exit-altitude 11.0 --exit-pitch-deg -5 --headwind 2 \
   --controller elevator-autopilot --monte-carlo 60
+cargo run --release -- --survival250 --survival-set baseline --out-dir results-survival
+cargo run --release -- --survival250 --survival-set improved --out-dir results-survival-improved
+python3 tools/plot/survival.py results-survival --output-prefix survival --out-dir .
 cargo run --release -- --linearize      # 線形化・安定微係数・固有値
 cargo run --release -- --derivative-sensitivity  # 微係数同定感度（フゴイド周期）
 cargo test                              # スモーク試験
@@ -132,6 +154,11 @@ python3 tools/plot/activity.py summary.csv --output out.png
 実線が合計、破線と点線が内訳である。生成のたびに新しい
 出力ファイル名を使う。同名上書きはキャッシュされた旧画像が
 表示される原因になる。
+
+250m部門の実行時間の予算は理想5分・上限15分である。
+適応配分と早期終了により、8制御器×18軸・10試行/セルの
+全行列は実時間10分30秒であった。軸を絞った改善ループ
+（4軸）は約2分45秒である。
 
 CLI は直交する3軸で指定する。
 

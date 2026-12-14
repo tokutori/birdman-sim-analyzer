@@ -57,6 +57,7 @@ pub(crate) fn run_monte_carlo(
     mask: ActuatorMask,
     exit: ExitState,
     headwind_mps: f64,
+    launch_heading_rad: f64,
     controller_kind: ControllerKind,
     runs: usize,
     latin_hypercube: bool,
@@ -79,7 +80,7 @@ pub(crate) fn run_monte_carlo(
     let mut contact_alphas = Vec::new();
     let mut max_alphas = Vec::new();
     let mut e_alpha_rms = Vec::new();
-    let mut guard_missed = Vec::new();
+    let mut exceedance_missed = Vec::new();
     let mut stall_exceeded = Vec::new();
     let mut elevator_travels = Vec::new();
     let mut elevator_rate_rms = Vec::new();
@@ -121,6 +122,7 @@ pub(crate) fn run_monte_carlo(
                 target_speed_mps,
                 constant_speed_mps: None,
                 exit,
+                launch_heading_rad,
                 observation: base.observation,
                 installation: base_conditions.installation,
                 options: base.options,
@@ -128,6 +130,7 @@ pub(crate) fn run_monte_carlo(
             }),
             exit: run_exit,
             headwind_mps,
+            launch_heading_rad,
             target_speed_mps,
             fixed_pilot_position_m: None,
             conditions: config,
@@ -180,7 +183,7 @@ pub(crate) fn run_monte_carlo(
                 contact_alphas.push(last.alpha_deg);
                 max_alphas.push(max_alpha);
                 e_alpha_rms.push(run.alpha_evaluation.rms_e_alpha_deg);
-                guard_missed.push(run.alpha_evaluation.guard_missed_s);
+                exceedance_missed.push(run.alpha_evaluation.exceedance_missed_s);
                 // Exceedance against this draw's own (varied)
                 // stall break, not the nominal one.
                 elevator_travels.push(activity.total_travel_deg);
@@ -292,11 +295,11 @@ pub(crate) fn run_monte_carlo(
         100.0 * wilson_high
     );
     println!(
-        "alpha evaluation: e_alpha rms mean {:.3} deg (max run {:.3} deg); guard missed mean {:.2} s, max {:.2} s",
+        "alpha evaluation: e_alpha rms mean {:.3} deg (max run {:.3} deg); exceedance missed mean {:.2} s, max {:.2} s",
         e_alpha_rms.iter().sum::<f64>() / e_alpha_rms.len() as f64,
         percentile(&e_alpha_rms, 1.0),
-        guard_missed.iter().sum::<f64>() / guard_missed.len() as f64,
-        percentile(&guard_missed, 1.0)
+        exceedance_missed.iter().sum::<f64>() / exceedance_missed.len() as f64,
+        percentile(&exceedance_missed, 1.0)
     );
     let mean_of = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
     println!(
@@ -354,6 +357,7 @@ pub(crate) fn run_error_sensitivity(
     mask: ActuatorMask,
     exit: ExitState,
     headwind_mps: f64,
+    launch_heading_rad: f64,
     controller_kind: ControllerKind,
     base: Scenario,
     out_dir: &std::path::Path,
@@ -370,6 +374,7 @@ pub(crate) fn run_error_sensitivity(
                     target_speed_mps,
                     constant_speed_mps: None,
                     exit,
+                    launch_heading_rad,
                     observation: base.observation,
                     installation: base_conditions.installation,
                     options: base.options,
@@ -377,6 +382,7 @@ pub(crate) fn run_error_sensitivity(
                 }),
                 exit,
                 headwind_mps,
+                launch_heading_rad,
                 target_speed_mps,
                 fixed_pilot_position_m: None,
                 conditions: config,

@@ -191,6 +191,15 @@ impl DamperParams {
     /// the residual at small rates is a small fraction of the
     /// play half-width rather than the whole of it.
     fn compensated_command(&self, desired_rad: f64, rate_rad_s: f64, altitude_m: f64) -> f64 {
+        // No demand, no compensation: with the damper gain
+        // at zero (or the envelope excess at zero) the
+        // surface must stay at neutral. `f64::signum(0.0)`
+        // is 1.0, so the bare formula below would emit the
+        // full play compensation as a standing nose-down
+        // deflection from a disabled damper.
+        if desired_rad == 0.0 {
+            return 0.0;
+        }
         let comp = self.backlash_comp_rad.max(0.0) * self.gain_scale(altitude_m);
         let fraction = ((rate_rad_s.abs() - COMP_START_RATE_RAD_S)
             / (COMP_FULL_RATE_RAD_S - COMP_START_RATE_RAD_S))
@@ -235,7 +244,15 @@ pub struct HumanCgDamperController {
     previous_abs_rate_rad_s: f64,
     /// Currently issued (shaped) elevator command (rad).
     held_command_rad: f64,
-    /// Time the held command has been issued (s).
+    /// Accepted shaped command the issued value slews
+    /// toward (rad). Locked during the slew transition and
+    /// the hold that follows arrival.
+    target_command_rad: f64,
+    /// Time the issued command has sat at the accepted
+    /// target (s). The hold clock runs only at the target:
+    /// a slew transition does not consume the hold, so the
+    /// final value is guaranteed `cmd_hold_s` of dwell
+    /// after arrival before a new value is accepted.
     held_for_s: f64,
     exp_exceed_for_s: f64,
     exp_candidate_rad_s: f64,
@@ -250,6 +267,7 @@ impl HumanCgDamperController {
             reference_rate_rad_s: 0.0,
             previous_abs_rate_rad_s: 0.0,
             held_command_rad: 0.0,
+            target_command_rad: 0.0,
             held_for_s: f64::INFINITY,
             exp_exceed_for_s: 0.0,
             exp_candidate_rad_s: 0.0,
@@ -317,12 +335,23 @@ impl ControlLaw for HumanCgDamperController {
                 self.reference_rate_rad_s = damped_rate_rad_s;
             }
             self.previous_abs_rate_rad_s = abs_rate;
+            // Inside the magnitude tube the rate is decaying
+            // at least as fast as the envelope — same sign
+            // with |q| <= |q_ref| + band, or already through
+            // zero with no larger magnitude — and the damper
+            // must not intervene: the signed excess
+            // `q - q_ref` there points opposite the excursion
+            // and commanding on it re-excites the oscillation
+            // the envelope was meant to let decay.
             let excess_rad_s = damped_rate_rad_s - self.reference_rate_rad_s;
-            let beyond_band_rad_s = if excess_rad_s.abs() > self.params.exp_band_rad_s {
-                excess_rad_s - self.params.exp_band_rad_s * excess_rad_s.signum()
-            } else {
-                0.0
-            };
+            let beyond_band_rad_s =
+                if abs_rate <= self.reference_rate_rad_s.abs() + self.params.exp_band_rad_s {
+                    0.0
+                } else if excess_rad_s.abs() > self.params.exp_band_rad_s {
+                    excess_rad_s - self.params.exp_band_rad_s * excess_rad_s.signum()
+                } else {
+                    0.0
+                };
             (
                 (gain * beyond_band_rad_s).clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD),
                 beyond_band_rad_s,
@@ -337,29 +366,38 @@ impl ControlLaw for HumanCgDamperController {
             self.params
                 .compensated_command(desired_rad, comp_rate_rad_s, input.altitude_m);
         // Stateful shaping: minimum hold first (a new value
-        // is accepted only after the held one has been
-        // issued for cmd_hold_s), then the slew limit bounds
-        // how fast the issued command can move toward the
-        // accepted value. With every shaping parameter 0
-        // this is exactly the raw command.
+        // is accepted only after the issued command has sat
+        // at the accepted target for cmd_hold_s), then the
+        // slew limit bounds how fast the issued command can
+        // move toward the accepted value. The hold clock
+        // runs only while issued == target, so a slew
+        // transition cannot consume the hold: the final
+        // value always dwells cmd_hold_s after arrival
+        // before the next value is accepted, and demands
+        // arriving mid-transition wait. With every shaping
+        // parameter 0 this is exactly the raw command.
         let shaped_rad = self.params.shape_stateless(raw_command_rad);
-        self.held_for_s += dt_s;
-        let mut issued_rad = self.held_command_rad;
-        if shaped_rad != self.held_command_rad && self.held_for_s >= self.params.cmd_hold_s {
-            issued_rad = shaped_rad;
+        if self.held_command_rad == self.target_command_rad {
+            self.held_for_s += dt_s;
+        }
+        // With no hold configured the target tracks the
+        // shaped command continuously (slew-only shaping);
+        // with a hold, acceptance waits for arrival plus
+        // the full dwell.
+        let accept = self.params.cmd_hold_s <= 0.0
+            || (self.held_command_rad == self.target_command_rad
+                && self.held_for_s >= self.params.cmd_hold_s);
+        if accept && shaped_rad != self.target_command_rad {
+            self.target_command_rad = shaped_rad;
             self.held_for_s = 0.0;
         }
-        if self.params.cmd_slew_rad_s > 0.0 {
+        let issued_rad = if self.params.cmd_slew_rad_s > 0.0 {
             let max_step = self.params.cmd_slew_rad_s * dt_s;
-            issued_rad = self.held_command_rad
-                + (issued_rad - self.held_command_rad).clamp(-max_step, max_step);
-            // A slew-limited command is still moving toward
-            // its target; do not restart the hold clock for
-            // the intermediate values.
-            if issued_rad != shaped_rad {
-                self.held_for_s = self.params.cmd_hold_s;
-            }
-        }
+            self.held_command_rad
+                + (self.target_command_rad - self.held_command_rad).clamp(-max_step, max_step)
+        } else {
+            self.target_command_rad
+        };
         self.held_command_rad = issued_rad;
         ActuatorCommand {
             pilot_position_m: command.pilot_position_m,
@@ -390,6 +428,7 @@ mod tests {
             alpha_source: AlphaSource::Direct,
             sink_mps: 0.25,
             headwind_mps: 0.0,
+            pilot_position_m: None,
         }
     }
 
@@ -597,6 +636,115 @@ mod tests {
         assert!(params.apply_tune("damper-exp-lambda", 0.3));
         assert!(params.apply_tune("damper-exp-band-deg-s", 0.2));
         assert_eq!(params.exp_lambda_per_s, 0.3);
+    }
+
+    /// Zero damper gain is a true control: no desired
+    /// incidence, so no backlash compensation may leak out
+    /// as a standing deflection, however large q is.
+    #[test]
+    fn zero_gain_emits_no_backlash_compensation() {
+        let mut d = damper(DamperParams {
+            kq_s: 0.0,
+            ..DamperParams::default()
+        });
+        for q in [0.05, -0.05, 0.2] {
+            assert_eq!(d.step(&state(q), 0.02).elevator_rad.unwrap(), 0.0);
+        }
+        // Zero excess in envelope mode likewise stays neutral
+        // even while |q| itself is large (inside the tube).
+        let mut d = damper(DamperParams {
+            exp_lambda_per_s: 0.5,
+            ..DamperParams::default()
+        });
+        assert_eq!(d.step(&state(0.05), 0.02).elevator_rad.unwrap(), 0.0);
+        assert_eq!(d.step(&state(0.049), 0.02).elevator_rad.unwrap(), 0.0);
+    }
+
+    /// Envelope mode, fast-decay side: q decaying faster
+    /// than the reference (same sign, |q| below |q_ref|)
+    /// must not be commanded back up toward the envelope,
+    /// and neither must a zero crossing whose magnitude is
+    /// still inside the tube.
+    #[test]
+    fn exponential_envelope_never_reexcites_fast_decay() {
+        let params = DamperParams {
+            backlash_comp_rad: 0.0,
+            exp_lambda_per_s: 0.5,
+            exp_band_rad_s: 0.0,
+            ..DamperParams::default()
+        };
+        // Decay at twice the envelope rate from the peak.
+        let mut d = damper(params);
+        let mut q = 0.05;
+        assert_eq!(d.step(&state(q), 0.02).elevator_rad.unwrap(), 0.0);
+        for _ in 0..50 {
+            q *= (-0.02_f64).exp();
+            let issued = d.step(&state(q), 0.02).elevator_rad.unwrap();
+            assert_eq!(issued, 0.0, "fast decay re-excited at q={q}");
+        }
+        // Through zero to the opposite sign, magnitude still
+        // below the decaying reference: still no command
+        // (the signed excess would push q further negative).
+        let mut d = damper(params);
+        assert_eq!(d.step(&state(0.05), 0.02).elevator_rad.unwrap(), 0.0);
+        for q in [0.02, 0.0, -0.02, -0.04] {
+            let issued = d.step(&state(q), 0.02).elevator_rad.unwrap();
+            assert_eq!(issued, 0.0, "zero crossing re-excited at q={q}");
+        }
+    }
+
+    /// Hold plus slew combined: the slew transition does
+    /// not consume the hold. After the issued command
+    /// arrives at the accepted value it dwells the full
+    /// hold time before an opposite demand is accepted,
+    /// however long the transition took.
+    #[test]
+    fn hold_dwell_starts_at_slew_arrival() {
+        let q = 2.0_f64.to_radians();
+        let mut d = damper(DamperParams {
+            cmd_hold_s: 0.1,
+            // 0.5 deg/s: the ~0.73 deg command takes about
+            // 1.5 s to slew to, far longer than the hold.
+            cmd_slew_rad_s: 0.5_f64.to_radians(),
+            ..DamperParams::default()
+        });
+        // Drive to the positive command and let it arrive.
+        let mut issued = 0.0;
+        let mut previous = f64::NAN;
+        for _ in 0..200 {
+            previous = issued;
+            issued = d.step(&state(q), 0.02).elevator_rad.unwrap();
+            if issued == previous && issued > 0.0 {
+                break;
+            }
+        }
+        assert!(
+            issued > 0.0 && issued == previous,
+            "never arrived: {issued}"
+        );
+        let arrived = issued;
+        // Opposite demand immediately after arrival: the
+        // full 0.1 s dwell must pass before the issued
+        // command may move. The arrival-detection step
+        // above already dwelled one tick at the target, so
+        // three further ticks are certainly inside the
+        // dwell and movement may begin on the fifth tick
+        // after arrival at the earliest.
+        for tick in 0..3 {
+            let held = d.step(&state(-q), 0.02).elevator_rad.unwrap();
+            assert_eq!(held, arrived, "dwell violated at tick {tick}");
+        }
+        // After the dwell the command slews toward the new
+        // demand (bounded step, correct direction).
+        let mut moved = arrived;
+        for _ in 0..3 {
+            moved = d.step(&state(-q), 0.02).elevator_rad.unwrap();
+        }
+        assert!(moved < arrived, "hold never expired: {moved}");
+        assert!(
+            arrived - moved <= 3.0 * 0.5_f64.to_radians() * 0.02 + 1e-12,
+            "slew bound violated: {arrived} -> {moved}"
+        );
     }
 
     #[test]

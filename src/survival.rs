@@ -37,7 +37,7 @@ use std::path::Path;
 
 use crate::cli::Scenario;
 use crate::control::FlightController;
-use crate::control::fdi::{ReversalDetectorController, SensorGuardController};
+use crate::control::fdi::{DetectorParams, ReversalDetectorController, SensorGuardController};
 use crate::division::{ActuatorMask, Division, ObservationPlan};
 use crate::factory::{BuildSpec, ControllerKind, build_controller};
 use crate::report::provenance;
@@ -55,6 +55,8 @@ const EXIT: ExitState = ExitState {
     airspeed_mps: 7.6,
     altitude_m: 11.9,
     pitch_rad: 0.0,
+    pitch_rate_rad_s: 0.0,
+    heading_rad: 0.0,
 };
 /// Base headwind (m/s), near the measured Ryukai value.
 const HEADWIND_MPS: f64 = 1.0;
@@ -71,6 +73,62 @@ enum Wrapper {
     Reversal,
     /// Sensor validation inside reversal detection.
     GuardReversal,
+    /// Guard + reversal detection with an active doublet
+    /// probe (human damper entrant: its own demand is too
+    /// small and pitch-rate-proportional for passive
+    /// identification).
+    GuardReversalProbe,
+    /// Guard + reversal with a 1.5 s detection window.
+    GuardReversalShort,
+    /// Airspeed-model guard + short-window reversal.
+    GuardAirspeedModelReversalShort,
+    /// Guard v2 (noise-adaptive jump widening, held
+    /// altitude rate) + airspeed model + short reversal.
+    GuardV2AirspeedModelReversalShort,
+    /// Noise-adaptive guard only (no held altitude rate)
+    /// + airspeed model + short reversal.
+    GuardNoiseAirspeedModelReversalShort,
+    /// Noise-adaptive guard + continued altitude slope
+    /// extrapolation + airspeed model + short reversal.
+    GuardNoiseSlopeAirspeedModelReversalShort,
+    /// Noise-adaptive guard + dead reckoning on total
+    /// sensor loss (sink rate in the variant name's
+    /// entrant comment) + airspeed model + short reversal.
+    GuardNoiseDeadReckoning28,
+    GuardNoiseDeadReckoning20,
+    GuardNoiseDeadReckoning36,
+    GuardNoiseDrHold0,
+    GuardNoiseDrHoldFlare3,
+    GuardNoiseDrHoldFlare6,
+    GuardNoiseDrFixed0,
+    GuardNoiseDrFixedNeg2,
+    GuardNoiseDrFixedPos2,
+    GuardNoiseDrFixed0Flare3,
+    GuardNoiseDrFixedPos1,
+    GuardNoiseDrFixedPos3,
+    GuardNoiseDrFixedPos4,
+    GuardNoiseDrFixedPos2Flare3,
+    GuardNoiseDrFixedPos3Delay,
+    GuardNoiseDrFixedPos3Delay01,
+    GuardNoiseDrFixedPos3Delay02,
+    /// turb84 wrapper with reversal-detector gate variants
+    /// (stage 19: negative attitude bias false-trips the
+    /// detector at launch; each variant prices one gate).
+    GuardNoiseDrFixedPos3Delay01DetThr15,
+    GuardNoiseDrFixedPos3Delay01DetThr20,
+    GuardNoiseDrFixedPos3Delay01DetCorr15,
+    GuardNoiseDrFixedPos3Delay01DetTicks30,
+    GuardNoiseDrFixedPos3Delay01DetVar4,
+    GuardNoiseDrFixedPos3Delay01DetCorr05,
+    GuardNoiseDrFixedPos3Delay01DetCorr10,
+    GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+    GuardNoiseDrFixedPos3Delay01DetVar2,
+    GuardNoiseDrFixedPos3Delay01DetVar4Corr05,
+    /// turb84 wrapper plus continued altitude slope
+    /// extrapolation on a rejected altimeter (stage 16:
+    /// composite-chaos freezes the altimeter at 15 s,
+    /// before the flare band).
+    GuardNoiseDrFixedPos3Delay01Slope,
 }
 
 /// One controller entered in the division.
@@ -89,6 +147,49 @@ fn entrant(name: &'static str, kind: ControllerKind, wrapper: Wrapper) -> Entran
         mask: kind.home_mask(),
         tune: Vec::new(),
         wrapper,
+    }
+}
+
+/// A turb84 descendant: the balanced variant's tune list
+/// with `extra` appended (tune application is sequential,
+/// so later entries override earlier ones). Keeps stage-16
+/// composite-axis candidates one line each instead of
+/// repeating the full tune vector.
+fn turb84_variant(name: &'static str, extra: &[(&str, f64)]) -> Entrant {
+    let mut tune: Vec<(String, f64)> = [
+        ("ap-kq", 0.35),
+        ("ap-slew-relax-max", 0.3),
+        ("ap-vfloor-gain", 0.12),
+        ("ap-guard-floor-cap", 0.03),
+        ("ap-guard-pitch-floor", -0.14),
+        ("ap-ktheta-nosedown", 0.45),
+        ("ap-ktheta-nosedown-launch", 1.0),
+        ("ap-launch-fade-s", 6.0),
+        ("ap-guard-pitch-floor-launch", -0.03),
+        ("sf-cruise-speed", 8.5),
+        ("ap-ksink", 0.24),
+        ("ap-maccready-k", 2.0),
+    ]
+    .iter()
+    .map(|(key, value)| (key.to_string(), *value))
+    .collect();
+    tune.extend(extra.iter().map(|(key, value)| (key.to_string(), *value)));
+    Entrant {
+        name,
+        kind: ControllerKind::ElevatorAutopilotSlew015,
+        mask: ActuatorMask::ELEVATOR_ONLY,
+        tune,
+        wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01,
+    }
+}
+
+/// A turb124 descendant: turb84 tune plus the stage-19
+/// detector gates (demand-variance floor + early
+/// threshold), with `extra` tune overrides appended.
+fn turb124_variant(name: &'static str, extra: &[(&str, f64)]) -> Entrant {
+    Entrant {
+        wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+        ..turb84_variant(name, extra)
     }
 }
 
@@ -177,8 +278,1562 @@ fn improved_entrants() -> Vec<Entrant> {
                 ("human-command-release-alt".to_string(), 3.0),
                 ("damper-cmd-slew-deg-s".to_string(), 2.0),
             ],
+            wrapper: Wrapper::GuardReversalProbe,
+        },
+        Entrant {
+            // Turbulence-derated autopilot: weaker sink
+            // loop, slower pitch command, faster flare
+            // speed. Dryden vertical gusts otherwise feed
+            // the sink loop and alpha guard at flare.
+            name: "elevator-autopilot-slew015+turb+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-ksink".to_string(), 0.08),
+                ("ap-theta-tau".to_string(), 0.5),
+                ("ap-flare-speed".to_string(), 7.5),
+            ],
             wrapper: Wrapper::GuardReversal,
         },
+        Entrant {
+            // Turbulence variant 2: weaker pitch-rate gain
+            // (0.35 against 0.75: at light Dryden intensity
+            // the stiff rate loop chases gust pitch rate and
+            // loses the launch; 13/20 to 15/20 pass at
+            // W20 15 kt), excursion-relaxed slew (quiet
+            // 0.15 rad/s, relaxing to 0.30 only during large
+            // pitch excursions, where a fixed 0.30 slew also
+            // reached 15/20 but tripled elevator travel),
+            // and a stronger speed-floor gain.
+            name: "elevator-autopilot-slew015+turb2+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.30),
+                ("ap-vfloor-gain".to_string(), 0.12),
+            ],
+            wrapper: Wrapper::GuardReversal,
+        },
+        Entrant {
+            // Turbulence variant 3: turb2 plus a capped
+            // alpha-guard floor and a guard pitch floor. At
+            // the launch the alpha proxy reads high while
+            // the sink builds, the uncapped guard floor
+            // (gain 6) slams the nose down, and the dive
+            // holds the proxy high — a positive feedback
+            // that ends at about 30 m in light Dryden
+            // turbulence. Capping the guard deflection at
+            // 0.03 rad and fading the guard out below
+            // -0.14 rad pitch removes the launch crash
+            // (light Dryden 14/20 to 17/20 training,
+            // 16/20 to 19/20 validation, moderate 7/20 to
+            // 15/20) without raising the guard threshold,
+            // which left the crash in place.
+            name: "elevator-autopilot-slew015+turb3+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.30),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+            ],
+            wrapper: Wrapper::GuardReversal,
+        },
+        Entrant {
+            // Turbulence variant 4: turb3 with a stiffer
+            // attitude gain (ktheta 1.3 against 0.70) and
+            // an earlier guard pitch floor (-0.03 rad
+            // against -0.14). The division realization
+            // still crashed at launch in light Dryden
+            // (seeds 1001/1009, about 30 m): the guard
+            // fade began too late and the attitude loop
+            // recovered too slowly. Division Dryden at
+            // 25 runs/cell: light 18/25 to 20/25,
+            // moderate 14/25 to 13/25; seed 1001 passes.
+            // Sink-rate guard fade and a pitch-command
+            // floor were tried and rejected (no light
+            // change, moderate worse). Tradeoff: the
+            // stiff attitude gain hurts aft-CG (L90
+            // 3 to 1) and IMU-fault (L90 4 to 0) axes,
+            // so turb4 is a Dryden-specialized variant
+            // and turb3 stays the balanced one.
+            name: "elevator-autopilot-slew015+turb4+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.30),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.03),
+                ("ap-ktheta".to_string(), 1.3),
+            ],
+            wrapper: Wrapper::GuardReversal,
+        },
+        Entrant {
+            // Turbulence variant 6: turb3 with permanent
+            // nose-down-only extra pitch gain (+0.6 past -0.02 rad
+            // attitude error) and the launch guard pitch floor.
+            // Dryden L90 3 (as turb4) and aft-CG L90 3 (as turb3),
+            // but IMU-fault L90 0: the analytic-redundancy attitude
+            // lag destabilizes even one-sided stiffening.
+            // Dryden-specialized variant.
+            name: "elevator-autopilot-slew015+turb6+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.6),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+            ],
+            wrapper: Wrapper::GuardReversal,
+        },
+        Entrant {
+            // Turbulence variant 12: turb3 with a launch-window
+            // nose-down extra pitch gain (+0.45, fading out by
+            // 6 s) and the launch guard pitch floor. Dominates
+            // turb3 on the division subset: Dryden L90 interp
+            // 2.25 to 2.33 / L50 interp 3.50 to 3.67 (light 6/10
+            // to 7/10, min 30.5 to 45.9 m), aft-CG L90 3,
+            // IMU-fault L90 4 and composite unchanged. Balanced
+            // successor to turb3.
+            name: "elevator-autopilot-slew015+turb12+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+            ],
+            wrapper: Wrapper::GuardReversal,
+        },
+        Entrant {
+            // Turbulence variant 14: turb12 with a stiffer
+            // launch-window pitch-rate gain (0.75 fading to
+            // the cruise 0.35 by 6 s). Moderate Dryden is
+            // unchanged (4/10, as every law tried: the
+            // moderate gust sigmas at launch altitude are
+            // sigma_u 2.9 m/s and sigma_w 1.5 m/s against a
+            // 7.6 m/s exit, and the same seeds fail for the
+            // human and combined laws), light Dryden is
+            // unchanged (7/10), aft-CG L50 interp rises
+            // 3.71 to 4.50, and IMU-fault L90 falls 4 to 3
+            // (interp 3.50): the analytic-redundancy lag
+            // prices the stiffer launch rate gain. A
+            // tradeoff variant; turb12 stays balanced.
+            name: "elevator-autopilot-slew015+turb14+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("ap-kq-launch".to_string(), 0.75),
+            ],
+            wrapper: Wrapper::GuardReversal,
+        },
+        Entrant {
+            // Turbulence variant 19: turb15 with the
+            // airspeed-model guard (pitot readings below
+            // 3 m/s rejected, a dead channel's substitute
+            // relaxes upward toward trim only). Pitot-fault
+            // L90 2 to 4, every other measured axis equal
+            // to turb15. Balanced successor to turb12.
+            // Rejected on the way: altitude-model
+            // integration and symmetric airspeed relaxation
+            // both hurt the altimeter+pitot composite
+            // (L90 2 to 1).
+            name: "elevator-autopilot-slew015+turb15+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+            ],
+            wrapper: Wrapper::GuardReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 19: turb15 with the
+            // airspeed-model guard (pitot readings below
+            // 3 m/s rejected, a dead channel's substitute
+            // relaxes upward toward trim only). Pitot-fault
+            // L90 2 to 4, every other measured axis equal
+            // to turb15. Balanced successor to turb12.
+            // Rejected on the way: altitude-model
+            // integration and symmetric airspeed relaxation
+            // both hurt the altimeter+pitot composite
+            // (L90 2 to 1).
+            name: "elevator-autopilot-slew015+turb19+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+            ],
+            wrapper: Wrapper::GuardAirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 44: turb19 with a slower
+            // cruise schedule (8.9 m/s) and stronger sink
+            // damping (ap-ksink 0.24). The composite/shear
+            // level-1 failures (seeds 1000/1009) are
+            // energy-starved cruise sink, not guard or
+            // flare faults: no candidate moved level 1 off
+            // 8/10. This variant prices the same seeds
+            // higher (shear seed 1000: 194.5 to 250.0 m),
+            // lifts Dryden L90 2 to 3 and shear L50 interp
+            // 3.00 to 3.33, at the cost of aft-CG L90 5 to
+            // 4. Balanced successor to turb19.
+            name: "elevator-autopilot-slew015+turb44+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+            ],
+            wrapper: Wrapper::GuardAirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 51: turb44 with sink
+            // damping 0.32. Same KPIs as turb44 on the
+            // measured axes; kept as the stronger-sink
+            // comparison.
+            name: "elevator-autopilot-slew015+turb51+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.32),
+            ],
+            wrapper: Wrapper::GuardAirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 52: turb44 with cruise
+            // 8.7 m/s. Downdraft L50 2 to 3 and the best
+            // composite-sensor deep levels, but Dryden
+            // L90 stays 2 and aft-CG L50 falls; tradeoff
+            // variant, turb44 stays balanced.
+            name: "elevator-autopilot-slew015+turb52+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.7),
+                ("ap-ksink".to_string(), 0.24),
+            ],
+            wrapper: Wrapper::GuardAirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 53: turb44 with
+            // MacCready speed-to-fly gain 1.0 (sustained excess
+            // energy decay raises the cruise command).
+            name: "elevator-autopilot-slew015+turb53+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 1.0),
+            ],
+            wrapper: Wrapper::GuardAirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 54: turb44 with
+            // MacCready speed-to-fly gain 2.0 (sustained excess
+            // energy decay raises the cruise command).
+            name: "elevator-autopilot-slew015+turb54+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardAirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 55: turb54 behind guard
+            // v2 (noise-adaptive jump widening, held
+            // altitude rate). The v1 guard converted
+            // sensor noise x30 into a biased hold and
+            // crashed where the unguarded law passed, and
+            // decayed the analytic gamma to zero on an
+            // all-channel freeze.
+            name: "elevator-autopilot-slew015+turb55+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardV2AirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 56: turb55 with cruise
+            // 8.7 m/s (turb52's downdraft strength) plus
+            // MacCready speed-to-fly.
+            name: "elevator-autopilot-slew015+turb56+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.7),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardV2AirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 57: turb56 behind the v1
+            // guard, isolating the cruise change from the
+            // guard change.
+            name: "elevator-autopilot-slew015+turb57+fdi",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.7),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardAirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 58: turb54 behind the
+            // noise-adaptive guard only. Guard v2's held
+            // altitude rate hurt composite-sensor; the
+            // widening alone fixed sensor-noise.
+            name: "elevator-autopilot-slew015+turb58+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseAirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 59: turb58 with cruise
+            // 8.7 m/s (downdraft/discrete-gust strength).
+            name: "elevator-autopilot-slew015+turb59+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.7),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseAirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 62: turb58 plus continued
+            // altitude slope extrapolation on altimeter
+            // outage (flare schedule keeps descending).
+            name: "elevator-autopilot-slew015+turb62+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseSlopeAirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 63: turb62 with cruise
+            // 8.7 m/s.
+            name: "elevator-autopilot-slew015+turb63+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.7),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseSlopeAirspeedModelReversalShort,
+        },
+        Entrant {
+            // Turbulence variant 64: turb58 plus dead
+            // reckoning (nominal sink 0.28 m/s) when the
+            // altimeter, pitot and IMU are all rejected
+            // (composite-sensor all-freeze / all-NaN).
+            name: "elevator-autopilot-slew015+turb64+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDeadReckoning28,
+        },
+        Entrant {
+            // Turbulence variant 65: turb58 plus dead
+            // reckoning (nominal sink 0.20 m/s) when the
+            // altimeter, pitot and IMU are all rejected
+            // (composite-sensor all-freeze / all-NaN).
+            name: "elevator-autopilot-slew015+turb65+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDeadReckoning20,
+        },
+        Entrant {
+            // Turbulence variant 66: turb58 plus dead
+            // reckoning (nominal sink 0.36 m/s) when the
+            // altimeter, pitot and IMU are all rejected
+            // (composite-sensor all-freeze / all-NaN).
+            name: "elevator-autopilot-slew015+turb66+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDeadReckoning36,
+        },
+        Entrant {
+            // Turbulence variant 67: turb65 (dead
+            // reckoning sink 0.20) plus holding the last
+            // pre-loss elevator demand, flare ramp
+            // 0.0 rad in the propagated flare band.
+            name: "elevator-autopilot-slew015+turb67+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrHold0,
+        },
+        Entrant {
+            // Turbulence variant 68: turb65 (dead
+            // reckoning sink 0.20) plus holding the last
+            // pre-loss elevator demand, flare ramp
+            // 0.03 rad in the propagated flare band.
+            name: "elevator-autopilot-slew015+turb68+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrHoldFlare3,
+        },
+        Entrant {
+            // Turbulence variant 69: turb65 (dead
+            // reckoning sink 0.20) plus holding the last
+            // pre-loss elevator demand, flare ramp
+            // 0.06 rad in the propagated flare band.
+            name: "elevator-autopilot-slew015+turb69+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrHoldFlare6,
+        },
+        Entrant {
+            // Turbulence variant 70: turb65 plus
+            // fixed elevator 0 rad on total sensor loss.
+            name: "elevator-autopilot-slew015+turb70+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixed0,
+        },
+        Entrant {
+            // Turbulence variant 71: turb65 plus
+            // fixed elevator -0.02 rad on total sensor loss.
+            name: "elevator-autopilot-slew015+turb71+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedNeg2,
+        },
+        Entrant {
+            // Turbulence variant 72: turb65 plus
+            // fixed elevator +0.02 rad on total sensor loss.
+            name: "elevator-autopilot-slew015+turb72+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos2,
+        },
+        Entrant {
+            // Turbulence variant 73: turb65 plus
+            // fixed elevator 0 rad, flare ramp 0.03 on total sensor loss.
+            name: "elevator-autopilot-slew015+turb73+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixed0Flare3,
+        },
+        Entrant {
+            // Turbulence variant 74: turb65 plus
+            // fixed elevator +0.01 rad on total sensor loss.
+            name: "elevator-autopilot-slew015+turb74+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos1,
+        },
+        Entrant {
+            // Turbulence variant 75: turb65 plus
+            // fixed elevator +0.03 rad on total sensor loss.
+            name: "elevator-autopilot-slew015+turb75+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3,
+        },
+        Entrant {
+            // Turbulence variant 76: turb65 plus
+            // fixed elevator +0.04 rad on total sensor loss.
+            name: "elevator-autopilot-slew015+turb76+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos4,
+        },
+        Entrant {
+            // Turbulence variant 77: turb65 plus
+            // fixed elevator +0.02 rad, flare ramp 0.03 on total sensor loss.
+            name: "elevator-autopilot-slew015+turb77+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos2Flare3,
+        },
+        Entrant {
+            // Turbulence variant 78: turb75 plus a 0.5 s
+            // persistence gate before dead reckoning
+            // engages (extreme noise rejects every channel
+            // intermittently and must not trigger it).
+            name: "elevator-autopilot-slew015+turb78+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay,
+        },
+        Entrant {
+            // Turbulence variant 79: turb75 plus a 0.1 s
+            // persistence gate before dead reckoning
+            // engages (extreme noise rejects every channel
+            // intermittently and must not trigger it).
+            name: "elevator-autopilot-slew015+turb79+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01,
+        },
+        Entrant {
+            // Turbulence variant 80: turb75 plus a 0.2 s
+            // persistence gate before dead reckoning
+            // engages (extreme noise rejects every channel
+            // intermittently and must not trigger it).
+            name: "elevator-autopilot-slew015+turb80+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay02,
+        },
+        Entrant {
+            // Turbulence variant 81: turb79 plus fast MacCready estimate tau 0.7 s (discrete cell reaction).
+            name: "elevator-autopilot-slew015+turb81+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+                ("ap-maccready-tau".to_string(), 0.7),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01,
+        },
+        Entrant {
+            // Turbulence variant 82: turb79 plus MacCready tau 0.7 s, cap 2.5 m/s.
+            name: "elevator-autopilot-slew015+turb82+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+                ("ap-maccready-tau".to_string(), 0.7),
+                ("ap-maccready-cap".to_string(), 2.5),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01,
+        },
+        Entrant {
+            // Turbulence variant 83: turb79 plus MacCready tau 0.7 s, cap 2.5, narrow fade 1 m.
+            name: "elevator-autopilot-slew015+turb83+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+                ("ap-maccready-tau".to_string(), 0.7),
+                ("ap-maccready-cap".to_string(), 2.5),
+                ("ap-maccready-fade".to_string(), 1.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01,
+        },
+        Entrant {
+            // Turbulence variant 84: turb79 plus cruise 8.5 m/s (near min sink).
+            name: "elevator-autopilot-slew015+turb84+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.5),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01,
+        },
+        Entrant {
+            // Turbulence variant 85: turb79 plus cruise 9.5 m/s (cell transit speed).
+            name: "elevator-autopilot-slew015+turb85+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 9.5),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01,
+        },
+        Entrant {
+            // Turbulence variant 86: turb79 plus ksink 0.36 (sink damping).
+            name: "elevator-autopilot-slew015+turb86+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.9),
+                ("ap-ksink".to_string(), 0.36),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01,
+        },
+        Entrant {
+            // Turbulence variant 87: turb79 plus cruise 8.3 m/s.
+            name: "elevator-autopilot-slew015+turb87+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.3),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01,
+        },
+        Entrant {
+            // Turbulence variant 88: turb79 plus cruise 8.4 m/s.
+            name: "elevator-autopilot-slew015+turb88+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.4),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01,
+        },
+        Entrant {
+            // Turbulence variant 89: turb79 plus cruise 8.6 m/s.
+            name: "elevator-autopilot-slew015+turb89+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.6),
+                ("ap-ksink".to_string(), 0.24),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01,
+        },
+        Entrant {
+            // Turbulence variant 90: turb84 plus ksink 0.18.
+            name: "elevator-autopilot-slew015+turb90+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![
+                ("ap-kq".to_string(), 0.35),
+                ("ap-slew-relax-max".to_string(), 0.3),
+                ("ap-vfloor-gain".to_string(), 0.12),
+                ("ap-guard-floor-cap".to_string(), 0.03),
+                ("ap-guard-pitch-floor".to_string(), -0.14),
+                ("ap-ktheta-nosedown".to_string(), 0.45),
+                ("ap-ktheta-nosedown-launch".to_string(), 1.0),
+                ("ap-launch-fade-s".to_string(), 6.0),
+                ("ap-guard-pitch-floor-launch".to_string(), -0.03),
+                ("sf-cruise-speed".to_string(), 8.5),
+                ("ap-ksink".to_string(), 0.18),
+                ("ap-maccready-k".to_string(), 2.0),
+            ],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01,
+        },
+        // Stage 16: composite-chaos candidates on turb84.
+        // Level 1 (cg-10 + gust1/shear0.55 + alt-freeze15)
+        // passes 20/25; the gust/shear component alone is
+        // 21/25, so these price gust energy management.
+        turb84_variant(
+            "elevator-autopilot-slew015+turb91+fdi2",
+            &[("sf-cruise-speed", 8.3)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb92+fdi2",
+            &[("sf-cruise-speed", 8.7)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb93+fdi2",
+            &[("ap-ksink", 0.30)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb94+fdi2",
+            &[("ap-maccready-k", 3.0)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb95+fdi2",
+            &[("ap-maccready-k", 1.0)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb96+fdi2",
+            &[("ap-flare-start", 3.5)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb97+fdi2",
+            &[("ap-flare-speed", 7.5)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb98+fdi2",
+            &[("ap-guard-threshold", 0.10)],
+        ),
+        turb84_variant("elevator-autopilot-slew015+turb99+fdi2", &[("ap-kq", 0.25)]),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb100+fdi2",
+            &[("ap-dob-limit", 0.14)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb101+fdi2",
+            &[("ap-dob-limit", 0.14), ("sf-cruise-speed", 8.7)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb102+fdi2",
+            &[("sf-cruise-speed", 8.7), ("ap-ksink", 0.30)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb103+fdi2",
+            &[("sf-cruise-speed", 8.7), ("ap-flare-start", 3.5)],
+        ),
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01Slope,
+            ..turb84_variant("elevator-autopilot-slew015+turb104+fdi2", &[])
+        },
+        turb84_variant(
+            "elevator-autopilot-slew015+turb105+fdi2",
+            &[("sf-cruise-speed", 9.25)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb106+fdi2",
+            &[("ap-slew", 0.30)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb107+fdi2",
+            &[("ap-ktheta", 1.0)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb108+fdi2",
+            &[("ap-ktheta", 0.5)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb109+fdi2",
+            &[("ap-cmd-tau", 0.15)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb110+fdi2",
+            &[("ap-kv", 0.04)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb111+fdi2",
+            &[("ap-vfloor", 7.8)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb112+fdi2",
+            &[("ap-energy-k", 0.04)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb113+fdi2",
+            &[("sf-cruise-speed", 8.7), ("ap-ktheta", 1.0)],
+        ),
+        turb84_variant(
+            "elevator-autopilot-slew015+turb114+fdi2",
+            &[("sf-cruise-speed", 9.0), ("ap-ktheta", 1.0)],
+        ),
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01Slope,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb115+fdi2",
+                &[("sf-cruise-speed", 8.7), ("ap-ktheta", 1.0)],
+            )
+        },
+        turb84_variant(
+            "elevator-autopilot-slew015+turb116+fdi2",
+            &[
+                ("sf-cruise-speed", 8.7),
+                ("ap-ktheta", 1.0),
+                ("ap-ksink", 0.30),
+            ],
+        ),
+        // Stage 19: detector-gate variants on turb84
+        // (negative attitude bias false-trips reversal
+        // detection at launch).
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetThr15,
+            ..turb84_variant("elevator-autopilot-slew015+turb117+fdi2", &[])
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetThr20,
+            ..turb84_variant("elevator-autopilot-slew015+turb118+fdi2", &[])
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr15,
+            ..turb84_variant("elevator-autopilot-slew015+turb119+fdi2", &[])
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetTicks30,
+            ..turb84_variant("elevator-autopilot-slew015+turb120+fdi2", &[])
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4,
+            ..turb84_variant("elevator-autopilot-slew015+turb121+fdi2", &[])
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr05,
+            ..turb84_variant("elevator-autopilot-slew015+turb122+fdi2", &[])
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr10,
+            ..turb84_variant("elevator-autopilot-slew015+turb123+fdi2", &[])
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant("elevator-autopilot-slew015+turb124+fdi2", &[])
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar2,
+            ..turb84_variant("elevator-autopilot-slew015+turb125+fdi2", &[])
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05,
+            ..turb84_variant("elevator-autopilot-slew015+turb126+fdi2", &[])
+        },
+        // Stage 20: overall-champion search on turb124.
+        // Weak axes at 10 runs/cell: wind-shear-gust 0,
+        // composite-chaos 0, discrete-gust 1, reversed 1,
+        // downdraft 2, dryden 2, tailwind 3, noise 3.
+        // Each candidate combines a previously priced
+        // trade-off win with the detector gates.
+        turb124_variant(
+            "elevator-autopilot-slew015+turb127+fdi2",
+            &[("sf-cruise-speed", 8.7), ("ap-ktheta", 1.0)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb128+fdi2",
+            &[("sf-cruise-speed", 9.0), ("ap-ktheta", 1.0)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb129+fdi2",
+            &[
+                ("sf-cruise-speed", 8.7),
+                ("ap-ktheta", 1.0),
+                ("ap-ksink", 0.30),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb130+fdi2",
+            &[("sf-cruise-speed", 8.7)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb131+fdi2",
+            &[("ap-maccready-k", 3.0), ("ap-maccready-cap", 2.0)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb132+fdi2",
+            &[("ap-vfloor-gain", 0.18), ("ap-vfloor", 7.8)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb133+fdi2",
+            &[("ap-slew-relax-max", 0.45)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb134+fdi2",
+            &[("ap-kq", 0.45)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb135+fdi2",
+            &[("ap-kv", 0.04)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb136+fdi2",
+            &[("ap-flare-start", 3.5), ("ap-flare-speed", 7.5)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb137+fdi2",
+            &[
+                ("sf-cruise-speed", 8.7),
+                ("ap-ktheta", 1.0),
+                ("ap-maccready-k", 3.0),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb138+fdi2",
+            &[
+                ("sf-cruise-speed", 8.7),
+                ("ap-ktheta", 0.75),
+                ("ap-ksink", 0.30),
+            ],
+        ),
+        // Stage 20 round 2: ktheta 1.0 gains shear/dryden/
+        // aft-CG but loses imu-fault/noise/delay; price the
+        // intermediate pitch gain and cruise-only variants.
+        turb124_variant(
+            "elevator-autopilot-slew015+turb139+fdi2",
+            &[("sf-cruise-speed", 9.0)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb140+fdi2",
+            &[("sf-cruise-speed", 9.0), ("ap-ktheta", 0.75)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb141+fdi2",
+            &[("sf-cruise-speed", 8.9), ("ap-ktheta", 0.6)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb142+fdi2",
+            &[
+                ("sf-cruise-speed", 8.7),
+                ("ap-ktheta", 0.6),
+                ("ap-ksink", 0.30),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb143+fdi2",
+            &[("sf-cruise-speed", 8.7), ("ap-guard-threshold", 0.10)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb144+fdi2",
+            &[("sf-cruise-speed", 8.7), ("ap-dob-limit", 0.14)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb145+fdi2",
+            &[("ap-cmd-tau", 0.15)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb146+fdi2",
+            &[("sf-cruise-speed", 8.7), ("ap-energy-k", 0.04)],
+        ),
+        // Stage 20 round 3: turb140 (+aft) and turb146
+        // (+dryden) each gain one weak axis with no loss;
+        // price their combination.
+        turb124_variant(
+            "elevator-autopilot-slew015+turb147+fdi2",
+            &[
+                ("sf-cruise-speed", 9.0),
+                ("ap-ktheta", 0.75),
+                ("ap-energy-k", 0.04),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb148+fdi2",
+            &[
+                ("sf-cruise-speed", 8.7),
+                ("ap-ktheta", 0.75),
+                ("ap-energy-k", 0.04),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb149+fdi2",
+            &[
+                ("sf-cruise-speed", 9.0),
+                ("ap-ktheta", 0.75),
+                ("ap-energy-k", 0.02),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb150+fdi2",
+            &[
+                ("sf-cruise-speed", 9.0),
+                ("ap-ktheta", 0.75),
+                ("ap-energy-k", 0.06),
+            ],
+        ),
+        // Stage 20 round 4: cruise >= 8.7 collapses
+        // composite-sensor 6 -> 1, so price the dryden
+        // gain (energy-k) and pitch gain at cruise 8.5
+        // and below.
+        turb124_variant(
+            "elevator-autopilot-slew015+turb151+fdi2",
+            &[("ap-energy-k", 0.04)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb152+fdi2",
+            &[("ap-ktheta", 0.75)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb153+fdi2",
+            &[("sf-cruise-speed", 8.3)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb154+fdi2",
+            &[("sf-cruise-speed", 8.3), ("ap-energy-k", 0.04)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb155+fdi2",
+            &[("ap-energy-k", 0.04), ("ap-ktheta", 0.75)],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb156+fdi2",
+            &[("ap-energy-k", 0.02)],
+        ),
+        // Stage 21: weak-axis (renumbered from stage-20 turb127-136) candidates on turb124
+        // (discrete gust, downdraft, composite). Each
+        // prices one tune change against the balanced
+        // variant; existing controllers are unchanged.
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb157+fdi2",
+                &[("sf-cruise-speed", 8.8)],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb158+fdi2",
+                &[("sf-cruise-speed", 8.2)],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb159+fdi2",
+                &[("ap-maccready-k", 3.0)],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb160+fdi2",
+                &[("ap-maccready-k", 1.0)],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb161+fdi2",
+                &[("ap-ksink", 0.32)],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb162+fdi2",
+                &[("ap-ksink", 0.16)],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb163+fdi2",
+                &[("ap-kq", 0.45)],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb164+fdi2",
+                &[("ap-slew-relax-max", 0.45)],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb165+fdi2",
+                &[("ap-vfloor-gain", 0.18)],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb166+fdi2",
+                &[
+                    ("sf-cruise-speed", 8.8),
+                    ("ap-maccready-k", 3.0),
+                    ("ap-ksink", 0.32),
+                ],
+            )
+        },
+        // Stage 22: turb124 + launch-heading capture
+        // (initial-condition axes; renumbered from stage-20 turb127-129).
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb167+fdi2",
+                &[("ap-capture-heading", 1.0)],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb168+fdi2",
+                &[("ap-capture-heading", 1.0), ("ap-kq-launch", 0.75)],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb169+fdi2",
+                &[("ap-capture-heading", 1.0), ("ap-ktheta", 1.0)],
+            )
+        },
+        // Stage 23: turb155 + launch-heading capture
+        // (integration of stages 20 and 22).
+        turb124_variant(
+            "elevator-autopilot-slew015+turb170+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+            ],
+        ),
         entrant(
             "combined-separated+fdi",
             ControllerKind::CombinedSeparated,
@@ -236,8 +1891,187 @@ fn all_sensor_fault(kind: SensorFaultKind, magnitude: f64) -> FaultSpec {
 fn axes() -> Vec<Axis> {
     vec![
         Axis {
+            // Slow launch: exit airspeed below the measured
+            // 7.6 m/s, with a growing nose-up exit pitch
+            // (velocity horizontal, so pitch is the starting
+            // angle of attack). The stress sweep found
+            // 6.5 m/s at +8 deg collapses every controller
+            // (stall exceedance 60/60); the ladder brackets
+            // that cliff from above. Headwind stays at the
+            // base 1.0 m/s, so ground speed falls with
+            // airspeed. The controller is built around the
+            // nominal exit and does not know.
+            name: "slow-launch",
+            levels: [
+                (7.2_f64, 0.0_f64),
+                (7.0, 2.0),
+                (6.8, 4.0),
+                (6.5, 6.0),
+                (6.2, 8.0),
+                (6.0, 8.0),
+                (5.8, 10.0),
+                (5.5, 10.0),
+            ]
+            .iter()
+            .map(|&(airspeed, pitch_deg)| Level {
+                label: format!("{airspeed}m/s+{pitch_deg}deg"),
+                fault: FaultSpec {
+                    exit_airspeed_delta_mps: airspeed - EXIT.airspeed_mps,
+                    exit_pitch_rad: pitch_deg.to_radians(),
+                    ..FaultSpec::NONE
+                },
+            })
+            .collect(),
+        },
+        Axis {
+            // Tailwind launch at fixed deck (ground) exit
+            // speed: the base ground speed is 7.6 - 1.0 =
+            // 6.6 m/s, and each level trades headwind for
+            // tailwind, so the exit airspeed falls by the
+            // same amount. Level 1 is calm (the measured
+            // 1.0 m/s headwind already gone); deeper levels
+            // are true tailwinds. Pitch stays level, which
+            // separates this axis from slow-launch: same
+            // airspeed loss, no nose-up attitude, and the
+            // wind estimate starts wrong-signed.
+            name: "tailwind-launch",
+            levels: [0.0_f64, 0.5, 1.0, 1.5, 2.0, 2.5]
+                .iter()
+                .map(|&tailwind| Level {
+                    label: if tailwind == 0.0 {
+                        "calm".to_string()
+                    } else {
+                        format!("tail{tailwind}m/s")
+                    },
+                    fault: FaultSpec {
+                        exit_airspeed_delta_mps: -(HEADWIND_MPS + tailwind),
+                        headwind_delta_mps: -(HEADWIND_MPS + tailwind),
+                        ..FaultSpec::NONE
+                    },
+                })
+                .collect(),
+        },
+        // Initial-condition axes (stage 22): one exit-state
+        // component moved at a time, controller built at the
+        // nominal exit. Slow speed is priced by slow-launch
+        // (coupled nose-up); here fast exit, pitch alone,
+        // pitch rate, heading and CG altitude are separate.
+        // Altitude: the CG does not go below 10.5 m at exit
+        // (deck geometry), so the low ladder stops at that
+        // floor; the high ladder prices a floated-up exit.
+        Axis {
+            name: "init-speed-fast",
+            levels: [8.5_f64, 9.5, 10.5, 12.0, 14.0]
+                .iter()
+                .map(|&airspeed| Level {
+                    label: format!("{airspeed}m/s"),
+                    fault: FaultSpec {
+                        exit_airspeed_delta_mps: airspeed - EXIT.airspeed_mps,
+                        ..FaultSpec::NONE
+                    },
+                })
+                .collect(),
+        },
+        Axis {
+            name: "init-pitch-up",
+            levels: [3.0_f64, 6.0, 9.0, 12.0, 15.0]
+                .iter()
+                .map(|&deg| Level {
+                    label: format!("+{deg}deg"),
+                    fault: FaultSpec {
+                        exit_pitch_rad: deg.to_radians(),
+                        ..FaultSpec::NONE
+                    },
+                })
+                .collect(),
+        },
+        Axis {
+            name: "init-pitch-down",
+            levels: [3.0_f64, 6.0, 9.0, 12.0, 15.0]
+                .iter()
+                .map(|&deg| Level {
+                    label: format!("-{deg}deg"),
+                    fault: FaultSpec {
+                        exit_pitch_rad: -deg.to_radians(),
+                        ..FaultSpec::NONE
+                    },
+                })
+                .collect(),
+        },
+        Axis {
+            name: "init-pitch-rate-up",
+            levels: [5.0_f64, 10.0, 20.0, 30.0, 45.0]
+                .iter()
+                .map(|&deg_s| Level {
+                    label: format!("+{deg_s}deg/s"),
+                    fault: FaultSpec {
+                        exit_pitch_rate_rad_s: deg_s.to_radians(),
+                        ..FaultSpec::NONE
+                    },
+                })
+                .collect(),
+        },
+        Axis {
+            name: "init-pitch-rate-down",
+            levels: [5.0_f64, 10.0, 20.0, 30.0, 45.0]
+                .iter()
+                .map(|&deg_s| Level {
+                    label: format!("-{deg_s}deg/s"),
+                    fault: FaultSpec {
+                        exit_pitch_rate_rad_s: -deg_s.to_radians(),
+                        ..FaultSpec::NONE
+                    },
+                })
+                .collect(),
+        },
+        Axis {
+            // Heading offset from the course/wind axis:
+            // velocity and attitude yaw together, so the
+            // headwind gains a cross component and the
+            // projected course distance shrinks. One side
+            // only; the plant is laterally symmetric apart
+            // from drawn errors.
+            name: "init-heading",
+            levels: [5.0_f64, 10.0, 20.0, 30.0, 45.0]
+                .iter()
+                .map(|&deg| Level {
+                    label: format!("{deg}deg"),
+                    fault: FaultSpec {
+                        exit_heading_rad: deg.to_radians(),
+                        ..FaultSpec::NONE
+                    },
+                })
+                .collect(),
+        },
+        Axis {
+            name: "init-altitude-low",
+            levels: [11.5_f64, 11.0, 10.5]
+                .iter()
+                .map(|&altitude| Level {
+                    label: format!("{altitude}m"),
+                    fault: FaultSpec {
+                        exit_altitude_delta_m: altitude - EXIT.altitude_m,
+                        ..FaultSpec::NONE
+                    },
+                })
+                .collect(),
+        },
+        Axis {
+            name: "init-altitude-high",
+            levels: [12.5_f64, 13.5, 15.0]
+                .iter()
+                .map(|&altitude| Level {
+                    label: format!("{altitude}m"),
+                    fault: FaultSpec {
+                        exit_altitude_delta_m: altitude - EXIT.altitude_m,
+                        ..FaultSpec::NONE
+                    },
+                })
+                .collect(),
+        },
+        Axis {
             name: "cg-aft",
-            levels: [0.10, 0.15, 0.20, 0.25, 0.30, 0.40]
+            levels: [0.10_f64, 0.15, 0.20, 0.25, 0.30, 0.40]
                 .iter()
                 .map(|&offset| Level {
                     label: format!("-{:.0}cm", offset * 100.0),
@@ -250,7 +2084,7 @@ fn axes() -> Vec<Axis> {
         },
         Axis {
             name: "cg-forward",
-            levels: [0.10, 0.15, 0.20, 0.25, 0.30, 0.40]
+            levels: [0.10_f64, 0.15, 0.20, 0.25, 0.30, 0.40]
                 .iter()
                 .map(|&offset| Level {
                     label: format!("+{:.0}cm", offset * 100.0),
@@ -283,7 +2117,7 @@ fn axes() -> Vec<Axis> {
         },
         Axis {
             name: "downdraft-cell",
-            levels: [0.5, 1.0, 1.5, 2.0, 3.0, 4.0]
+            levels: [0.5_f64, 1.0, 1.5, 2.0, 3.0, 4.0]
                 .iter()
                 .map(|&amplitude| Level {
                     // 1-cosine discrete gust, H = 20 m.
@@ -297,7 +2131,7 @@ fn axes() -> Vec<Axis> {
         },
         Axis {
             name: "vortex-cell",
-            levels: [0.5, 1.0, 1.5, 2.0, 3.0, 4.0]
+            levels: [0.5_f64, 1.0, 1.5, 2.0, 3.0, 4.0]
                 .iter()
                 .map(|&amplitude| Level {
                     label: format!("{amplitude}m/s@100m"),
@@ -357,7 +2191,7 @@ fn axes() -> Vec<Axis> {
             // worst H, and L90/L50 read as "levels survived
             // in sweep order".
             name: "discrete-gust-1cos",
-            levels: [10.0, 20.0, 40.0, 80.0]
+            levels: [10.0_f64, 20.0, 40.0, 80.0]
                 .iter()
                 .map(|&h| Level {
                     label: format!("1cos-U1.5-H{h}@100m"),
@@ -486,8 +2320,75 @@ fn axes() -> Vec<Axis> {
             ],
         },
         Axis {
+            // IMU gyro (pitch-rate) bias from exit: the
+            // plausible lie the guard cannot reject. The
+            // nominal error draw is sigma 0.0017 rad/s
+            // (0.1 deg/s); the ladder runs from 2.5x that to
+            // a bias larger than the cruise pitch-rate
+            // signal itself. Positive sign: the damper sees
+            // a permanent nose-up rotation and holds a
+            // nose-down incidence against it. The negative
+            // sign was probed separately (stage 18) and
+            // every entrant held L90 = 6, so only the
+            // discriminating sign is an axis.
+            name: "imu-gyro-bias",
+            levels: [0.25_f64, 0.5, 1.0, 2.0, 3.0, 5.0]
+                .iter()
+                .map(|&deg_s| Level {
+                    label: format!("q-bias+{deg_s}deg/s@0s"),
+                    fault: FaultSpec::sensor(
+                        SensorFault::new(SensorChannel::Imu, SensorFaultKind::Bias, 0.0)
+                            .with_magnitude(deg_s.to_radians()),
+                    ),
+                })
+                .collect(),
+        },
+        Axis {
+            // IMU pitch-attitude bias from exit (mounting
+            // misalignment): shifts the alpha proxy and the
+            // attitude loop together. The nominal error
+            // draw is sigma 0.4 deg; the top level exceeds
+            // the alpha-guard threshold headroom, so the
+            // guard reads a permanent near-stall. Positive
+            // sign: perceived nose-up. The signs price
+            // differently per controller (stage 18: the
+            // positive sign breaks the unguarded autopilots,
+            // the negative sign breaks the guarded turb84
+            // at an intermediate level the guard still
+            // accepts), so both signs are axes, as with
+            // cg-aft / cg-forward.
+            name: "imu-attitude-bias",
+            levels: [0.5_f64, 1.0, 2.0, 3.0, 5.0, 8.0]
+                .iter()
+                .map(|&deg| Level {
+                    label: format!("theta-bias+{deg}deg@0s"),
+                    fault: FaultSpec::sensor(
+                        SensorFault::new(SensorChannel::Imu, SensorFaultKind::AttitudeBias, 0.0)
+                            .with_magnitude(deg.to_radians()),
+                    ),
+                })
+                .collect(),
+        },
+        Axis {
+            // Negative attitude bias: perceived nose-down,
+            // so the alpha proxy reads low and the guard
+            // stays silent while the attitude loop holds
+            // the nose up. See the positive axis above.
+            name: "imu-attitude-bias-neg",
+            levels: [0.5_f64, 1.0, 2.0, 3.0, 5.0, 8.0]
+                .iter()
+                .map(|&deg| Level {
+                    label: format!("theta-bias-{deg}deg@0s"),
+                    fault: FaultSpec::sensor(
+                        SensorFault::new(SensorChannel::Imu, SensorFaultKind::AttitudeBias, 0.0)
+                            .with_magnitude(-deg.to_radians()),
+                    ),
+                })
+                .collect(),
+        },
+        Axis {
             name: "sensor-dropout",
-            levels: [0.1, 0.3, 0.5, 0.8, 0.95]
+            levels: [0.1_f64, 0.3, 0.5, 0.8, 0.95]
                 .iter()
                 .map(|&prob| Level {
                     label: format!("p={prob}"),
@@ -497,7 +2398,7 @@ fn axes() -> Vec<Axis> {
         },
         Axis {
             name: "sensor-noise",
-            levels: [3.0, 10.0, 30.0, 100.0, 300.0]
+            levels: [3.0_f64, 10.0, 30.0, 100.0, 300.0]
                 .iter()
                 .map(|&scale| Level {
                     label: format!("x{scale}"),
@@ -507,7 +2408,7 @@ fn axes() -> Vec<Axis> {
         },
         Axis {
             name: "sensor-delay",
-            levels: [0.05, 0.10, 0.20, 0.40, 0.80]
+            levels: [0.05_f64, 0.10, 0.20, 0.40, 0.80]
                 .iter()
                 .map(|&delay| Level {
                     label: format!("+{}ms", (delay * 1000.0) as i64),
@@ -524,7 +2425,7 @@ fn axes() -> Vec<Axis> {
         },
         Axis {
             name: "elevator-stuck",
-            levels: [20.0, 12.0, 6.0, 2.0, 0.0]
+            levels: [20.0_f64, 12.0, 6.0, 2.0, 0.0]
                 .iter()
                 .map(|&onset| Level {
                     label: format!("stuck@{onset}s"),
@@ -540,7 +2441,7 @@ fn axes() -> Vec<Axis> {
         },
         Axis {
             name: "elevator-gain-loss",
-            levels: [0.7, 0.5, 0.3, 0.15, 0.05]
+            levels: [0.7_f64, 0.5, 0.3, 0.15, 0.05]
                 .iter()
                 .map(|&scale| Level {
                     label: format!("gainx{scale}"),
@@ -790,46 +2691,324 @@ fn fly_trial(
         target_speed_mps: TARGET_SPEED_MPS,
         constant_speed_mps: None,
         exit: EXIT,
+        launch_heading_rad: 0.0,
         observation: ObservationPlan::realistic_sensors(),
         installation: base.installation,
         options: scenario.options,
         tune: &entrant.tune,
     });
     type DetectionHandle = Option<std::rc::Rc<std::cell::Cell<Option<f64>>>>;
-    let (controller, detection_handle): (Box<dyn FlightController>, DetectionHandle) =
-        match entrant.wrapper {
-            Wrapper::None => (law, None),
-            Wrapper::Guard => (Box::new(SensorGuardController::new(law)), None),
-            Wrapper::Reversal => {
-                let detector = ReversalDetectorController::new(law);
-                let handle = detector.detection_handle();
-                (Box::new(detector), Some(handle))
-            }
-            Wrapper::GuardReversal => {
-                // Guard outside, detector inside: the detector
-                // regresses on the guarded pitch rate, so an
-                // IMU fault cannot manufacture a reversal
-                // signature, and the detector's sign flip
-                // passes through the guard's command path
-                // unchanged.
-                let detector = ReversalDetectorController::new(law);
-                let handle = detector.detection_handle();
-                (
-                    Box::new(SensorGuardController::new(Box::new(detector))),
-                    Some(handle),
-                )
-            }
-        };
+    let (controller, detection_handle): (Box<dyn FlightController>, DetectionHandle) = match entrant
+        .wrapper
+    {
+        Wrapper::None => (law, None),
+        Wrapper::Guard => (Box::new(SensorGuardController::new(law)), None),
+        Wrapper::Reversal => {
+            let detector = ReversalDetectorController::new(law);
+            let handle = detector.detection_handle();
+            (Box::new(detector), Some(handle))
+        }
+        Wrapper::GuardReversal
+        | Wrapper::GuardReversalProbe
+        | Wrapper::GuardReversalShort
+        | Wrapper::GuardAirspeedModelReversalShort
+        | Wrapper::GuardV2AirspeedModelReversalShort
+        | Wrapper::GuardNoiseAirspeedModelReversalShort
+        | Wrapper::GuardNoiseSlopeAirspeedModelReversalShort
+        | Wrapper::GuardNoiseDeadReckoning28
+        | Wrapper::GuardNoiseDeadReckoning20
+        | Wrapper::GuardNoiseDeadReckoning36
+        | Wrapper::GuardNoiseDrHold0
+        | Wrapper::GuardNoiseDrHoldFlare3
+        | Wrapper::GuardNoiseDrHoldFlare6
+        | Wrapper::GuardNoiseDrFixed0
+        | Wrapper::GuardNoiseDrFixedNeg2
+        | Wrapper::GuardNoiseDrFixedPos2
+        | Wrapper::GuardNoiseDrFixed0Flare3
+        | Wrapper::GuardNoiseDrFixedPos1
+        | Wrapper::GuardNoiseDrFixedPos3
+        | Wrapper::GuardNoiseDrFixedPos4
+        | Wrapper::GuardNoiseDrFixedPos2Flare3
+        | Wrapper::GuardNoiseDrFixedPos3Delay
+        | Wrapper::GuardNoiseDrFixedPos3Delay01
+        | Wrapper::GuardNoiseDrFixedPos3Delay01Slope
+        | Wrapper::GuardNoiseDrFixedPos3Delay02
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetThr15
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetThr20
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr15
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetTicks30
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr05
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr10
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar2
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05 => {
+            // Detector outside, guard inside: the detector
+            // regresses on the raw pitch rate. The guard's
+            // jump-limited pitch rate distorts the pitch
+            // acceleration the regression needs (measured:
+            // guard-outside order lost every autopilot
+            // true detection). IMU-fault false signatures
+            // are instead priced by the detector's
+            // correlation and window gates.
+            let model_airspeed = matches!(
+                entrant.wrapper,
+                Wrapper::GuardAirspeedModelReversalShort
+                    | Wrapper::GuardV2AirspeedModelReversalShort
+                    | Wrapper::GuardNoiseAirspeedModelReversalShort
+                    | Wrapper::GuardNoiseSlopeAirspeedModelReversalShort
+                    | Wrapper::GuardNoiseDeadReckoning28
+                    | Wrapper::GuardNoiseDeadReckoning20
+                    | Wrapper::GuardNoiseDeadReckoning36
+                    | Wrapper::GuardNoiseDrHold0
+                    | Wrapper::GuardNoiseDrHoldFlare3
+                    | Wrapper::GuardNoiseDrHoldFlare6
+                    | Wrapper::GuardNoiseDrFixed0
+                    | Wrapper::GuardNoiseDrFixedNeg2
+                    | Wrapper::GuardNoiseDrFixedPos2
+                    | Wrapper::GuardNoiseDrFixed0Flare3
+                    | Wrapper::GuardNoiseDrFixedPos1
+                    | Wrapper::GuardNoiseDrFixedPos3
+                    | Wrapper::GuardNoiseDrFixedPos4
+                    | Wrapper::GuardNoiseDrFixedPos2Flare3
+                    | Wrapper::GuardNoiseDrFixedPos3Delay
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01Slope
+                    | Wrapper::GuardNoiseDrFixedPos3Delay02
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetThr15
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetThr20
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr15
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetTicks30
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr05
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr10
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar2
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05
+            );
+            let window = if matches!(
+                entrant.wrapper,
+                Wrapper::GuardReversalShort
+                    | Wrapper::GuardAirspeedModelReversalShort
+                    | Wrapper::GuardV2AirspeedModelReversalShort
+                    | Wrapper::GuardNoiseAirspeedModelReversalShort
+                    | Wrapper::GuardNoiseSlopeAirspeedModelReversalShort
+                    | Wrapper::GuardNoiseDeadReckoning28
+                    | Wrapper::GuardNoiseDeadReckoning20
+                    | Wrapper::GuardNoiseDeadReckoning36
+                    | Wrapper::GuardNoiseDrHold0
+                    | Wrapper::GuardNoiseDrHoldFlare3
+                    | Wrapper::GuardNoiseDrHoldFlare6
+                    | Wrapper::GuardNoiseDrFixed0
+                    | Wrapper::GuardNoiseDrFixedNeg2
+                    | Wrapper::GuardNoiseDrFixedPos2
+                    | Wrapper::GuardNoiseDrFixed0Flare3
+                    | Wrapper::GuardNoiseDrFixedPos1
+                    | Wrapper::GuardNoiseDrFixedPos3
+                    | Wrapper::GuardNoiseDrFixedPos4
+                    | Wrapper::GuardNoiseDrFixedPos2Flare3
+                    | Wrapper::GuardNoiseDrFixedPos3Delay
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01Slope
+                    | Wrapper::GuardNoiseDrFixedPos3Delay02
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetThr15
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetThr20
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr15
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetTicks30
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr05
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr10
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar2
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05
+            ) {
+                Some(1.5)
+            } else {
+                None
+            };
+            let guard: Box<dyn FlightController> =
+                if entrant.wrapper == Wrapper::GuardV2AirspeedModelReversalShort {
+                    Box::new(SensorGuardController::with_guard_v2(law, model_airspeed))
+                } else if entrant.wrapper == Wrapper::GuardNoiseAirspeedModelReversalShort {
+                    Box::new(SensorGuardController::with_guard_options(
+                        law,
+                        model_airspeed,
+                        true,
+                        false,
+                    ))
+                } else if matches!(
+                    entrant.wrapper,
+                    Wrapper::GuardNoiseDeadReckoning28
+                        | Wrapper::GuardNoiseDeadReckoning20
+                        | Wrapper::GuardNoiseDeadReckoning36
+                        | Wrapper::GuardNoiseDrHold0
+                        | Wrapper::GuardNoiseDrHoldFlare3
+                        | Wrapper::GuardNoiseDrHoldFlare6
+                        | Wrapper::GuardNoiseDrFixed0
+                        | Wrapper::GuardNoiseDrFixedNeg2
+                        | Wrapper::GuardNoiseDrFixedPos2
+                        | Wrapper::GuardNoiseDrFixed0Flare3
+                        | Wrapper::GuardNoiseDrFixedPos1
+                        | Wrapper::GuardNoiseDrFixedPos3
+                        | Wrapper::GuardNoiseDrFixedPos4
+                        | Wrapper::GuardNoiseDrFixedPos2Flare3
+                        | Wrapper::GuardNoiseDrFixedPos3Delay
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01Slope
+                        | Wrapper::GuardNoiseDrFixedPos3Delay02
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetThr15
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetThr20
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr15
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetTicks30
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr05
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr10
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar2
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05
+                ) {
+                    let sink = match entrant.wrapper {
+                        Wrapper::GuardNoiseDeadReckoning36 => 0.36,
+                        Wrapper::GuardNoiseDeadReckoning28 => 0.28,
+                        _ => 0.20,
+                    };
+                    let guard = if entrant.wrapper == Wrapper::GuardNoiseDrFixedPos3Delay01Slope {
+                        SensorGuardController::with_guard_options2(
+                            law,
+                            model_airspeed,
+                            true,
+                            false,
+                            true,
+                        )
+                    } else {
+                        SensorGuardController::with_guard_options(law, model_airspeed, true, false)
+                    }
+                    .with_dead_reckoning(sink);
+                    let guard = match entrant.wrapper {
+                        Wrapper::GuardNoiseDrHold0 => guard.with_dr_hold(0.0),
+                        Wrapper::GuardNoiseDrHoldFlare3 => guard.with_dr_hold(0.03),
+                        Wrapper::GuardNoiseDrHoldFlare6 => guard.with_dr_hold(0.06),
+                        Wrapper::GuardNoiseDrFixed0 => guard.with_dr_fixed(0.0, 0.0),
+                        Wrapper::GuardNoiseDrFixedNeg2 => guard.with_dr_fixed(-0.02, 0.0),
+                        Wrapper::GuardNoiseDrFixedPos2 => guard.with_dr_fixed(0.02, 0.0),
+                        Wrapper::GuardNoiseDrFixed0Flare3 => guard.with_dr_fixed(0.0, 0.03),
+                        Wrapper::GuardNoiseDrFixedPos1 => guard.with_dr_fixed(0.01, 0.0),
+                        Wrapper::GuardNoiseDrFixedPos3 => guard.with_dr_fixed(0.03, 0.0),
+                        Wrapper::GuardNoiseDrFixedPos4 => guard.with_dr_fixed(0.04, 0.0),
+                        Wrapper::GuardNoiseDrFixedPos2Flare3 => guard.with_dr_fixed(0.02, 0.03),
+                        Wrapper::GuardNoiseDrFixedPos3Delay => {
+                            guard.with_dr_fixed(0.03, 0.0).with_dr_delay(0.5)
+                        }
+                        Wrapper::GuardNoiseDrFixedPos3Delay01
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01Slope
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetThr15
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetThr20
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr15
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetTicks30
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr05
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr10
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar2
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05 => {
+                            guard.with_dr_fixed(0.03, 0.0).with_dr_delay(0.1)
+                        }
+                        Wrapper::GuardNoiseDrFixedPos3Delay02 => {
+                            guard.with_dr_fixed(0.03, 0.0).with_dr_delay(0.2)
+                        }
+                        _ => guard,
+                    };
+                    Box::new(guard)
+                } else if entrant.wrapper == Wrapper::GuardNoiseSlopeAirspeedModelReversalShort {
+                    Box::new(SensorGuardController::with_guard_options2(
+                        law,
+                        model_airspeed,
+                        true,
+                        false,
+                        true,
+                    ))
+                } else {
+                    Box::new(SensorGuardController::with_model_substitute(
+                        law,
+                        model_airspeed,
+                    ))
+                };
+            let detector_params = match entrant.wrapper {
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetThr15 => DetectorParams {
+                    early_threshold: 1.5,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetThr20 => DetectorParams {
+                    early_threshold: 2.0,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr15 => DetectorParams {
+                    early_correlation: 0.15,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetTicks30 => DetectorParams {
+                    signature_ticks: 30,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4 => DetectorParams {
+                    min_demand_variance: 4.0e-4,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr05 => DetectorParams {
+                    early_correlation: 0.05,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr10 => DetectorParams {
+                    early_correlation: 0.10,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15 => DetectorParams {
+                    early_threshold: 1.5,
+                    min_demand_variance: 4.0e-4,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetVar2 => DetectorParams {
+                    min_demand_variance: 2.0e-4,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05 => DetectorParams {
+                    early_correlation: 0.05,
+                    min_demand_variance: 4.0e-4,
+                    ..DetectorParams::default()
+                },
+                _ => DetectorParams::default(),
+            };
+            let detector = ReversalDetectorController::with_probe_window(
+                guard,
+                entrant.wrapper == Wrapper::GuardReversalProbe,
+                window,
+            )
+            .with_params(detector_params);
+            let handle = detector.detection_handle();
+            (Box::new(detector), Some(handle))
+        }
+    };
+    // Launch-condition axes move the actual exit and
+    // headwind; the controller above was built around the
+    // nominal EXIT, so the offset is unknown to it.
+    let exit = ExitState {
+        airspeed_mps: EXIT.airspeed_mps + fault.exit_airspeed_delta_mps,
+        altitude_m: EXIT.altitude_m + fault.exit_altitude_delta_m,
+        pitch_rad: fault.exit_pitch_rad,
+        pitch_rate_rad_s: fault.exit_pitch_rate_rad_s,
+        heading_rad: fault.exit_heading_rad,
+    };
     let result = run_flight(RunSpec {
         division: Division::new(entrant.mask, ObservationPlan::realistic_sensors()),
         controller,
-        exit: EXIT,
-        headwind_mps: HEADWIND_MPS,
+        exit,
+        headwind_mps: HEADWIND_MPS + fault.headwind_delta_mps,
+        launch_heading_rad: 0.0,
         target_speed_mps: TARGET_SPEED_MPS,
         fixed_pilot_position_m: None,
         conditions: config,
         record_samples: false,
-        stop_distance_m: Some(260.0),
+        stop_distance_m: Some(255.0),
     });
     match result {
         Ok(run_result) => {
@@ -870,14 +3049,17 @@ fn fly_trial(
     }
 }
 
-/// One work unit: all runs of one (controller, axis, level)
-/// cell. Units run in parallel across threads; levels of one
-/// controller/axis pair run in sequence so early termination
-/// can stop the pair.
+/// One work unit: a run range of one (controller, axis,
+/// level) cell. Individual trials are the parallel tasks
+/// (dynamic queue), so a worker never waits on a whole
+/// cell of long flights while others idle.
+#[derive(Clone, Copy)]
 struct Unit {
     controller: usize,
     axis: usize,
     level: usize,
+    run_start: usize,
+    run_end: usize,
 }
 
 fn run_units(
@@ -887,40 +3069,63 @@ fn run_units(
     draws: &[Vec<f64>],
     seed_base: u64,
 ) -> Vec<Trial> {
+    // Flatten to single-trial tasks and pull them from a
+    // shared atomic queue: flight length varies by an order
+    // of magnitude between cells (a reversed elevator
+    // crashes in 2 s, a passing flight flies 30 s), so
+    // static assignment strands workers at every round
+    // barrier. Dynamic pulling is the main parallel
+    // efficiency lever under a contended CPU quota.
+    let tasks: Vec<(Unit, usize)> = units
+        .iter()
+        .flat_map(|unit| (unit.run_start..unit.run_end).map(move |run| (*unit, run)))
+        .collect();
     let workers = std::thread::available_parallelism()
         .map_or(1, |count| count.get())
         .min(4)
-        .min(units.len().max(1));
+        .min(tasks.len().max(1));
+    let run_task = |unit: &Unit, run: usize| -> Trial {
+        let entrant = &entrants[unit.controller];
+        // Axis index `axes.len()` is the no-fault baseline.
+        let (axis_name, level_label, fault) = if unit.axis >= axes.len() {
+            ("none", "baseline".to_string(), FaultSpec::NONE)
+        } else {
+            let axis = &axes[unit.axis];
+            let level = &axis.levels[unit.level - 1];
+            (axis.name, level.label.clone(), level.fault)
+        };
+        fly_trial(
+            entrant,
+            axis_name,
+            unit.level,
+            &level_label,
+            run,
+            seed_base + run as u64,
+            &draws[run],
+            fault,
+        )
+    };
     if workers <= 1 {
-        return units
+        return tasks
             .iter()
-            .flat_map(|unit| run_unit(entrants, axes, unit, draws, seed_base))
+            .map(|(unit, run)| run_task(unit, *run))
             .collect();
     }
-    // Round-robin assignment: units are ordered by
-    // controller, and flight length varies strongly by
-    // controller (hands-off is short, autopilot long), so
-    // contiguous chunks would strand one worker with all
-    // the long flights.
-    let assignments: Vec<Vec<&Unit>> = (0..workers)
-        .map(|worker| {
-            units
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| index % workers == worker)
-                .map(|(_, unit)| unit)
-                .collect()
-        })
-        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        let handles: Vec<_> = assignments
-            .into_iter()
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .into_iter()
-                        .flat_map(|unit| run_unit(entrants, axes, unit, draws, seed_base))
-                        .collect::<Vec<Trial>>()
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if index >= tasks.len() {
+                            break;
+                        }
+                        let (unit, run) = &tasks[index];
+                        mine.push(run_task(unit, *run));
+                    }
+                    mine
                 })
             })
             .collect();
@@ -931,38 +3136,76 @@ fn run_units(
     })
 }
 
-fn run_unit(
+/// Adaptive trial allocation for one round of cells: fly a
+/// screening half of the runs first, then spend the
+/// remaining runs only on cells whose screening result is
+/// mixed (neither all-pass nor all-fail). Clearly passing
+/// and clearly failing cells keep the screening count;
+/// transition cells, where L90/L50 are decided, get the
+/// full count. This is a screening estimator: a cell with
+/// true pass rate 95% screens all-pass about 77% of the
+/// time at 5 screening runs and is credited at that count,
+/// so L90 from an adaptive run is optimistic by up to one
+/// level against a full-count run. Confirmation runs
+/// (`--survival-runs 20` and up) shrink the bias; the
+/// per-cell n is recorded in the summary either way.
+fn run_cells_adaptive(
     entrants: &[Entrant],
     axes: &[Axis],
-    unit: &Unit,
+    cells: &[(usize, usize, usize)],
     draws: &[Vec<f64>],
     seed_base: u64,
 ) -> Vec<Trial> {
-    let entrant = &entrants[unit.controller];
-    // Axis index `axes.len()` is the no-fault baseline.
-    let (axis_name, level_label, fault) = if unit.axis >= axes.len() {
-        ("none", "baseline".to_string(), FaultSpec::NONE)
-    } else {
-        let axis = &axes[unit.axis];
-        let level = &axis.levels[unit.level - 1];
-        (axis.name, level.label.clone(), level.fault)
-    };
-    draws
+    let runs = draws.len();
+    let screen = (runs * 2 / 5).max(3).min(runs);
+    let screen_units: Vec<Unit> = cells
         .iter()
-        .enumerate()
-        .map(|(run, zs)| {
-            fly_trial(
-                entrant,
-                axis_name,
-                unit.level,
-                &level_label,
-                run,
-                seed_base + run as u64,
-                zs,
-                fault,
-            )
+        .map(|&(controller, axis, level)| Unit {
+            controller,
+            axis,
+            level,
+            run_start: 0,
+            run_end: screen,
         })
-        .collect()
+        .collect();
+    let mut trials = run_units(entrants, axes, &screen_units, draws, seed_base);
+    if screen < runs {
+        let mut counts: HashMap<(&'static str, &'static str, usize), (usize, usize)> =
+            HashMap::new();
+        for trial in &trials {
+            let entry = counts
+                .entry((trial.controller, trial.axis, trial.level))
+                .or_default();
+            entry.0 += 1;
+            if trial.passed() {
+                entry.1 += 1;
+            }
+        }
+        let confirm_units: Vec<Unit> = cells
+            .iter()
+            .filter(|&&(controller, axis, level)| {
+                let axis_name = if axis >= axes.len() {
+                    "none"
+                } else {
+                    axes[axis].name
+                };
+                counts
+                    .get(&(entrants[controller].name, axis_name, level))
+                    .is_some_and(|&(n, k)| k > 0 && k < n)
+            })
+            .map(|&(controller, axis, level)| Unit {
+                controller,
+                axis,
+                level,
+                run_start: screen,
+                run_end: runs,
+            })
+            .collect();
+        if !confirm_units.is_empty() {
+            trials.extend(run_units(entrants, axes, &confirm_units, draws, seed_base));
+        }
+    }
+    trials
 }
 
 /// Pass-rate summary of one cell.
@@ -1021,8 +3264,15 @@ fn summarize(trials: &[Trial]) -> Vec<CellSummary> {
 fn kpi_level(cells: &[&CellSummary], baseline_rate: f64, threshold: f64) -> (i64, f64) {
     let mut highest: i64 = if baseline_rate >= threshold { 0 } else { -1 };
     for cell in cells {
+        // Contiguous from the first flown level: a pass
+        // above a flown failure does not count (discrete
+        // fault axes are not monotone in level). Unflown
+        // levels below a passing probe count as passes by
+        // the monotone-severity construction.
         if cell.pass_rate() >= threshold {
             highest = highest.max(cell.level as i64);
+        } else {
+            break;
         }
     }
     // Interpolated crossing: walk from the baseline through
@@ -1048,6 +3298,28 @@ fn kpi_level(cells: &[&CellSummary], baseline_rate: f64, threshold: f64) -> (i64
     (highest, interpolated)
 }
 
+/// Axes whose severity is not monotone in level: discrete
+/// fault kinds (freeze vs NaN), and the IMU bias ladders,
+/// where a guarded controller rejects a large bias but
+/// accepts an intermediate one (the guard acceptance
+/// window), so a higher level can pass above a failing
+/// one. These fly every level from level 1 with no early
+/// termination; the KPI already counts contiguously.
+fn is_discrete_axis(name: &str) -> bool {
+    matches!(
+        name,
+        "pitot-fault"
+            | "altimeter-fault"
+            | "imu-fault"
+            | "imu-gyro-bias"
+            | "imu-attitude-bias"
+            | "imu-attitude-bias-neg"
+            | "elevator-stuck"
+            | "composite-sensor"
+            | "init-altitude-high"
+    )
+}
+
 /// Runs the survival division matrix and writes
 /// `survival-trials.csv`, `survival-summary.csv` and
 /// `survival-kpi.csv` under `out_dir`.
@@ -1056,9 +3328,10 @@ pub(crate) fn run_survival250(
     set: SurvivalSet,
     seed_set: SeedSet,
     axis_filter: &[String],
+    controller_filter: &[String],
     out_dir: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    let entrants = match set {
+    let entrants: Vec<Entrant> = match set {
         SurvivalSet::Baseline => baseline_entrants(),
         SurvivalSet::Improved => improved_entrants(),
         SurvivalSet::All => {
@@ -1067,6 +3340,16 @@ pub(crate) fn run_survival250(
             all
         }
     };
+    let entrants: Vec<Entrant> = entrants
+        .into_iter()
+        .filter(|entrant| {
+            controller_filter.is_empty()
+                || controller_filter.iter().any(|name| name == entrant.name)
+        })
+        .collect();
+    if entrants.is_empty() {
+        return Err(format!("no survival controller matches {controller_filter:?}").into());
+    }
     let axes: Vec<Axis> = axes()
         .into_iter()
         .filter(|axis| axis_filter.is_empty() || axis_filter.iter().any(|name| name == axis.name))
@@ -1089,18 +3372,15 @@ pub(crate) fn run_survival250(
         PASS_DISTANCE_M
     );
     let mut trials: Vec<Trial> = Vec::new();
-    // Baseline (no fault) once per controller.
-    let baseline_units: Vec<Unit> = (0..entrants.len())
-        .map(|controller| Unit {
-            controller,
-            axis: axes.len(),
-            level: 0,
-        })
+    // Baseline (no fault) once per controller, adaptively
+    // allocated like every other cell.
+    let baseline_cells: Vec<(usize, usize, usize)> = (0..entrants.len())
+        .map(|controller| (controller, axes.len(), 0))
         .collect();
-    trials.extend(run_units(
+    trials.extend(run_cells_adaptive(
         &entrants,
         &axes,
-        &baseline_units,
+        &baseline_cells,
         &draws,
         seed_base,
     ));
@@ -1123,51 +3403,97 @@ pub(crate) fn run_survival250(
             .map(|(name, (n, k))| (name, k as f64 / n.max(1) as f64))
             .collect()
     };
-    // Level rounds with early termination per pair.
-    let max_levels = axes.iter().map(|axis| axis.levels.len()).max().unwrap_or(0);
-    let mut active: Vec<Vec<bool>> = vec![vec![true; axes.len()]; entrants.len()];
-    for level in 1..=max_levels {
-        let mut units: Vec<Unit> = Vec::new();
-        for (controller, active_axes) in active.iter().enumerate() {
-            for (axis, &is_active) in active_axes.iter().enumerate() {
-                if is_active && level <= axes[axis].levels.len() {
-                    units.push(Unit {
-                        controller,
-                        axis,
-                        level,
-                    });
+    // Level scheduling with probing and early termination.
+    // Each pair probes level 3 first (levels 1-2 are mild
+    // and almost every entrant passes them; flying every
+    // level for every pair was the matrix cost). If the
+    // probe falls below 90%, lower levels are filled in to
+    // locate L90; upward levels fly while the last flown
+    // level passes at least 50%. Severity is monotone in
+    // level by construction (the discrete-gust H sweep is
+    // the documented exception; its L90 reads in sweep
+    // order from the probe).
+    struct PairSchedule {
+        queue: std::collections::VecDeque<usize>,
+        up_next: Option<usize>,
+        flown: Vec<bool>,
+    }
+    let mut schedules: Vec<Vec<PairSchedule>> = entrants
+        .iter()
+        .map(|entrant| {
+            let weak_baseline = baseline_pass.get(entrant.name).copied().unwrap_or(1.0) < 0.90;
+            axes.iter()
+                .map(|axis| {
+                    let max_level = axis.levels.len();
+                    // Discrete fault axes are not monotone in
+                    // level (freeze@8s vs freeze@0s vs NaN):
+                    // probe scheduling would skip levels and
+                    // the KPI could credit an unflown level.
+                    // Fly them from level 1, all levels.
+                    let discrete = is_discrete_axis(axis.name);
+                    let probe = if weak_baseline || discrete {
+                        1
+                    } else {
+                        max_level.min(3)
+                    };
+                    PairSchedule {
+                        queue: [probe].into_iter().collect(),
+                        up_next: (!weak_baseline && probe < max_level).then_some(probe + 1),
+                        flown: vec![false; max_level + 1],
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    loop {
+        let mut cells: Vec<(usize, usize, usize)> = Vec::new();
+        for (controller, pair_schedules) in schedules.iter_mut().enumerate() {
+            for (axis, schedule) in pair_schedules.iter_mut().enumerate() {
+                if let Some(level) = schedule.queue.pop_front() {
+                    schedule.flown[level] = true;
+                    cells.push((controller, axis, level));
                 }
             }
         }
-        if units.is_empty() {
+        if cells.is_empty() {
             break;
         }
-        let round = run_units(&entrants, &axes, &units, &draws, seed_base);
-        // Early termination: a pair whose pass rate fell
-        // below 50% stops; higher levels are not flown.
-        let mut cell_counts: HashMap<(&'static str, &'static str), (usize, usize)> = HashMap::new();
+        let round = run_cells_adaptive(&entrants, &axes, &cells, &draws, seed_base);
+        let mut cell_counts: HashMap<(&'static str, &'static str, usize), (usize, usize)> =
+            HashMap::new();
         for trial in &round {
             let entry = cell_counts
-                .entry((trial.controller, trial.axis))
+                .entry((trial.controller, trial.axis, trial.level))
                 .or_default();
             entry.0 += 1;
             if trial.passed() {
                 entry.1 += 1;
             }
         }
-        for (controller, entrant) in entrants.iter().enumerate() {
-            for (axis_index, axis) in axes.iter().enumerate() {
-                if let Some(&(n, k)) = cell_counts.get(&(entrant.name, axis.name))
-                    && ((k as f64) < 0.5 * n as f64
-                        || (level >= 1
-                            && baseline_pass.get(entrant.name).copied().unwrap_or(1.0) < 0.90))
-                {
-                    active[controller][axis_index] = false;
-                }
+        for &(controller, axis, level) in &cells {
+            let (n, k) = cell_counts
+                .get(&(entrants[controller].name, axes[axis].name, level))
+                .copied()
+                .unwrap_or((0, 0));
+            let rate = k as f64 / n.max(1) as f64;
+            let schedule = &mut schedules[controller][axis];
+            if rate < 0.90 && level > 1 && !schedule.flown[level - 1] {
+                schedule.queue.push_back(level - 1);
+            }
+            if rate < 0.50 && !is_discrete_axis(axes[axis].name) {
+                schedule.up_next = None;
+            }
+            if schedule.queue.is_empty()
+                && let Some(next) = schedule.up_next
+                && next <= axes[axis].levels.len()
+                && !schedule.flown[next]
+            {
+                schedule.queue.push_back(next);
+                schedule.up_next = Some(next + 1);
             }
         }
         trials.extend(round);
-        println!("level {level} done ({} trials so far)", trials.len());
+        println!("round done ({} trials so far)", trials.len());
     }
 
     let summaries = summarize(&trials);

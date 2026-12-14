@@ -56,6 +56,42 @@ struct GuardedChannel {
     last_raw_bits: Option<u64>,
     /// Time since the last accepted sample (s).
     rejected_for_s: f64,
+    /// Neutral value for oscillatory (IMU) channels: on
+    /// rejection the substitute decays toward it instead
+    /// of extrapolating the pre-fault slope, which would
+    /// convert noise / pitch acceleration into a steady
+    /// attitude offset. `None` keeps slope extrapolation
+    /// (monotone channels such as altitude).
+    neutral: Option<f64>,
+    /// Whether the last sample was substituted.
+    rejected: bool,
+    /// Noise-adaptive jump widening (guard v2): sustained
+    /// jump rejections of both signs are zero-mean noise,
+    /// not a step fault. Holding the last good value then
+    /// converts white noise into a biased hold, which is
+    /// worse than the raw channel (measured on the
+    /// sensor-noise axis: the guarded law crashed at noise
+    /// x30 where the unguarded law passed 8/10). Widening
+    /// the jump allowance until the channel is accepted
+    /// again makes the guard transparent under pure noise,
+    /// while a same-sign step (bias fault) never widens.
+    noise_adaptive: bool,
+    jump_scale: f64,
+    positive_jump_rejections: f64,
+    negative_jump_rejections: f64,
+    /// Low-pass centre of in-range raw samples. Jump-sized
+    /// samples on both sides of the centre are noise; a
+    /// step fault puts them all on one side. (Counting
+    /// rejection signs against the last good value fails:
+    /// once an extreme noise sample is accepted, every
+    /// later rejection has the same sign.)
+    centre: Option<f64>,
+    /// Continue slope extrapolation without decay while
+    /// rejected (altitude channel option): the decaying
+    /// form settles to a constant altitude, so an
+    /// altitude-scheduled flare never triggers on a
+    /// frozen altimeter.
+    continue_slope: bool,
 }
 
 /// Ticks of bit-identical output before a channel is
@@ -76,7 +112,20 @@ impl GuardedChannel {
             identical_run: 0,
             last_raw_bits: None,
             rejected_for_s: 0.0,
+            neutral: None,
+            rejected: false,
+            noise_adaptive: false,
+            jump_scale: 1.0,
+            positive_jump_rejections: 0.0,
+            negative_jump_rejections: 0.0,
+            centre: None,
+            continue_slope: false,
         }
+    }
+
+    const fn with_neutral(mut self, neutral: f64) -> Self {
+        self.neutral = Some(neutral);
+        self
     }
 
     fn step(&mut self, raw: f64, dt_s: f64) -> f64 {
@@ -88,12 +137,50 @@ impl GuardedChannel {
         }
         let frozen = self.identical_run >= FREEZE_TICKS;
         let in_range = raw.is_finite() && (self.low..=self.high).contains(&raw);
+        if self.noise_adaptive && dt_s > 0.0 {
+            // Rejection evidence decays over 0.5 s; the jump
+            // scale itself relaxes back over 60 s once the
+            // channel is accepted again.
+            let decay = (-dt_s / 0.5).exp();
+            self.positive_jump_rejections *= decay;
+            self.negative_jump_rejections *= decay;
+            self.jump_scale = 1.0 + (self.jump_scale - 1.0) * (-dt_s / 60.0).exp();
+        }
         let jump_ok = match self.last_good {
             // The first sample has nothing to jump from; the
             // range check alone decides.
             None => true,
-            Some(last) => (raw - last).abs() <= self.max_jump + self.slope_per_s.abs() * dt_s,
+            Some(last) => {
+                (raw - last).abs()
+                    <= self.max_jump * self.jump_scale + self.slope_per_s.abs() * dt_s
+            }
         };
+        if self.noise_adaptive && in_range && dt_s > 0.0 {
+            let centre = self.centre.get_or_insert(raw);
+            *centre += dt_s / (0.5 + dt_s) * (raw - *centre);
+        }
+        if self.noise_adaptive
+            && in_range
+            && !frozen
+            && let (Some(last), Some(centre)) = (self.last_good, self.centre)
+            && (raw - last).abs() > self.max_jump * self.jump_scale
+        {
+            if raw > centre {
+                self.positive_jump_rejections += 1.0;
+            } else {
+                self.negative_jump_rejections += 1.0;
+            }
+            if self
+                .positive_jump_rejections
+                .min(self.negative_jump_rejections)
+                > 4.0
+                && self.jump_scale < 256.0
+            {
+                self.jump_scale *= 8.0;
+                self.positive_jump_rejections = 0.0;
+                self.negative_jump_rejections = 0.0;
+            }
+        }
         if in_range && jump_ok && !frozen {
             if let Some(last) = self.last_good
                 && dt_s > 0.0
@@ -104,19 +191,41 @@ impl GuardedChannel {
                 // slope to zero before the freeze is declared.
                 let slope = (raw - last) / dt_s;
                 // Low-pass the slope so extrapolation follows
-                // the trend, not the noise.
+                // the trend, not the noise. Under noise
+                // widening the accepted samples carry huge
+                // apparent slopes; cap the trend estimate at
+                // a plausible channel rate so a later outage
+                // does not extrapolate the noise.
+                let slope = if self.noise_adaptive {
+                    slope.clamp(-10.0 * self.max_jump, 10.0 * self.max_jump)
+                } else {
+                    slope
+                };
                 self.slope_per_s += 0.05 * (slope - self.slope_per_s);
             }
             self.last_good = Some(raw);
             self.rejected_for_s = 0.0;
+            self.rejected = false;
             raw
         } else {
+            self.rejected = true;
             self.rejected_for_s += dt_s;
             let base = self.last_good.unwrap_or(self.initial);
+            if let Some(neutral) = self.neutral {
+                // Oscillatory channel: decay toward neutral
+                // (0.5 s) rather than holding a stale value
+                // or extrapolating its slope.
+                let decayed = neutral + (base - neutral) * (-self.rejected_for_s / 0.5).exp();
+                return decayed.clamp(self.low, self.high);
+            }
             // Extrapolate along the pre-fault slope, decaying
             // it so a long outage settles instead of running
             // away; clamp into the physical range.
-            let extrapolated = self.slope_per_s * 2.0 * (1.0 - (-self.rejected_for_s / 2.0).exp());
+            let extrapolated = if self.continue_slope {
+                self.slope_per_s * self.rejected_for_s
+            } else {
+                self.slope_per_s * 2.0 * (1.0 - (-self.rejected_for_s / 2.0).exp())
+            };
             (base + extrapolated).clamp(self.low, self.high)
         }
     }
@@ -136,22 +245,171 @@ pub struct SensorGuardController {
     headwind: GuardedChannel,
     /// Frames where at least one channel was substituted.
     substituted_frames: u64,
+    /// Analytic-redundancy state for IMU loss: altitude
+    /// slope (sink) low-pass and the previous analytic
+    /// pitch estimate, for theta/q substitution from
+    /// pitot + altimeter when the IMU is rejected.
+    altitude_rate_mps: f64,
+    previous_altitude_m: Option<f64>,
+    previous_theta_hat_rad: Option<f64>,
+    q_hat_rad_s: f64,
+    /// Model-based substitution for a dead pitot: the
+    /// slope extrapolation settles to a constant after
+    /// about 2 s, so a pitot dead from exit leaves the
+    /// law reading the exit speed forever. The model
+    /// substitute relaxes the substituted airspeed
+    /// upward toward trim. (Altitude-model integration
+    /// was tried and rejected: it hurt the
+    /// altimeter+pitot composite, where the analytic IMU
+    /// redundancy reads the altitude slope.)
+    model_substitute: bool,
+    model_airspeed_mps: Option<f64>,
+    /// Guard v2: noise-adaptive jump widening on every
+    /// channel, and the analytic-redundancy altitude rate
+    /// is held (not decayed toward the extrapolated
+    /// slope) while the altimeter itself is rejected.
+    /// Without the hold, an all-channel freeze decays the
+    /// gamma estimate to zero, biases theta_hat nose-up
+    /// by the true glide angle, and the law dives
+    /// (composite-sensor deep levels).
+    guard_v2: bool,
+    altitude_was_rejected: bool,
+    /// Dead reckoning on total sensor loss: when the
+    /// altimeter, pitot and IMU are all rejected, no
+    /// channel carries new information, so propagate a
+    /// nominal glide (altitude sinking at the nominal
+    /// rate, analytic pitch at the nominal glide angle)
+    /// instead of decaying substitutes. The altitude
+    /// schedule then still reaches the flare band.
+    /// `None` disables; the value is the sink rate (m/s).
+    dead_reckoning_sink_mps: Option<f64>,
+    dr_altitude_m: Option<f64>,
+    /// Hold the last pre-loss elevator demand while dead
+    /// reckoning (open-loop trim), optionally ramping
+    /// nose-up once the propagated altitude enters the
+    /// flare band. `None` keeps feeding the law the
+    /// propagated frame; `Some(flare_rad)` overrides the
+    /// command, ramping by that many radians (nose-up)
+    /// between 3 m and 1.3 m propagated altitude.
+    dr_hold_flare_rad: Option<f64>,
+    dr_fixed_elevator_rad: Option<f64>,
+    /// Seconds of continuous total loss before dead
+    /// reckoning engages. Extreme noise rejects every
+    /// channel intermittently; engaging instantly there
+    /// discards a live (if noisy) channel set.
+    dr_delay_s: f64,
+    dr_loss_for_s: f64,
+    dr_active: bool,
+    last_elevator_rad: Option<f64>,
 }
 
 impl SensorGuardController {
     pub fn new(inner: Box<dyn FlightController>) -> Self {
+        Self::with_model_substitute(inner, false)
+    }
+
+    pub fn with_guard_v2(inner: Box<dyn FlightController>, model_substitute: bool) -> Self {
+        Self::with_guard_options(inner, model_substitute, true, true)
+    }
+
+    /// Guard options, separable for pricing: noise-adaptive
+    /// jump widening and the held altitude rate were
+    /// measured to pull in opposite directions on the
+    /// composite-sensor axis, so entrants can take either.
+    pub fn with_guard_options(
+        inner: Box<dyn FlightController>,
+        model_substitute: bool,
+        noise_adaptive: bool,
+        hold_altitude_rate: bool,
+    ) -> Self {
+        Self::with_guard_options2(
+            inner,
+            model_substitute,
+            noise_adaptive,
+            hold_altitude_rate,
+            false,
+        )
+    }
+
+    pub fn with_guard_options2(
+        inner: Box<dyn FlightController>,
+        model_substitute: bool,
+        noise_adaptive: bool,
+        hold_altitude_rate: bool,
+        altitude_continue_slope: bool,
+    ) -> Self {
+        let mut guard = Self::with_model_substitute(inner, model_substitute);
+        guard.guard_v2 = hold_altitude_rate;
+        guard.altitude.continue_slope = altitude_continue_slope;
+        if noise_adaptive {
+            for channel in [
+                &mut guard.airspeed,
+                &mut guard.altitude,
+                &mut guard.pitch_rate,
+                &mut guard.pitch,
+                &mut guard.specific_force,
+                &mut guard.headwind,
+            ] {
+                channel.noise_adaptive = true;
+            }
+        }
+        guard
+    }
+
+    pub fn with_dead_reckoning(mut self, sink_mps: f64) -> Self {
+        self.dead_reckoning_sink_mps = Some(sink_mps);
+        self
+    }
+
+    pub fn with_dr_hold(mut self, flare_rad: f64) -> Self {
+        self.dr_hold_flare_rad = Some(flare_rad);
+        self
+    }
+
+    pub fn with_dr_delay(mut self, delay_s: f64) -> Self {
+        self.dr_delay_s = delay_s;
+        self
+    }
+
+    pub fn with_dr_fixed(mut self, elevator_rad: f64, flare_rad: f64) -> Self {
+        self.dr_fixed_elevator_rad = Some(elevator_rad);
+        self.dr_hold_flare_rad = Some(flare_rad);
+        self
+    }
+
+    pub fn with_model_substitute(inner: Box<dyn FlightController>, model_substitute: bool) -> Self {
         Self {
             inner,
             // Ranges are the aircraft motion envelope with
             // margin: airspeed to 30 m/s, altitude to 30 m,
             // pitch rate to 3 rad/s, pitch to +-69 deg.
-            airspeed: GuardedChannel::new(0.0, 30.0, 1.0, 7.6),
+            // A pitot reading below 3 m/s in flight is a
+            // dead channel (stuck zero from exit was
+            // accepted as valid when the range started at
+            // 0); no survivable glide is that slow.
+            airspeed: GuardedChannel::new(if model_substitute { 3.0 } else { 0.0 }, 30.0, 1.0, 7.6),
             altitude: GuardedChannel::new(-1.0, 30.0, 0.5, 11.9),
-            pitch_rate: GuardedChannel::new(-3.0, 3.0, 0.5, 0.0),
-            pitch: GuardedChannel::new(-1.2, 1.2, 0.05, 0.0),
-            specific_force: GuardedChannel::new(-30.0, 10.0, 5.0, -9.81),
+            pitch_rate: GuardedChannel::new(-3.0, 3.0, 0.5, 0.0).with_neutral(0.0),
+            pitch: GuardedChannel::new(-1.2, 1.2, 0.05, 0.0).with_neutral(0.0),
+            specific_force: GuardedChannel::new(-30.0, 10.0, 5.0, -9.81).with_neutral(-9.81),
             headwind: GuardedChannel::new(-10.0, 15.0, 1.0, 0.0),
             substituted_frames: 0,
+            altitude_rate_mps: 0.0,
+            previous_altitude_m: None,
+            previous_theta_hat_rad: None,
+            q_hat_rad_s: 0.0,
+            model_substitute,
+            model_airspeed_mps: None,
+            guard_v2: false,
+            altitude_was_rejected: false,
+            dead_reckoning_sink_mps: None,
+            dr_altitude_m: None,
+            dr_hold_flare_rad: None,
+            dr_fixed_elevator_rad: None,
+            dr_delay_s: 0.0,
+            dr_loss_for_s: 0.0,
+            dr_active: false,
+            last_elevator_rad: None,
         }
     }
 
@@ -161,7 +419,7 @@ impl SensorGuardController {
     }
 
     fn guard(&mut self, frame: SensorFrame, dt_s: f64) -> SensorFrame {
-        let guarded = SensorFrame {
+        let mut guarded = SensorFrame {
             pitch_rate_rad_s: self.pitch_rate.step(frame.pitch_rate_rad_s, dt_s),
             pitch_rad: self.pitch.step(frame.pitch_rad, dt_s),
             airspeed_mps: self.airspeed.step(frame.airspeed_mps, dt_s),
@@ -172,7 +430,125 @@ impl SensorGuardController {
                 .step(frame.specific_force_down_mps2, dt_s),
             heading_rad: frame.heading_rad,
             yaw_rate_rad_s: frame.yaw_rate_rad_s,
+            pilot_position_m: frame.pilot_position_m,
         };
+        if self.model_substitute {
+            if self.airspeed.rejected {
+                let v = self.model_airspeed_mps.unwrap_or(guarded.airspeed_mps);
+                // Relax upward toward trim speed (tau 4 s)
+                // only: a channel that died at cruise speed
+                // keeps its last value (decaying it toward
+                // trim made the law dive for speed it
+                // already had, measured on the
+                // altimeter+pitot composite), while a
+                // channel dead from exit rises from the
+                // exit speed to trim.
+                let v = if v < 9.25 {
+                    v + dt_s / (4.0 + dt_s) * (9.25 - v)
+                } else {
+                    v
+                };
+                self.model_airspeed_mps = Some(v);
+                guarded.airspeed_mps = v;
+            } else {
+                self.model_airspeed_mps = Some(guarded.airspeed_mps);
+            }
+        }
+        // Analytic redundancy: when IMU channels are
+        // rejected, substitute pitch / pitch rate /
+        // specific force derived from pitot + altimeter
+        // (theta = alpha_trim(V) + gamma) instead of a
+        // neutral decay, which leaves the inner loop
+        // flying on a fictitious level attitude.
+        if self.guard_v2
+            && (self.altitude.rejected
+                || self.altitude_was_rejected
+                // Bit-identical repeats are a freeze in
+                // progress: the 0.5 s declaration lag would
+                // otherwise decay the rate toward zero
+                // before the channel is rejected. A live
+                // noisy channel never repeats bit-identically.
+                || self.altitude.identical_run > 0)
+        {
+            // Hold the last measured altitude rate: the
+            // substituted altitude's slope decays to zero
+            // by construction and carries no gamma
+            // information. The first accepted sample after
+            // an outage is skipped too, since its
+            // difference spans the whole outage.
+            self.previous_altitude_m = Some(guarded.altitude_m);
+        } else {
+            if let Some(previous) = self.previous_altitude_m
+                && dt_s > 0.0
+            {
+                let rate = (guarded.altitude_m - previous) / dt_s;
+                self.altitude_rate_mps += dt_s / (0.2 + dt_s) * (rate - self.altitude_rate_mps);
+            }
+            self.previous_altitude_m = Some(guarded.altitude_m);
+        }
+        self.altitude_was_rejected = self.altitude.rejected;
+        if self.pitch.rejected || self.pitch_rate.rejected || self.specific_force.rejected {
+            let v = guarded.airspeed_mps.max(5.0);
+            let cl_trim = 93.94 / (v * v);
+            let alpha_trim_rad = ((cl_trim - 0.7845) / 6.135).clamp(-0.05, 0.15);
+            let gamma_rad = (self.altitude_rate_mps / v).clamp(-0.5, 0.5).asin();
+            let theta_hat_rad = alpha_trim_rad + gamma_rad;
+            if let Some(previous_theta) = self.previous_theta_hat_rad
+                && dt_s > 0.0
+            {
+                let q_raw = (theta_hat_rad - previous_theta) / dt_s;
+                self.q_hat_rad_s += dt_s / (0.15 + dt_s) * (q_raw - self.q_hat_rad_s);
+            }
+            self.previous_theta_hat_rad = Some(theta_hat_rad);
+            if self.pitch.rejected {
+                guarded.pitch_rad = theta_hat_rad;
+            }
+            if self.pitch_rate.rejected {
+                guarded.pitch_rate_rad_s = self.q_hat_rad_s;
+            }
+            if self.specific_force.rejected {
+                guarded.specific_force_down_mps2 = -9.81 * theta_hat_rad.cos();
+            }
+        } else {
+            self.previous_theta_hat_rad = Some(guarded.pitch_rad);
+            self.q_hat_rad_s = guarded.pitch_rate_rad_s;
+        }
+        if let Some(sink_mps) = self.dead_reckoning_sink_mps {
+            if self.altitude.rejected
+                && self.airspeed.rejected
+                && self.pitch.rejected
+                && self.pitch_rate.rejected
+            {
+                self.dr_loss_for_s += dt_s;
+            } else {
+                self.dr_loss_for_s = 0.0;
+            }
+            if self.dr_loss_for_s > self.dr_delay_s
+                && self.altitude.rejected
+                && self.airspeed.rejected
+                && self.pitch.rejected
+                && self.pitch_rate.rejected
+            {
+                let altitude = match self.dr_altitude_m {
+                    Some(previous) => (previous - sink_mps * dt_s).max(0.0),
+                    None => guarded.altitude_m,
+                };
+                self.dr_altitude_m = Some(altitude);
+                self.dr_active = true;
+                guarded.altitude_m = altitude;
+                self.altitude_rate_mps = -sink_mps;
+                let v = guarded.airspeed_mps.max(5.0);
+                let cl_trim = 93.94 / (v * v);
+                let alpha_trim_rad = ((cl_trim - 0.7845) / 6.135).clamp(-0.05, 0.15);
+                let gamma_rad = (-sink_mps / v).clamp(-0.5, 0.5).asin();
+                guarded.pitch_rad = alpha_trim_rad + gamma_rad;
+                guarded.pitch_rate_rad_s = 0.0;
+                guarded.specific_force_down_mps2 = -9.81 * guarded.pitch_rad.cos();
+            } else {
+                self.dr_altitude_m = None;
+                self.dr_active = false;
+            }
+        }
         if guarded.airspeed_mps != frame.airspeed_mps
             || guarded.altitude_m != frame.altitude_m
             || guarded.pitch_rate_rad_s != frame.pitch_rate_rad_s
@@ -189,7 +565,27 @@ impl FlightController for SensorGuardController {
         match observation {
             Observation::Sensors(frame) => {
                 let guarded = self.guard(*frame, dt_s);
-                self.inner.step(&Observation::Sensors(guarded), dt_s)
+                let command = self.inner.step(&Observation::Sensors(guarded), dt_s);
+                if self.dr_active
+                    && let (Some(flare_rad), Some(held)) = (
+                        self.dr_hold_flare_rad,
+                        self.dr_fixed_elevator_rad.or(self.last_elevator_rad),
+                    )
+                {
+                    let altitude = self.dr_altitude_m.unwrap_or(guarded.altitude_m);
+                    let ramp = ((3.0 - altitude) / 1.7).clamp(0.0, 1.0);
+                    // Positive incidence is nose-down; the
+                    // flare ramp moves nose-up.
+                    let elevator = held - flare_rad * ramp;
+                    return Some(ActuatorCommand {
+                        elevator_rad: Some(elevator),
+                        ..command.unwrap_or_default()
+                    });
+                }
+                if let Some(elevator) = command.and_then(|c| c.elevator_rad) {
+                    self.last_elevator_rad = Some(elevator);
+                }
+                command
             }
             Observation::Ideal(_) => self.inner.step(observation, dt_s),
         }
@@ -214,6 +610,29 @@ impl FlightController for SensorGuardController {
 /// coefficient with enough demand variance, so ordinary
 /// closed-loop correlation in a correctly wired aircraft
 /// (negative coefficient) cannot trip it.
+/// Reversal-detector gate parameters, separable for
+/// pricing false-trip / true-detection tradeoffs on the
+/// division matrix. Defaults reproduce the established
+/// detector.
+#[derive(Clone, Copy, Debug)]
+pub struct DetectorParams {
+    pub early_threshold: f64,
+    pub early_correlation: f64,
+    pub signature_ticks: u32,
+    pub min_demand_variance: f64,
+}
+
+impl Default for DetectorParams {
+    fn default() -> Self {
+        Self {
+            early_threshold: EARLY_COEFFICIENT_THRESHOLD,
+            early_correlation: EARLY_MIN_CORRELATION,
+            signature_ticks: SIGNATURE_TICKS,
+            min_demand_variance: MIN_DEMAND_VARIANCE,
+        }
+    }
+}
+
 pub struct ReversalDetectorController {
     inner: Box<dyn FlightController>,
     /// (time, elevator demand rad, pitch rate rad/s) history.
@@ -227,6 +646,26 @@ pub struct ReversalDetectorController {
     detection_handle: Rc<Cell<Option<f64>>>,
     /// Consecutive ticks the reversal signature has held.
     signature_ticks: u32,
+    /// Inject a known doublet early in flight. For laws
+    /// whose own demand is small and proportional to pitch
+    /// rate (the human damper), passive regression is
+    /// structurally unidentifiable; the exogenous doublet
+    /// makes the sign decidable. Only enabled for the
+    /// combined-mask human entrant.
+    probe: bool,
+    /// Detection window override (s); `None` keeps
+    /// `DETECTION_WINDOW_S`. The short-window variant
+    /// prices the measured tradeoff: true detections on
+    /// the division matrix land by 1.2 s, while false
+    /// detections under aft CG plus gusts start at
+    /// 1.7 s and continue past 8 s, so a long window
+    /// mostly buys false flips of a healthy elevator.
+    detection_window_s: Option<f64>,
+    /// Bit-identical pitch-rate run (frozen IMU): the
+    /// regression must not run on a dead channel.
+    identical_q_run: u32,
+    last_q_bits: Option<u64>,
+    params: DetectorParams,
 }
 
 /// Demand-to-response alignment delay (s).
@@ -242,11 +681,28 @@ const WINDOW_S: f64 = 1.5;
 /// flight (measured on the survival matrix: the +1.0
 /// threshold false-tripped in Dryden turbulence and
 /// pitot-fault cells and flipped a healthy elevator).
-const COEFFICIENT_THRESHOLD: f64 = 3.0;
+const COEFFICIENT_THRESHOLD: f64 = 1.5;
+/// Early-window coefficient threshold: in the first
+/// seconds the reversed signature is cleanest (the law's
+/// first demands meet an undisturbed aircraft) and the
+/// closed-loop regression coefficient is far below the
+/// open-loop +13 because the slew-limited demand is
+/// correlated with the state. A uniform +3 threshold
+/// measured zero false trips but also zero true detections
+/// for the autopilot entrants, so the early threshold is
+/// lower and the late threshold strict.
+const EARLY_COEFFICIENT_THRESHOLD: f64 = 1.0;
+const EARLY_WINDOW_S: f64 = 3.0;
 /// Minimum |correlation| between demand and pitch
 /// acceleration: a real reversal is a strong linear
 /// relation, turbulence-driven correlation is weak.
-const MIN_CORRELATION: f64 = 0.45;
+const MIN_CORRELATION: f64 = 0.15;
+/// Early correlation floor: the slew-limited autopilot
+/// demand is small against pitch-acceleration noise, so
+/// the true-reversal correlation in the first seconds is
+/// weak (a 0.35 floor measured zero true detections);
+/// late, a strong correlation is required.
+const EARLY_MIN_CORRELATION: f64 = 0.0;
 /// Detection window (s): reversed wiring is a pre-launch
 /// fault, so its signature is present from exit. A
 /// signature first appearing late in flight is turbulence
@@ -258,10 +714,22 @@ const DETECTION_WINDOW_S: f64 = 15.0;
 /// regression: the demand must actually move.
 const MIN_DEMAND_VARIANCE: f64 = 1.0e-4;
 /// Ticks the signature must hold before flipping (0.2 s).
-const SIGNATURE_TICKS: u32 = 40;
+const SIGNATURE_TICKS: u32 = 15;
 
 impl ReversalDetectorController {
     pub fn new(inner: Box<dyn FlightController>) -> Self {
+        Self::with_probe(inner, false)
+    }
+
+    pub fn with_probe(inner: Box<dyn FlightController>, probe: bool) -> Self {
+        Self::with_probe_window(inner, probe, None)
+    }
+
+    pub fn with_probe_window(
+        inner: Box<dyn FlightController>,
+        probe: bool,
+        detection_window_s: Option<f64>,
+    ) -> Self {
         Self {
             inner,
             history: Vec::new(),
@@ -270,7 +738,17 @@ impl ReversalDetectorController {
             detected_at_s: None,
             detection_handle: Rc::new(Cell::new(None)),
             signature_ticks: 0,
+            probe,
+            detection_window_s,
+            identical_q_run: 0,
+            last_q_bits: None,
+            params: DetectorParams::default(),
         }
+    }
+
+    pub fn with_params(mut self, params: DetectorParams) -> Self {
+        self.params = params;
+        self
     }
 
     /// Handle to the detection time, readable after the
@@ -322,7 +800,7 @@ impl ReversalDetectorController {
         }
         let nf = n as f64;
         let variance = sum_dd / nf - (sum_d / nf).powi(2);
-        if variance < MIN_DEMAND_VARIANCE {
+        if variance < self.params.min_demand_variance {
             return None;
         }
         let covariance = sum_da / nf - (sum_d / nf) * (sum_a / nf);
@@ -358,18 +836,43 @@ impl FlightController for ReversalDetectorController {
             Observation::Ideal(state) => state.pitch_rate_rad_s,
         };
         if pitch_rate.is_finite() {
+            if self.last_q_bits == Some(pitch_rate.to_bits()) {
+                self.identical_q_run = self.identical_q_run.saturating_add(1);
+            } else {
+                self.identical_q_run = 0;
+                self.last_q_bits = Some(pitch_rate.to_bits());
+            }
             self.history
                 .push((self.time_s, self.held_elevator_rad, pitch_rate));
             let cutoff = self.time_s - WINDOW_S - ALIGN_DELAY_S - 0.1;
             self.history.retain(|(t, _, _)| *t >= cutoff);
+        } else {
+            // Dead IMU: drop the regression history so a
+            // stale window cannot flip a healthy elevator.
+            self.history.clear();
+            self.signature_ticks = 0;
         }
-        if self.detected_at_s.is_none() && self.time_s <= DETECTION_WINDOW_S {
+        if self.detected_at_s.is_none()
+            && self.time_s <= self.detection_window_s.unwrap_or(DETECTION_WINDOW_S)
+            && self.identical_q_run < FREEZE_TICKS
+        {
             match self.coefficient() {
                 Some((coefficient, correlation))
-                    if coefficient > COEFFICIENT_THRESHOLD && correlation > MIN_CORRELATION =>
+                    if coefficient
+                        > if self.time_s <= EARLY_WINDOW_S {
+                            self.params.early_threshold
+                        } else {
+                            COEFFICIENT_THRESHOLD
+                        }
+                        && correlation
+                            > if self.time_s <= EARLY_WINDOW_S {
+                                self.params.early_correlation
+                            } else {
+                                MIN_CORRELATION
+                            } =>
                 {
                     self.signature_ticks += 1;
-                    if self.signature_ticks >= SIGNATURE_TICKS {
+                    if self.signature_ticks >= self.params.signature_ticks {
                         self.detected_at_s = Some(self.time_s);
                         self.detection_handle.set(self.detected_at_s);
                     }
@@ -377,7 +880,24 @@ impl FlightController for ReversalDetectorController {
                 _ => self.signature_ticks = 0,
             }
         }
-        let command = self.inner.step(observation, dt_s)?;
+        let mut command = self.inner.step(observation, dt_s)?;
+        if self.probe && self.detected_at_s.is_none() {
+            // Known doublet, nose-down leg first (alpha
+            // margin): +-0.03 rad for 0.3 s each from
+            // t = 0.3 s. The regression above sees the
+            // issued demand, so the sign becomes decidable
+            // within the early window.
+            let probe_rad = if (0.3..0.6).contains(&self.time_s) {
+                0.03
+            } else if (0.6..0.9).contains(&self.time_s) {
+                -0.03
+            } else {
+                0.0
+            };
+            if probe_rad != 0.0 {
+                command.elevator_rad = Some(command.elevator_rad.unwrap_or(0.0) + probe_rad);
+            }
+        }
         if let Some(elevator) = command.elevator_rad {
             self.held_elevator_rad = elevator;
         }
@@ -429,6 +949,7 @@ mod tests {
             specific_force_down_mps2: -9.8,
             heading_rad: 0.0,
             yaw_rate_rad_s: 0.0,
+            pilot_position_m: None,
         }
     }
 
@@ -454,6 +975,42 @@ mod tests {
     }
 
     #[test]
+    fn model_guard_rejects_dead_pitot_and_relaxes_upward_only() {
+        // Pitot stuck at zero from exit: rejected by the
+        // 3 m/s low bound, substitute rises from the exit
+        // speed toward trim instead of reading zero.
+        let mut guard = SensorGuardController::with_model_substitute(Box::new(FixedLaw), true);
+        let mut dead = frame();
+        dead.airspeed_mps = 0.0;
+        let mut guarded = guard.guard(dead, 0.01);
+        for _ in 0..400 {
+            guarded = guard.guard(dead, 0.01);
+        }
+        assert!(
+            guarded.airspeed_mps > 8.0 && guarded.airspeed_mps <= 9.25,
+            "substitute relaxes toward trim: {}",
+            guarded.airspeed_mps
+        );
+        // A channel that died at cruise speed keeps its
+        // last value: no decay toward trim.
+        let mut guard = SensorGuardController::with_model_substitute(Box::new(FixedLaw), true);
+        let mut cruise = frame();
+        cruise.airspeed_mps = 10.5;
+        for _ in 0..5 {
+            guard.guard(cruise, 0.01);
+        }
+        let mut guarded = guard.guard(dead, 0.01);
+        for _ in 0..400 {
+            guarded = guard.guard(dead, 0.01);
+        }
+        assert!(
+            guarded.airspeed_mps > 10.0,
+            "cruise substitute held: {}",
+            guarded.airspeed_mps
+        );
+    }
+
+    #[test]
     fn guard_detects_frozen_channel() {
         let mut channel = GuardedChannel::new(-1.0, 30.0, 0.5, 11.9);
         // Descending normally: accepted.
@@ -471,6 +1028,129 @@ mod tests {
             out = channel.step(frozen, 0.01);
         }
         assert!(out < frozen - 0.05, "extrapolated {out} vs frozen {frozen}");
+    }
+
+    #[test]
+    fn guard_imu_channels_decay_to_neutral_not_slope_offset() {
+        // Oscillatory IMU channels must not convert the
+        // pre-fault slope into a steady offset.
+        let mut channel = GuardedChannel::new(-3.0, 3.0, 0.5, 0.0).with_neutral(0.0);
+        let mut q = 0.0;
+        for _ in 0..50 {
+            q += 0.002; // steady pitch acceleration
+            channel.step(q, 0.01);
+        }
+        let mut out = q;
+        for _ in 0..300 {
+            out = channel.step(f64::NAN, 0.01);
+        }
+        assert!(out.abs() < 0.01, "decayed to neutral, got {out}");
+    }
+
+    #[test]
+    fn guard_v2_widens_jump_under_alternating_noise_not_step() {
+        // Alternating large jumps (zero-mean noise): the
+        // guard widens and accepts the raw channel again
+        // instead of holding a biased last-good value.
+        let mut channel = GuardedChannel::new(-1.2, 1.2, 0.05, 0.0).with_neutral(0.0);
+        channel.noise_adaptive = true;
+        channel.step(0.0, 0.01);
+        let mut accepted = 0;
+        for i in 0..200 {
+            let raw = if i % 2 == 0 { 0.4 } else { -0.4 };
+            if channel.step(raw, 0.01) == raw {
+                accepted += 1;
+            }
+        }
+        assert!(accepted > 100, "noise accepted after widening: {accepted}");
+        // A same-sign step (bias fault) never widens: the
+        // substitute stays near the last good value.
+        let mut channel = GuardedChannel::new(-1.0, 30.0, 0.5, 11.9);
+        channel.noise_adaptive = true;
+        for _ in 0..10 {
+            channel.step(8.0, 0.01);
+        }
+        let mut out = 8.0;
+        for _ in 0..200 {
+            out = channel.step(11.0, 0.01);
+        }
+        assert!(out < 9.0, "step bias held, got {out}");
+    }
+
+    #[test]
+    fn guard_v2_holds_altitude_rate_during_altimeter_outage() {
+        // Descending at 0.3 m/s with the IMU dead: the
+        // analytic theta uses the measured gamma. When
+        // the altimeter then freezes too, gamma must be
+        // held, not decayed to zero (which biases
+        // theta_hat nose-up and dives the law).
+        let mut guard = SensorGuardController::with_guard_v2(Box::new(FixedLaw), true);
+        let mut altitude = 10.0;
+        let mut guarded = frame();
+        for _ in 0..200 {
+            altitude -= 0.003;
+            let mut f = frame();
+            f.altitude_m = altitude;
+            f.pitch_rad = f64::NAN;
+            f.pitch_rate_rad_s = f64::NAN;
+            guarded = guard.guard(f, 0.01);
+        }
+        let theta_before = guarded.pitch_rad;
+        for _ in 0..300 {
+            let mut f = frame();
+            f.altitude_m = altitude; // frozen
+            f.pitch_rad = f64::NAN;
+            f.pitch_rate_rad_s = f64::NAN;
+            guarded = guard.guard(f, 0.01);
+        }
+        assert!(
+            (guarded.pitch_rad - theta_before).abs() < 0.01,
+            "theta held {theta_before} -> {}",
+            guarded.pitch_rad
+        );
+    }
+
+    #[test]
+    fn probe_makes_small_demand_reversal_decidable() {
+        // Damper-like law: tiny demand proportional to q.
+        // Passive regression cannot identify the sign; the
+        // doublet probe must, and must not trip on correct
+        // wiring.
+        struct DamperLaw;
+        impl FlightController for DamperLaw {
+            fn step(&mut self, observation: &Observation, _dt_s: f64) -> Option<ActuatorCommand> {
+                let q = match observation {
+                    Observation::Sensors(frame) => frame.pitch_rate_rad_s,
+                    Observation::Ideal(state) => state.pitch_rate_rad_s,
+                };
+                Some(ActuatorCommand {
+                    pilot_position_m: None,
+                    elevator_rad: Some(0.2 * q),
+                    rudder_rad: None,
+                })
+            }
+        }
+        for sign in [13.0, -13.0] {
+            let mut detector = ReversalDetectorController::with_probe(Box::new(DamperLaw), true);
+            let mut q = 0.0_f64;
+            let mut delay_line: Vec<f64> = vec![0.0; 12];
+            for _ in 0..300 {
+                let mut f = frame();
+                f.pitch_rate_rad_s = q;
+                let command = detector
+                    .step(&Observation::Sensors(f), 0.01)
+                    .expect("command");
+                delay_line.push(command.elevator_rad.unwrap_or(0.0));
+                let applied = delay_line.remove(0);
+                q += sign * applied * 0.01;
+                q *= 0.995;
+            }
+            if sign > 0.0 {
+                assert!(detector.detected_at_s().is_some(), "probe detects reversal");
+            } else {
+                assert!(detector.detected_at_s().is_none(), "probe never trips");
+            }
+        }
     }
 
     #[test]
@@ -527,5 +1207,33 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn dead_reckoning_propagates_altitude_on_total_loss() {
+        let mut guard =
+            SensorGuardController::with_guard_options(Box::new(FixedLaw), true, true, false)
+                .with_dead_reckoning(0.20);
+        for _ in 0..5 {
+            guard.guard(frame(), 0.01);
+        }
+        let mut dead = frame();
+        dead.airspeed_mps = f64::NAN;
+        dead.altitude_m = f64::NAN;
+        dead.pitch_rad = f64::NAN;
+        dead.pitch_rate_rad_s = f64::NAN;
+        dead.specific_force_down_mps2 = f64::NAN;
+        let first = guard.guard(dead, 0.01);
+        let mut guarded = first;
+        for _ in 0..500 {
+            guarded = guard.guard(dead, 0.01);
+        }
+        assert!(guard.dr_active);
+        assert!(
+            guarded.altitude_m < first.altitude_m - 0.9,
+            "propagated altitude sinks: {} -> {}",
+            first.altitude_m,
+            guarded.altitude_m
+        );
+        assert!(guarded.pitch_rad.is_finite() && guarded.pitch_rate_rad_s == 0.0);
     }
 }

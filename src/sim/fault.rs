@@ -77,10 +77,19 @@ pub enum SensorFaultKind {
     AddedDelay,
     /// Constant bias of `magnitude` (channel units) added
     /// from the onset: the plausible lie (pitot partial
-    /// blockage, altimeter datum error, IMU misalignment).
+    /// blockage, altimeter datum error, IMU gyro bias).
     /// FHA/FMEA gap closure: range/jump/freeze checks all
     /// pass a bias, so it is the guard's hardest case.
     Bias,
+    /// Constant pitch-attitude bias of `magnitude` rad
+    /// added from the onset (IMU mounting misalignment /
+    /// attitude-estimator offset). Separate from `Bias`
+    /// because the IMU channel carries two quantities with
+    /// different units and failure effects: gyro bias
+    /// (rad/s, priced by `Bias`) drives the rate damper,
+    /// attitude bias (rad) shifts the alpha proxy and the
+    /// attitude loop. Only meaningful on the IMU channel.
+    AttitudeBias,
 }
 
 /// One sensor fault. `magnitude` is kind-specific (dropout
@@ -279,6 +288,26 @@ pub struct FaultSpec {
     /// Dryden process (u_g, w_g, q_g) in place of the OU
     /// gust process.
     pub dryden_w20_mps: f64,
+    /// Exit-airspeed offset (m/s) from the scenario exit
+    /// (0 = unchanged, negative = slow launch). Unknown to
+    /// the controller, which is built around the nominal
+    /// exit. Applied by the survival runner, not the plant.
+    pub exit_airspeed_delta_mps: f64,
+    /// Exit pitch (rad, nose-up positive; the velocity
+    /// stays horizontal, so this is the starting angle of
+    /// attack). 0 = the nominal level exit.
+    pub exit_pitch_rad: f64,
+    /// Headwind offset (m/s) from the scenario headwind
+    /// (0 = unchanged, negative = toward a tailwind launch).
+    pub headwind_delta_mps: f64,
+    /// Exit pitch rate q (rad/s, nose-up positive).
+    pub exit_pitch_rate_rad_s: f64,
+    /// Exit heading offset (rad) from the course axis.
+    pub exit_heading_rad: f64,
+    /// Exit CG altitude offset (m). The division floors
+    /// the absolute altitude at 10.5 m (deck geometry);
+    /// positive offsets price a floated-up exit.
+    pub exit_altitude_delta_m: f64,
 }
 
 impl Default for FaultSpec {
@@ -296,6 +325,12 @@ impl FaultSpec {
         gust_scale: 0.0,
         shear_surface_fraction: 1.0,
         dryden_w20_mps: 0.0,
+        exit_airspeed_delta_mps: 0.0,
+        exit_pitch_rad: 0.0,
+        headwind_delta_mps: 0.0,
+        exit_pitch_rate_rad_s: 0.0,
+        exit_heading_rad: 0.0,
+        exit_altitude_delta_m: 0.0,
     };
 
     /// Spec with one sensor fault.
@@ -394,10 +429,10 @@ impl FaultInjector {
                 SensorFaultKind::Unavailable | SensorFaultKind::StuckNan => [f64::NAN; 3],
                 SensorFaultKind::StuckZero => [0.0; 3],
                 SensorFaultKind::StuckMax => stuck_max_values(fault.channel),
-                SensorFaultKind::Freeze => self.held[index].unwrap_or(values),
+                SensorFaultKind::Freeze => *self.held[index].get_or_insert(values),
                 SensorFaultKind::Dropout => {
                     if self.rng.uniform() < fault.magnitude {
-                        self.held[index].unwrap_or(values)
+                        *self.held[index].get_or_insert(values)
                     } else {
                         self.held[index] = Some(values);
                         values
@@ -409,8 +444,8 @@ impl FaultInjector {
                         values[i] + fault.magnitude * sigma[i] * self.rng.gaussian()
                     })
                 }
-                SensorFaultKind::Bias => std::array::from_fn(|i| {
-                    values[i] + fault.magnitude * bias_scale(fault.channel, i)
+                SensorFaultKind::Bias | SensorFaultKind::AttitudeBias => std::array::from_fn(|i| {
+                    values[i] + fault.magnitude * bias_scale(fault.channel, fault.kind, i)
                 }),
                 SensorFaultKind::AddedDelay => {
                     let line = &mut self.delay_lines[index];
@@ -516,12 +551,14 @@ fn stuck_max_values(channel: SensorChannel) -> [f64; 3] {
 
 /// Which tuple fields a bias fault offsets: the primary
 /// quantity of each channel (pitot airspeed and its derived
-/// headwind together, altimeter altitude, IMU pitch rate).
-fn bias_scale(channel: SensorChannel, index: usize) -> f64 {
-    match (channel, index) {
-        (SensorChannel::Pitot, 0 | 1) => 1.0,
-        (SensorChannel::Altimeter, 0) => 1.0,
-        (SensorChannel::Imu, 0) => 1.0,
+/// headwind together, altimeter altitude, IMU pitch rate),
+/// or the IMU pitch attitude for `AttitudeBias`.
+fn bias_scale(channel: SensorChannel, kind: SensorFaultKind, index: usize) -> f64 {
+    match (channel, kind, index) {
+        (SensorChannel::Pitot, SensorFaultKind::Bias, 0 | 1) => 1.0,
+        (SensorChannel::Altimeter, SensorFaultKind::Bias, 0) => 1.0,
+        (SensorChannel::Imu, SensorFaultKind::Bias, 0) => 1.0,
+        (SensorChannel::Imu, SensorFaultKind::AttitudeBias, 1) => 1.0,
         _ => 0.0,
     }
 }
@@ -550,6 +587,7 @@ mod tests {
             specific_force_down_mps2: -9.8,
             heading_rad: 0.0,
             yaw_rate_rad_s: 0.0,
+            pilot_position_m: None,
         }
     }
 
@@ -572,6 +610,26 @@ mod tests {
     }
 
     #[test]
+    fn freeze_at_zero_onset_holds_first_value() {
+        // Regression: freeze@0s used to pass every live
+        // value through (held value never initialised),
+        // making the level fault-free.
+        let spec = FaultSpec::sensor(SensorFault::new(
+            SensorChannel::Imu,
+            SensorFaultKind::Freeze,
+            0.0,
+        ));
+        let mut injector = FaultInjector::new(spec, 1);
+        let first = injector.apply_sensor_faults(frame(), 0.0, 0.01);
+        let mut later = frame();
+        later.pitch_rate_rad_s = 0.5;
+        later.pitch_rad = 0.4;
+        let after = injector.apply_sensor_faults(later, 1.0, 0.01);
+        assert_eq!(after.pitch_rate_rad_s, first.pitch_rate_rad_s);
+        assert_eq!(after.pitch_rad, first.pitch_rad);
+    }
+
+    #[test]
     fn stuck_and_nan_values_reach_the_frame() {
         let spec = FaultSpec::sensor(SensorFault::new(
             SensorChannel::Altimeter,
@@ -588,6 +646,24 @@ mod tests {
         assert_eq!(corrupted.altitude_m, 4_294_967_295.0);
         assert!(corrupted.airspeed_mps.is_nan());
         assert!(corrupted.headwind_mps.is_nan());
+    }
+
+    #[test]
+    fn imu_bias_kinds_offset_rate_and_attitude_separately() {
+        let spec = FaultSpec::sensor(
+            SensorFault::new(SensorChannel::Imu, SensorFaultKind::Bias, 0.0).with_magnitude(0.03),
+        )
+        .with_sensor(
+            SensorFault::new(SensorChannel::Imu, SensorFaultKind::AttitudeBias, 0.0)
+                .with_magnitude(-0.05),
+        );
+        let mut injector = FaultInjector::new(spec, 1);
+        let corrupted = injector.apply_sensor_faults(frame(), 0.0, 0.01);
+        assert!((corrupted.pitch_rate_rad_s - 0.04).abs() < 1e-12);
+        assert!((corrupted.pitch_rad - (-0.03)).abs() < 1e-12);
+        // Specific force and other channels pass through.
+        assert_eq!(corrupted.specific_force_down_mps2, -9.8);
+        assert_eq!(corrupted.airspeed_mps, 9.0);
     }
 
     #[test]

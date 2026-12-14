@@ -15,6 +15,13 @@
 //!   altitude has risen at least 1.0 m above the minimum, when it exists.
 //! - steady segment: samples in [10, 30] s; speed is the mean airspeed and
 //!   sink is the negative least-squares slope of altitude over the window.
+//! - energy-height decay: the negative least-squares slope of
+//!   H = h + V^2/(2g) over the same steady window, and the drop of H
+//!   over the float segment divided by its duration. Sink alone
+//!   conflates drag loss with speed-height exchange: a decelerating
+//!   float holds altitude by spending kinetic energy, so sink
+//!   understates the aerodynamic loss. The H decay separates the
+//!   two (external review 2026-12-14, verified against the log).
 //! - ground-effect float: the contiguous tail segment with altitude below
 //!   1.5 m; duration is its time span and sink is the altitude drop over it
 //!   divided by the duration. The altitude references differ by series
@@ -152,11 +159,17 @@ pub struct FlightMetrics {
     pub steady_speed_mps: Option<f64>,
     /// Mean sink over the steady window (m/s, positive = descending).
     pub steady_sink_mps: Option<f64>,
+    /// Energy-height decay over the steady window (m/s, positive =
+    /// losing total mechanical energy per unit weight).
+    pub steady_energy_decay_mps: Option<f64>,
     /// Duration of the sub-1.5 m float segment (s).
     pub float_duration_s: f64,
     /// Mean sink over the float segment (m/s, positive = descending);
     /// `None` when there is no float segment of positive duration.
     pub float_sink_mps: Option<f64>,
+    /// Energy-height decay over the float segment (m/s); `None`
+    /// when there is no float segment of positive duration.
+    pub float_energy_decay_mps: Option<f64>,
 }
 
 /// Outcome of the phugoid-band oscillation estimate. "Not detected"
@@ -419,6 +432,24 @@ fn phugoid(series: &[SeriesPoint]) -> OscillationEstimate {
     }
 }
 
+/// Energy height H = h + V^2/(2g) (m).
+fn energy_height_m(point: &SeriesPoint) -> f64 {
+    point.altitude_m + point.airspeed_mps * point.airspeed_mps / (2.0 * 9.80665)
+}
+
+/// Negative least-squares slope of a derived quantity over points.
+fn decay_rate(points: &[&SeriesPoint], value: fn(&SeriesPoint) -> f64) -> f64 {
+    let mean_t = points.iter().map(|point| point.t_s).sum::<f64>() / points.len() as f64;
+    let mean_v = points.iter().map(|point| value(point)).sum::<f64>() / points.len() as f64;
+    let mut numerator = 0.0;
+    let mut denominator = 0.0;
+    for point in points {
+        numerator += (point.t_s - mean_t) * (value(point) - mean_v);
+        denominator += (point.t_s - mean_t).powi(2);
+    }
+    -numerator / denominator
+}
+
 /// Computes the shared metrics for one series.
 pub fn compute_metrics(series: &[SeriesPoint]) -> FlightMetrics {
     assert!(!series.is_empty(), "metrics need at least one sample");
@@ -445,20 +476,16 @@ pub fn compute_metrics(series: &[SeriesPoint]) -> FlightMetrics {
         .iter()
         .filter(|point| (10.0..=30.0).contains(&point.t_s))
         .collect();
-    let (steady_speed_mps, steady_sink_mps) = if window.len() >= 2 {
+    let (steady_speed_mps, steady_sink_mps, steady_energy_decay_mps) = if window.len() >= 2 {
         let mean_speed =
             window.iter().map(|point| point.airspeed_mps).sum::<f64>() / window.len() as f64;
-        let mean_t = window.iter().map(|point| point.t_s).sum::<f64>() / window.len() as f64;
-        let mean_h = window.iter().map(|point| point.altitude_m).sum::<f64>() / window.len() as f64;
-        let mut numerator = 0.0;
-        let mut denominator = 0.0;
-        for point in &window {
-            numerator += (point.t_s - mean_t) * (point.altitude_m - mean_h);
-            denominator += (point.t_s - mean_t).powi(2);
-        }
-        (Some(mean_speed), Some(-numerator / denominator))
+        (
+            Some(mean_speed),
+            Some(decay_rate(&window, |point| point.altitude_m)),
+            Some(decay_rate(&window, energy_height_m)),
+        )
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     // Ground-effect float: the contiguous tail segment below 1.5 m. Walk
@@ -471,7 +498,7 @@ pub fn compute_metrics(series: &[SeriesPoint]) -> FlightMetrics {
     } else {
         start = series.len();
     }
-    let (float_duration_s, float_sink_mps) = if start < series.len() {
+    let (float_duration_s, float_sink_mps, float_energy_decay_mps) = if start < series.len() {
         let first = series[start];
         let last = series[series.len() - 1];
         let duration = last.t_s - first.t_s;
@@ -479,12 +506,13 @@ pub fn compute_metrics(series: &[SeriesPoint]) -> FlightMetrics {
             (
                 duration,
                 Some((first.altitude_m - last.altitude_m) / duration),
+                Some((energy_height_m(&first) - energy_height_m(&last)) / duration),
             )
         } else {
-            (0.0, None)
+            (0.0, None, None)
         }
     } else {
-        (0.0, None)
+        (0.0, None, None)
     };
 
     FlightMetrics {
@@ -496,8 +524,10 @@ pub fn compute_metrics(series: &[SeriesPoint]) -> FlightMetrics {
         recovery_time_s,
         steady_speed_mps,
         steady_sink_mps,
+        steady_energy_decay_mps,
         float_duration_s,
         float_sink_mps,
+        float_energy_decay_mps,
     }
 }
 
@@ -584,6 +614,48 @@ mod tests {
         let analysis = analyze_transient(&series);
         assert!(analysis.phugoid.amplitude_mps().is_none());
         assert_eq!(analysis.phugoid, OscillationEstimate::BelowThreshold);
+    }
+
+    /// A decelerating float: altitude nearly held while speed
+    /// bleeds off. Sink reads small, but the energy-height decay
+    /// must expose the kinetic-energy spend (the measured log's
+    /// late segment: sink ratio 34% vs energy ratio 71%).
+    #[test]
+    fn decelerating_float_separates_sink_from_energy_decay() {
+        // Steady window: constant speed, sink 0.25 m/s.
+        // Float tail below 1.5 m: sink 0.09 m/s while decelerating
+        // 9.66 -> 8.56 m/s over 13 s.
+        let mut series: Vec<SeriesPoint> = (0..=300)
+            .map(|i| {
+                let t = i as f64 * 0.1;
+                SeriesPoint {
+                    t_s: t,
+                    altitude_m: 11.9 - 0.25 * t,
+                    airspeed_mps: 9.83,
+                    distance: None,
+                }
+            })
+            .collect();
+        for i in 1..=130 {
+            let tau = i as f64 * 0.1;
+            series.push(SeriesPoint {
+                t_s: 30.0 + tau,
+                altitude_m: 1.4 - 0.09 * tau,
+                airspeed_mps: 9.66 - (9.66 - 8.56) * tau / 13.0,
+                distance: None,
+            });
+        }
+        let metrics = compute_metrics(&series);
+        let steady_sink = metrics.steady_sink_mps.expect("steady sink");
+        let steady_energy = metrics.steady_energy_decay_mps.expect("steady energy");
+        assert!((steady_sink - 0.25).abs() < 0.01, "{steady_sink}");
+        assert!((steady_energy - 0.25).abs() < 0.01, "{steady_energy}");
+        let float_sink = metrics.float_sink_mps.expect("float sink");
+        let float_energy = metrics.float_energy_decay_mps.expect("float energy");
+        assert!((float_sink - 0.09).abs() < 0.01, "{float_sink}");
+        // KE spend: (9.66^2 - 8.56^2)/(2g)/13 = 0.078 m/s on top.
+        assert!((float_energy - 0.168).abs() < 0.01, "{float_energy}");
+        assert!(float_energy > 1.8 * float_sink);
     }
 
     fn point(t_s: f64, altitude_m: f64) -> SeriesPoint {

@@ -57,16 +57,16 @@ def ordered(values: list[str]) -> list[str]:
 
 def heatmap(ax, matrix, row_labels, col_labels, title, vmin, vmax, fmt="{:.0f}"):
     image = ax.imshow(matrix, vmin=vmin, vmax=vmax, cmap="RdYlGn", aspect="auto")
-    ax.set_xticks(range(len(col_labels)), col_labels, rotation=45, ha="left", fontsize=7)
-    ax.set_yticks(range(len(row_labels)), row_labels, fontsize=7)
-    ax.set_title(title, fontsize=10)
+    ax.set_xticks(range(len(col_labels)), col_labels, rotation=45, ha="left", fontsize=11)
+    ax.set_yticks(range(len(row_labels)), row_labels, fontsize=11)
+    ax.set_title(title, fontsize=14)
     for i, row in enumerate(matrix):
         for j, value in enumerate(row):
             if math.isnan(value):
                 text = "-"
             else:
                 text = fmt.format(value)
-            ax.text(j, i, text, ha="center", va="center", fontsize=7)
+            ax.text(j, i, text, ha="center", va="center", fontsize=11)
     return image
 
 
@@ -91,7 +91,7 @@ def main() -> None:
     matrix = np.array(
         [[l90.get((c, a), np.nan) for a in axes] for c in controllers], dtype=float
     )
-    fig, ax = plt.subplots(figsize=(1.1 * len(axes) + 4, 0.55 * len(controllers) + 2.5))
+    fig, ax = plt.subplots(figsize=(1.5 * len(axes) + 5, 0.75 * len(controllers) + 3.5))
     image = heatmap(
         ax, matrix, controllers, axes,
         "何が何でも250m部門: L90（90%以上250m到達の最大レベル）",
@@ -113,7 +113,7 @@ def main() -> None:
     panel_rows = math.ceil(len(axes) / cols)
     fig, panels = plt.subplots(
         panel_rows, cols,
-        figsize=(3.6 * cols, 0.42 * len(controllers) * panel_rows + 2),
+        figsize=(5.2 * cols, 0.6 * len(controllers) * panel_rows + 3),
         squeeze=False,
     )
     for panel, axis in zip(panels.flat, axes):
@@ -147,7 +147,7 @@ def main() -> None:
         if row["axis"] == "none"
     }
     fig, panels = plt.subplots(
-        panel_rows, cols, figsize=(3.6 * cols, 2.8 * panel_rows), squeeze=False
+        panel_rows, cols, figsize=(5.2 * cols, 4.0 * panel_rows), squeeze=False
     )
     for panel, axis in zip(panels.flat, axes):
         by_controller: dict[str, list[Row]] = defaultdict(list)
@@ -167,12 +167,12 @@ def main() -> None:
         panel.set_ylim(-5, 105)
         panel.set_xlabel("レベル")
         panel.set_ylabel("250m到達率 [%]")
-        panel.set_title(axis, fontsize=10)
+        panel.set_title(axis, fontsize=14)
         panel.grid(alpha=0.3)
     for panel in panels.flat[len(axes):]:
         panel.axis("off")
     handles, labels = panels.flat[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="lower center", ncol=4, fontsize=8)
+    fig.legend(handles, labels, loc="lower center", ncol=4, fontsize=11)
     fig.suptitle("耐性カーブ（破線90%・点線50%）")
     fig.tight_layout(rect=(0, 0.04, 1, 0.97))
     path = args.out_dir / f"{args.output_prefix}-curves.png"

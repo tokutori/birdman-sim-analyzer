@@ -11,7 +11,10 @@
 //! at the composite CG, which moves with the pilot — the IMU
 //! accelerometer reads the specific force at its mounting
 //! point including tangential (`omega_dot x r`) and
-//! centripetal (`omega x (omega x r)`) terms, the rangefinder
+//! centripetal (`omega x (omega x r)`) terms about the
+//! composite CG plus the moving-CG transport terms
+//! (`-2 omega x v_rel - a_rel`, from the pilot-driven CG
+//! motion inside the airframe), the rangefinder
 //! measures from its underside point, and the GNSS antenna
 //! ground velocity is taken at its point. The rangefinder
 //! altitude in the frame is referred back to the datum with
@@ -252,22 +255,39 @@ pub fn point_altitude_m(
     datum_altitude_m - rotate(body_to_ned, point_frd_m)[2]
 }
 
-/// Specific force (body FRD) at a fixed point, from the
-/// composite-CG specific force: the point's acceleration
-/// differs by the tangential and centripetal terms about the
-/// CG, `omega_dot x dr + omega x (omega x dr)` with
-/// `dr = r_point - r_cg`.
+/// Specific force (body FRD) at a fixed airframe point,
+/// from the composite-CG specific force. The CG moves
+/// inside the airframe as the pilot travels, so the fixed
+/// point's acceleration differs from the CG acceleration
+/// by the rigid-body terms about the CG,
+/// `omega_dot x dr + omega x (omega x dr)` with
+/// `dr = r_point - r_cg`, minus the transport terms of the
+/// CG's own motion relative to the airframe: the Coriolis
+/// term `2 omega x v_rel` and the relative acceleration
+/// `a_rel`, where `v_rel` / `a_rel` are the CG velocity /
+/// acceleration in body axes from pilot travel
+/// (`pilot_mass_fraction * pilot_velocity` along body x,
+/// and its derivative). Omitting the transport terms
+/// attributes the pilot's own acceleration to the IMU
+/// whenever the CG channel moves.
 pub fn specific_force_at_point(
     cg_specific_force_body: [f64; 3],
     angular_velocity_body: [f64; 3],
     angular_acceleration_body: [f64; 3],
     point_frd_m: [f64; 3],
     cg_frd_m: [f64; 3],
+    cg_relative_velocity_body: [f64; 3],
+    cg_relative_acceleration_body: [f64; 3],
 ) -> [f64; 3] {
     let dr = std::array::from_fn(|i| point_frd_m[i] - cg_frd_m[i]);
     let tangential = cross(angular_acceleration_body, dr);
     let centripetal = cross(angular_velocity_body, cross(angular_velocity_body, dr));
-    std::array::from_fn(|i| cg_specific_force_body[i] + tangential[i] + centripetal[i])
+    let coriolis = cross(angular_velocity_body, cg_relative_velocity_body);
+    std::array::from_fn(|i| {
+        cg_specific_force_body[i] + tangential[i] + centripetal[i]
+            - 2.0 * coriolis[i]
+            - cg_relative_acceleration_body[i]
+    })
 }
 
 /// True state handed to the observation model each tick.
@@ -282,9 +302,17 @@ pub struct TrueState {
     pub slant_range_m: f64,
     pub pitch_rad: f64,
     pub pitch_rate_rad_s: f64,
-    /// Headwind input (m/s, positive = headwind): pitot-point
-    /// airspeed minus GNSS-antenna ground velocity north.
-    pub headwind_mps: f64,
+    /// GNSS-antenna ground velocity projected on the launch
+    /// heading direction (m/s). The headwind input is the
+    /// current pitot airspeed minus this component delayed
+    /// by the GNSS delay: only the GNSS channel is delayed,
+    /// never the pitot side (delaying the difference would
+    /// also delay every airspeed change into the wind
+    /// estimate).
+    pub gnss_ground_speed_mps: f64,
+    /// True pilot (CG) position (m), for the frame's
+    /// rail-encoder channel.
+    pub pilot_position_m: f64,
     /// True vertical specific force at the IMU point (m/s²,
     /// down positive), including tangential/centripetal
     /// mounting terms. In a steady glide it is about -g (lift
@@ -303,8 +331,9 @@ pub struct ObservationModel {
     installation: SensorInstallation,
     lagged_airspeed_mps: Option<f64>,
     held_altitude_m: Option<f64>,
-    /// Delay line of (true headwind) samples for the GNSS channel.
-    wind_delay_line: Vec<f64>,
+    /// Delay line of GNSS ground-speed samples (heading
+    /// component) for the headwind estimate.
+    gnss_delay_line: Vec<f64>,
     wind_estimate_mps: Option<f64>,
     /// Dedicated noise stream for the accelerometer channel, so
     /// adding the channel does not shift the established noise
@@ -322,7 +351,7 @@ impl ObservationModel {
             installation,
             lagged_airspeed_mps: None,
             held_altitude_m: None,
-            wind_delay_line: Vec::new(),
+            gnss_delay_line: Vec::new(),
             wind_estimate_mps: None,
             accel_rng: Rng::new(seed ^ 0x0ACC_E1E5),
         }
@@ -346,10 +375,11 @@ impl ObservationModel {
                 pitch_rad: truth.pitch_rad,
                 airspeed_mps: truth.airspeed_mps,
                 altitude_m: self.datum_referred_altitude_m(truth.altitude_m, truth.pitch_rad),
-                headwind_mps: truth.headwind_mps,
+                headwind_mps: truth.airspeed_mps - truth.gnss_ground_speed_mps,
                 specific_force_down_mps2: truth.specific_force_down_mps2,
                 heading_rad: truth.heading_rad,
                 yaw_rate_rad_s: truth.yaw_rate_rad_s,
+                pilot_position_m: Some(truth.pilot_position_m),
             };
         }
         let pitch_rate =
@@ -408,22 +438,28 @@ impl ObservationModel {
         };
         let altitude = self.datum_referred_altitude_m(vertical_drop, pitch);
 
-        // Headwind: true wind through the GNSS delay line, then the
-        // estimate lag; starts from the pre-launch measurement.
-        self.wind_delay_line.push(truth.headwind_mps);
+        // Headwind: current pitot airspeed minus the GNSS
+        // ground-speed component through its delay line,
+        // then the estimate lag; starts from the pre-launch
+        // measurement. Only the GNSS side is delayed — an
+        // airspeed change (launch dive, flare) reaches the
+        // raw difference immediately, as it does in the real
+        // pitot-minus-GNSS computation.
+        self.gnss_delay_line.push(truth.gnss_ground_speed_mps);
         let delay_ticks = (p.gnss_delay_s / dt_s).round() as usize;
-        let delayed = if self.wind_delay_line.len() > delay_ticks {
-            self.wind_delay_line[self.wind_delay_line.len() - 1 - delay_ticks]
+        let delayed_gnss_mps = if self.gnss_delay_line.len() > delay_ticks {
+            self.gnss_delay_line[self.gnss_delay_line.len() - 1 - delay_ticks]
         } else {
-            self.wind_delay_line[0]
+            self.gnss_delay_line[0]
         };
-        let estimate = self
-            .wind_estimate_mps
-            .get_or_insert(truth.headwind_mps + p.wind_initial_error_mps);
+        let raw_headwind_mps = truth.airspeed_mps - delayed_gnss_mps;
+        let estimate = self.wind_estimate_mps.get_or_insert(
+            truth.airspeed_mps - truth.gnss_ground_speed_mps + p.wind_initial_error_mps,
+        );
         if p.wind_lag_tau_s > 0.0 {
-            *estimate += dt_s / (p.wind_lag_tau_s + dt_s) * (delayed - *estimate);
+            *estimate += dt_s / (p.wind_lag_tau_s + dt_s) * (raw_headwind_mps - *estimate);
         } else {
-            *estimate = delayed;
+            *estimate = raw_headwind_mps;
         }
         let headwind = *estimate + p.wind_noise_mps * rng.gaussian();
 
@@ -438,6 +474,7 @@ impl ObservationModel {
                 + p.accel_noise_mps2 * self.accel_rng.gaussian(),
             heading_rad: truth.heading_rad,
             yaw_rate_rad_s: truth.yaw_rate_rad_s,
+            pilot_position_m: Some(truth.pilot_position_m),
         }
     }
 }
@@ -475,6 +512,8 @@ mod tests {
             [0.0, 0.2, 0.0],
             [0.0, 0.0, 0.7],
             [0.0, 0.0, 0.0],
+            [0.0; 3],
+            [0.0; 3],
         );
         assert!((force[0] - 0.14).abs() < 1e-12, "fx {}", force[0]);
         assert!(
@@ -494,6 +533,92 @@ mod tests {
                 SensorInstallation::default().rangefinder_frd_m
             ),
             11.0 - 1.28
+        );
+    }
+    #[test]
+    fn imu_specific_force_subtracts_moving_cg_transport_terms() {
+        // Pilot travelling forward: CG relative velocity
+        // v_rel = (0.1, 0, 0) m/s, relative acceleration
+        // a_rel = (0.05, 0, 0) m/s^2, pitch rate q = 0.3.
+        // Coriolis 2*omega x v_rel = 2*(0,0,-q*vx) =
+        // (0, 0, -0.06); the fixed point sees the CG terms
+        // subtracted: fx -= a_rel, fz -= (-0.06).
+        let force = specific_force_at_point(
+            [0.0, 0.0, -9.81],
+            [0.0, 0.3, 0.0],
+            [0.0; 3],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.1, 0.0, 0.0],
+            [0.05, 0.0, 0.0],
+        );
+        assert!((force[0] - (-0.05)).abs() < 1e-12, "fx {}", force[0]);
+        assert!((force[2] - (-9.81 + 0.06)).abs() < 1e-12, "fz {}", force[2]);
+        // No pilot motion: transport terms vanish exactly.
+        let still = specific_force_at_point(
+            [0.0, 0.0, -9.81],
+            [0.0, 0.3, 0.0],
+            [0.0; 3],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            [0.0; 3],
+        );
+        assert_eq!(still, [0.0, 0.0, -9.81]);
+    }
+
+    #[test]
+    fn headwind_delays_only_the_gnss_side() {
+        // GNSS delay 0.3 s, no wind lag/noise: an airspeed
+        // step reaches the headwind input immediately,
+        // while a ground-speed step arrives 0.3 s late.
+        let params = ObservationParams {
+            gnss_delay_s: 0.3,
+            ..ObservationParams::default()
+        };
+        // Not ideal (delay nonzero), everything else zero.
+        let mut model = ObservationModel::new(params, 1, SensorInstallation::default());
+        let mut rng = Rng::new(1);
+        let truth = |airspeed_mps: f64, gnss_ground_speed_mps: f64| TrueState {
+            airspeed_mps,
+            altitude_m: 10.0,
+            slant_range_m: 10.0,
+            pitch_rad: 0.0,
+            pitch_rate_rad_s: 0.0,
+            gnss_ground_speed_mps,
+            pilot_position_m: 0.0,
+            specific_force_down_mps2: -9.81,
+            heading_rad: 0.0,
+            yaw_rate_rad_s: 0.0,
+        };
+        // Settle at airspeed 9, ground speed 9 (headwind 0).
+        for _ in 0..40 {
+            let frame = model.measure(&truth(9.0, 9.0), 0.01, &mut rng);
+            assert!(frame.headwind_mps.abs() < 1e-12);
+        }
+        // Pitot step +1 with ground speed unchanged: the
+        // raw difference moves at once.
+        let frame = model.measure(&truth(10.0, 9.0), 0.01, &mut rng);
+        assert!(
+            (frame.headwind_mps - 1.0).abs() < 1e-12,
+            "pitot step delayed: {}",
+            frame.headwind_mps
+        );
+        // Ground-speed step +1 (both 10): headwind stays
+        // +1 until the GNSS delay line delivers it.
+        for _ in 0..30 {
+            let frame = model.measure(&truth(10.0, 10.0), 0.01, &mut rng);
+            assert!(
+                (frame.headwind_mps - 1.0).abs() < 1e-12,
+                "gnss step arrived early: {}",
+                frame.headwind_mps
+            );
+        }
+        let frame = model.measure(&truth(10.0, 10.0), 0.01, &mut rng);
+        assert!(
+            frame.headwind_mps.abs() < 1e-12,
+            "gnss step never arrived: {}",
+            frame.headwind_mps
         );
     }
 }

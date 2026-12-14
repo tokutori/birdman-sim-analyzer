@@ -47,6 +47,7 @@ pub(crate) fn fly_ideal(
             target_speed_mps,
             constant_speed_mps,
             exit,
+            launch_heading_rad: 0.0,
             observation: ObservationPlan::ideal_direct(),
             installation: Default::default(),
             options: ControllerOptions::default(),
@@ -54,6 +55,7 @@ pub(crate) fn fly_ideal(
         }),
         exit,
         headwind_mps: 0.0,
+        launch_heading_rad: 0.0,
         target_speed_mps,
         fixed_pilot_position_m,
         conditions: RealWorldConfig::ideal(),
@@ -132,7 +134,7 @@ pub(crate) fn run_comparison(args: ComparisonArgs) -> Result<(), Box<dyn Error>>
             None,
             RYUKAI_EXIT_STATE,
             Some(
-                nominal_info(BEST_GLIDE_SPEED_MPS, RYUKAI_EXIT_STATE)
+                nominal_info(BEST_GLIDE_SPEED_MPS, RYUKAI_EXIT_STATE, 0.0)
                     .target_trim
                     .pilot_position_m,
             ),
@@ -153,7 +155,7 @@ pub(crate) fn run_comparison(args: ComparisonArgs) -> Result<(), Box<dyn Error>>
             None,
             RYUKAI_EXIT_STATE,
             Some(
-                nominal_info(TRIM_SPEED_MPS, RYUKAI_EXIT_STATE)
+                nominal_info(TRIM_SPEED_MPS, RYUKAI_EXIT_STATE, 0.0)
                     .target_trim
                     .pilot_position_m,
             ),
@@ -378,6 +380,8 @@ pub(crate) fn run_second_test(args: LogFileArgs) -> Result<(), Box<dyn Error>> {
         airspeed_mps: exit_speed.unwrap_or(measured[0].airspeed_mps),
         altitude_m: exit_altitude.unwrap_or(measured[0].altitude_m),
         pitch_rad: exit_pitch_deg.unwrap_or(0.0).to_radians(),
+        pitch_rate_rad_s: 0.0,
+        heading_rad: 0.0,
     };
     let primary_target = match target_speed {
         Some(target) => target,
@@ -505,6 +509,7 @@ pub(crate) fn run_custom_exit(args: CustomExitArgs) -> Result<(), Box<dyn Error>
         exit_pitch_deg,
         target_speed,
         headwind_mps,
+        launch_heading_deg,
         controller_kind,
         mask,
         hands_off,
@@ -539,6 +544,8 @@ pub(crate) fn run_custom_exit(args: CustomExitArgs) -> Result<(), Box<dyn Error>
         airspeed_mps: exit_speed.unwrap_or(RYUKAI_EXIT_STATE.airspeed_mps),
         altitude_m: exit_altitude.unwrap_or(RYUKAI_EXIT_STATE.altitude_m),
         pitch_rad: exit_pitch_deg.unwrap_or(0.0).to_radians(),
+        pitch_rate_rad_s: 0.0,
+        heading_rad: 0.0,
     };
     let target = target_speed.unwrap_or(BEST_GLIDE_SPEED_MPS);
     let mask = mask.unwrap_or_else(|| controller_kind.home_mask());
@@ -559,6 +566,7 @@ pub(crate) fn run_custom_exit(args: CustomExitArgs) -> Result<(), Box<dyn Error>
             mask,
             exit,
             headwind_mps,
+            launch_heading_deg.to_radians(),
             controller_kind,
             runs,
             monte_carlo_lhs,
@@ -586,6 +594,7 @@ pub(crate) fn run_custom_exit(args: CustomExitArgs) -> Result<(), Box<dyn Error>
             mask,
             exit,
             headwind_mps,
+            launch_heading_deg.to_radians(),
             controller_kind,
             base,
             out_dir,
@@ -600,6 +609,7 @@ pub(crate) fn run_custom_exit(args: CustomExitArgs) -> Result<(), Box<dyn Error>
             target_speed_mps: target,
             constant_speed_mps: None,
             exit,
+            launch_heading_rad: launch_heading_deg.to_radians(),
             observation: scenario.observation,
             installation: scenario
                 .conditions
@@ -609,6 +619,7 @@ pub(crate) fn run_custom_exit(args: CustomExitArgs) -> Result<(), Box<dyn Error>
         }),
         exit,
         headwind_mps,
+        launch_heading_rad: launch_heading_deg.to_radians(),
         target_speed_mps: target,
         fixed_pilot_position_m: None,
         conditions: scenario.conditions.unwrap_or_else(RealWorldConfig::ideal),

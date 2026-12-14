@@ -151,8 +151,16 @@ pub fn dryden_parameters(altitude_m: f64, w20_mps: f64) -> (f64, f64, f64, f64) 
 ///   `sigma_u sqrt(2 L_u / (pi V)) / (1 + L_u s / V)`.
 /// - w_g: second-order filter
 ///   `sigma_w sqrt(L_w / (pi V)) (1 + sqrt(3) L_w s / V)
-///   / (1 + L_w s / V)^2`, realized as a double lag with
-///   the zero from the state derivative.
+///   / (1 + L_w s / V)^2`, realized in normalized states
+///   (unit variance for every frozen time constant, exact
+///   discretization of the first lag) so a varying
+///   altitude/airspeed cannot amplify the stored state:
+///   the direct double-lag form scales its output by
+///   `sqrt(tau_w)`, and a climb that grows `tau_w`
+///   instantaneously amplifies whatever the filter holds
+///   (measured: w_g rms 2.3x sigma_w and 12 m/s excursions
+///   along a climbing trajectory, a positive-feedback
+///   energy source no frozen-parameter variance test sees).
 /// - q_g, the equivalent pitch-rate gust:
 ///   `(s / V) / (1 + 4 b s / (pi V))` applied to w_g
 ///   (span `b` averaging), realized as
@@ -230,18 +238,25 @@ impl GustState {
         let decay_u = (-dt_s / tau_u).exp();
         self.headwind_mps = self.headwind_mps * decay_u
             + sigma_u * (1.0 - decay_u * decay_u).sqrt() * rng.gaussian();
-        // w_g: double lag (1 + sqrt(3) tau s) / (1 + tau s)^2
-        // with output scale sigma_w sqrt(tau), which gives
-        // variance sigma_w^2 under unit white noise.
+        // w_g: normalized-state realization of
+        // (1 + sqrt(3) tau s) / (1 + tau s)^2. z1 is a unit-
+        // variance first lag (exact discretization, so its
+        // variance is 1 for any tau sequence), z2 lags z1,
+        // and y = sqrt(3/2) z1 + (1 - sqrt(3))/sqrt(2) z2
+        // has unit variance and the Dryden spectrum shape
+        // for every frozen tau (Lyapunov: Var z1 = 1,
+        // Cov(z1, z2) = Var z2 = 1/2). The output is a fixed
+        // combination of dimensionless states, so a varying
+        // tau_w relaxes the variance instead of amplifying
+        // the stored state (see the type docs).
         let tau_w = (l_w / v).max(0.05);
-        let [x1, x2] = self.dryden_w;
-        let noise = rng.gaussian() * dt_s.sqrt();
-        let dx1 = x2;
-        let dx2 = (-x1 - 2.0 * tau_w * x2) / (tau_w * tau_w) + noise / dt_s / (tau_w * tau_w);
-        let x1 = x1 + dx1 * dt_s;
-        let x2 = x2 + dx2 * dt_s;
-        self.dryden_w = [x1, x2];
-        self.vertical_mps = sigma_w * tau_w.sqrt() * (x1 + 3.0_f64.sqrt() * tau_w * x2);
+        let [z1, z2] = self.dryden_w;
+        let decay_w = (-dt_s / tau_w).exp();
+        let z1 = z1 * decay_w + (1.0 - decay_w * decay_w).sqrt() * rng.gaussian();
+        let z2 = z2 + (z1 - z2) * (1.0 - decay_w);
+        self.dryden_w = [z1, z2];
+        let y = (3.0_f64 / 2.0).sqrt() * z1 + (1.0 - 3.0_f64.sqrt()) / 2.0_f64.sqrt() * z2;
+        self.vertical_mps = sigma_w * y;
         // q_g: span-averaged derivative of w_g.
         let tau_q = 4.0 * span_m / (std::f64::consts::PI * v);
         let decay_q = (-dt_s / tau_q).exp();
@@ -309,5 +324,46 @@ mod tests {
         let q_rms = (sum_q2 / n as f64).sqrt();
         assert!(q_rms > 0.001 && q_rms < 0.2, "q_g rms {q_rms} rad/s");
         assert!((sum_q / n as f64).abs() < 0.2 * q_rms, "q_g zero mean");
+    }
+
+    #[test]
+    fn dryden_w_variance_survives_varying_altitude_and_speed() {
+        // The flight does not hold altitude or speed: tau_w
+        // sweeps as the aircraft climbs, descends and
+        // accelerates. The w_g output variance must stay at
+        // sigma_w^2 through the sweep; the former direct
+        // double-lag realization amplified its stored state
+        // by sqrt(tau_w) on every climb (rms 2.3x sigma_w,
+        // 12 m/s excursions along a climbing trajectory).
+        let params = EnvironmentParams {
+            dryden_w20_mps: 3.86, // half-light, 7.5 kt
+            ..EnvironmentParams::default()
+        };
+        let (_, _, _, sigma_w) = dryden_parameters(11.9, 3.86);
+        let mut gust = GustState::default();
+        let mut rng = Rng::new(7);
+        let (mut sum_w2, mut max_abs_w, mut n) = (0.0, 0.0_f64, 0_u64);
+        for i in 0..2_000_000 {
+            let t = i as f64 * 0.01;
+            // Slow altitude/speed sweep across the flight
+            // envelope and beyond (climb to 60 m, dive back).
+            let altitude_m = 30.0 + 28.0 * (t * 0.05).sin();
+            let airspeed_mps = 11.0 + 5.0 * (t * 0.037).cos();
+            gust.step(&params, 0.01, airspeed_mps, altitude_m, 24.907, &mut rng);
+            if i > 100_000 {
+                sum_w2 += gust.vertical_mps.powi(2);
+                max_abs_w = max_abs_w.max(gust.vertical_mps.abs());
+                n += 1;
+            }
+        }
+        let w_rms = (sum_w2 / n as f64).sqrt();
+        assert!(
+            (w_rms / sigma_w - 1.0).abs() < 0.15,
+            "w rms {w_rms} vs sigma_w {sigma_w} under varying tau"
+        );
+        assert!(
+            max_abs_w < 6.0 * sigma_w,
+            "w excursion {max_abs_w} m/s at sigma_w {sigma_w}"
+        );
     }
 }

@@ -91,6 +91,16 @@ pub struct EstimatedState {
     /// Estimated uniform headwind (m/s, positive = headwind) the
     /// cruise schedule corrects for.
     pub headwind_mps: f64,
+    /// Current pilot (CG) position (m) as observed by the
+    /// controller, when the observation carries it. The
+    /// elevator-only autopilot's trim feedforward compensates
+    /// against this actual position instead of assuming the
+    /// pilot sits at the fixed position it was built with, so
+    /// an unknown-but-measured CG offset is absorbed by the
+    /// feedforward rather than left to the trim integral.
+    /// `None` (no pilot-position observation) keeps the
+    /// law's built-in fixed position.
+    pub pilot_position_m: Option<f64>,
 }
 
 /// True state handed to the controller under ideal observation:
@@ -106,6 +116,9 @@ pub struct IdealState {
     pub alpha_rad: Option<f64>,
     pub sink_mps: f64,
     pub headwind_mps: f64,
+    /// True pilot (CG) position (m); see
+    /// [`EstimatedState::pilot_position_m`].
+    pub pilot_position_m: Option<f64>,
 }
 
 impl IdealState {
@@ -135,6 +148,7 @@ impl IdealState {
             alpha_source,
             sink_mps: self.sink_mps,
             headwind_mps: self.headwind_mps,
+            pilot_position_m: self.pilot_position_m,
         }
     }
 }
@@ -166,6 +180,12 @@ pub struct SensorFrame {
     pub heading_rad: f64,
     /// Yaw rate r (rad/s), reported exactly (see heading).
     pub yaw_rate_rad_s: f64,
+    /// Pilot (CG) position (m) from the rail encoder /
+    /// proprioception channel, reported exactly when the
+    /// installation carries it. `None` models an aircraft
+    /// with no pilot-position observation; laws then fall
+    /// back to their built-in fixed position.
+    pub pilot_position_m: Option<f64>,
 }
 
 /// What the division's observation spec delivers to the
@@ -235,6 +255,17 @@ pub trait FlightController {
     fn alpha_guard_threshold_rad(&self) -> f64 {
         ALPHA_GUARD_RAD
     }
+
+    /// Whether the alpha guard floor actually pushed the
+    /// most recent elevator demand up (binding) at the last
+    /// law update, for the same evaluation record. Threshold
+    /// exceedance alone is not intervention: when the law
+    /// already commands above the floor, the floor changes
+    /// nothing and this stays false. Held between sampled
+    /// updates, like the command itself.
+    fn guard_floor_binding(&self) -> bool {
+        false
+    }
 }
 
 /// A control law: estimated state in, channel demand out. Pure
@@ -249,6 +280,14 @@ pub trait ControlLaw {
     fn alpha_guard_threshold_rad(&self) -> f64 {
         ALPHA_GUARD_RAD
     }
+
+    /// Whether this law's alpha guard floor bound (pushed
+    /// the elevator demand up) at its most recent update;
+    /// see [`FlightController::guard_floor_binding`]. Laws
+    /// with no elevator guard floor report false.
+    fn guard_floor_binding(&self) -> bool {
+        false
+    }
 }
 
 impl ControlLaw for Box<dyn ControlLaw> {
@@ -258,6 +297,10 @@ impl ControlLaw for Box<dyn ControlLaw> {
 
     fn alpha_guard_threshold_rad(&self) -> f64 {
         (**self).alpha_guard_threshold_rad()
+    }
+
+    fn guard_floor_binding(&self) -> bool {
+        (**self).guard_floor_binding()
     }
 }
 

@@ -256,3 +256,41 @@ the exit state per run (truncated, disjoint seed stream; the
 controller still builds against the nominal exit). Tolerance
 curves over these axes are recorded in
 [controllers.md](controllers.md).
+
+### Verified-defect fixes (2026-12-13, sensor/actuator side)
+
+- **IMU fixed-point force transport terms.** The specific
+  force at the fixed IMU point now subtracts the moving-CG
+  transport terms `-2 omega x v_rel - a_rel` (Coriolis and
+  relative acceleration of the composite CG travelling
+  inside the airframe with pilot motion; `v_rel` is the
+  pilot mass fraction of pilot travel velocity along body
+  x, `a_rel` its difference). Pilot velocity/acceleration
+  are passed explicitly; with the pilot fixed both terms
+  vanish.
+- **GNSS/pitot timing.** The headwind input is the current
+  pitot airspeed minus the GNSS ground-speed component
+  (projected on the launch heading) through the GNSS delay
+  line. Formerly the whole pitot-minus-GNSS difference was
+  delayed, which also delayed every airspeed change into
+  the wind estimate.
+- **Trim-drag reconstruction state preservation.** The
+  operator-split impulse reconstruction preserves the
+  retained pilot demand and re-attaches the wing bending
+  factor. The pinned physics crate exposes no restoration
+  path for the pilot-stop latch or the internal controller
+  history (inert in external mode); while a stop is
+  latched the impulse is skipped rather than clearing the
+  certified-stop latch by reconstruction. A physics-side
+  whole-boundary `with_flight_state` would remove the
+  compromise. The water-contact sample's trim-drag term
+  now uses the terminal incidence, matching the elevator
+  angle the sample reports.
+
+Representative stage2 numbers move accordingly (custom
+exit 8.0 m/s / 11.0 m / -5 deg / headwind 2 unless noted):
+elevator-only 344.4 -> 332.7 m, elevator-autopilot
+345.8 -> 345.7 m; Ryukai-exit stage2: elevator-autopilot
+455.2 -> 455.3 m, combined-separated 444.1 -> 465.5 m,
+cg-human-damper 418.3 m unchanged, exp06 459.7 -> 459.1 m.
+Ideal-observation numbers are unchanged.

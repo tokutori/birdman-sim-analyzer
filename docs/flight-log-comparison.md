@@ -174,3 +174,36 @@ from the same exit state answer it (full table in `../results/metrics.md`):
   derivative, no physically correlated group, and no combination
   inside a factor-two box reaches the measured period
   ([derivative-sensitivity.md](derivative-sensitivity.md)).
+
+### External review (2026-12-14): energy height, pitch sign, ground effect
+
+An external review of the comparison was verified against the log
+(`2025FlightLog.csv`, 1,043 samples) and the claims below hold.
+
+- **Sink alone misreads the float.** The late segment decelerates
+  while holding altitude, spending kinetic energy. Energy height
+  H = h + V^2/(2g) separates drag loss from speed-height exchange:
+  over 42-55 s (log time) the measured sink is 0.089 m/s but the
+  H decay is 0.187 m/s, against a cruise H decay of 0.225 m/s
+  (11-30 s). The float-to-cruise ratio is 34% by sink alone and
+  71% by energy height. The comparator now reports steady and
+  float energy-height decay beside sink (`src/analysis/metrics.rs`);
+  read the float through the energy decay, not the sink.
+- **`bno_pitch` sign is inverted relative to `data_air_bno_pitch`.**
+  Their correlation is -0.984, and the flight-path-angle
+  correlation flips sign between them (smoothing-dependent
+  magnitude, stable sign). Do not read `bno_pitch` positive as
+  nose-up. This comparator does not consume either pitch channel;
+  any future use must fix the frame first.
+- **The headwind estimate (~1.06 m/s) is withheld.** The wind
+  estimate depends on the attitude coordinate transform that the
+  sign problem touches, so the value is not used as evidence until
+  the sensor frames are settled.
+- **Ground-effect strengthening is retracted as a conclusion.**
+  With the energy accounting above, most of the late-flight
+  altitude holding is deceleration, and the altitude references
+  still differ between series (onboard estimate, where `true_alt`
+  and `urm_alt` coincide after 20 s, against composite CG with a
+  1.32 m contact altitude). There is currently no basis for
+  changing the ground-effect coefficient; comparison method and
+  altitude-reference settlement come first.

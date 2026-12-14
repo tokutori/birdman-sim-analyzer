@@ -383,6 +383,11 @@ pub struct AutoController {
     /// Effective guard threshold at the most recent update
     /// (altitude-released), for guard evaluation.
     last_guard_threshold_rad: f64,
+    /// Whether the elevator guard floor pushed the demand
+    /// up at the most recent update (binding), for guard
+    /// evaluation. The allocated CG guard term is a
+    /// separate channel and does not set this.
+    last_guard_floor_binding: bool,
 }
 
 impl AutoController {
@@ -402,6 +407,7 @@ impl AutoController {
             flare: crate::control::laws::flare::FlareStateMachine::new(),
             ramped_commanded_speed_mps: None,
             last_guard_threshold_rad: ALPHA_GUARD_RAD,
+            last_guard_floor_binding: false,
         }
     }
 
@@ -683,11 +689,14 @@ impl AutoController {
         // protection, not double counting. When the division mask
         // disallows the elevator the runner overwrites this
         // demand and only the CG guard term acts.
+        self.last_guard_floor_binding = false;
         if let Some(alpha) = guard_alpha_rad
             && alpha > guard_threshold
         {
             let unload = ELEVATOR_ALPHA_GUARD_FLOOR_GAIN * (alpha - guard_threshold);
-            elevator_rad = elevator_rad.max(unload.min(ELEVATOR_LIMIT_RAD));
+            let guard_floor_rad = unload.min(ELEVATOR_LIMIT_RAD);
+            self.last_guard_floor_binding = guard_floor_rad > elevator_rad;
+            elevator_rad = elevator_rad.max(guard_floor_rad);
         }
 
         // Rudder heading hold around the launch heading. Probe-verified
@@ -834,5 +843,9 @@ impl crate::control::ControlLaw for AutoController {
 
     fn alpha_guard_threshold_rad(&self) -> f64 {
         self.last_guard_threshold_rad
+    }
+
+    fn guard_floor_binding(&self) -> bool {
+        self.last_guard_floor_binding
     }
 }

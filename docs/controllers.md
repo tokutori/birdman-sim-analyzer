@@ -897,3 +897,51 @@ within noise (310.2/172.2/3 against 311.5/174.1/3).
 For a record attempt with CG not known exactly, the DOB
 variant is the distance-remaining choice; slew010 stays
 the quiet balanced default.
+
+### Verified-defect fixes (2026-12-13, control/evaluation side)
+
+- **Guard intervention accounting.** `guard_intervention_s`
+  counts only time the alpha guard floor actually pushed
+  the elevator demand up (binding, reported by the law at
+  the floor application). The threshold classification is
+  recorded separately as `exceedance_both_s` /
+  `exceedance_missed_s` / `exceedance_false_s`; labels in
+  the custom-exit and Monte Carlo summaries follow.
+  Example (Ryukai exit, elevator-autopilot): ideal
+  intervention 1.75 s against exceedance-both 1.81 s;
+  stage2 intervention 1.56 s against exceedance-both
+  0.12 s (the floor mostly binds on false exceedance).
+- **Damper zero gain.** Backlash compensation is not
+  emitted at zero desired incidence (`f64::signum(0.0)`
+  is 1.0, so a zero-gain damper formerly emitted the full
+  play compensation as a standing deflection). kq = 0 is
+  now a true control.
+- **Exponential envelope re-excitation.** Inside the
+  magnitude tube (`|q| <= |q_ref| + band`, decaying at
+  least as fast as the reference, including through zero)
+  the excess is zero; the signed excess there formerly
+  commanded the rate back up toward the envelope.
+- **Damper hold + slew.** The hold clock runs only while
+  the issued command sits at the accepted target, so a
+  slew transition cannot consume the hold: the final
+  value dwells the full `cmd_hold_s` after arrival before
+  a new value is accepted. With no hold configured the
+  target tracks continuously (slew-only shaping
+  unchanged).
+- **Autopilot fixed-CG premise relaxed.** The observation
+  carries `pilot_position_m` (ideal state and the sensor
+  frame's rail-encoder channel; `None` keeps the built-in
+  fixed position). The trim feedforward compensates
+  against the observed position, so a measured CG offset
+  is absorbed by the feedforward instead of presenting as
+  a permanent trim error. At the nominal fixed position
+  commands are identical.
+- **Launch heading scenario input.** `--launch-heading-deg`
+  (custom-exit; `RunSpec::launch_heading_rad` /
+  `BuildSpec::launch_heading_rad`) sets the exit direction:
+  exit velocity, headwind direction, shear gradient,
+  projected distance, GNSS heading projection and the
+  heading-hold target all follow it. Default 0 deg
+  reproduces the established numbers exactly; a 90 deg
+  stage2 autopilot run reproduces the 0 deg distance
+  (455.3 m) with the projection along the new heading.

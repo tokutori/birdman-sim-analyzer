@@ -391,6 +391,35 @@ impl RewriteAircraft {
     }
 }
 
+/// Cached nominal-aircraft trim solve. The nominal trim is a
+/// pure function of airspeed (design aircraft, document
+/// density), but every Monte Carlo / survival trial rebuilt
+/// the nominal aircraft and re-solved the same handful of
+/// trim speeds (trim table, target, exit). The cache is
+/// keyed by the exact airspeed bits and returns the identical
+/// `SteadyGlideTrim` value, so results are bit-identical;
+/// only the repeated setup cost is removed. Variations-
+/// applied aircraft must use `try_trim_at` directly.
+pub fn nominal_try_trim_at(airspeed_mps: f64) -> Option<SteadyGlideTrim> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u64, Option<SteadyGlideTrim>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = airspeed_mps.to_bits();
+    if let Some(trim) = cache.lock().expect("trim cache").get(&key) {
+        return *trim;
+    }
+    let trim = RewriteAircraft::new().try_trim_at(airspeed_mps);
+    cache.lock().expect("trim cache").insert(key, trim);
+    trim
+}
+
+/// Cached nominal trim, panicking like [`RewriteAircraft::trim_at`]
+/// when no steady glide exists at the requested airspeed.
+pub fn nominal_trim_at(airspeed_mps: f64) -> SteadyGlideTrim {
+    nominal_try_trim_at(airspeed_mps).expect("document aircraft trims at the requested airspeed")
+}
+
 /// Body-FRD support points for water-contact detection.
 ///
 /// The game derives its contact samples from the full structural shape; the

@@ -14,3 +14,11 @@ plotters = "0.3"
 # The physics tick is evaluated at 100 Hz for up to ~90 s of flight; keep the
 # harness usable in debug builds while release stays the reference.
 opt-level = 2
+
+[profile.release]
+# The survival matrix is CPU-bound in the physics tick;
+# fat LTO inlines across the physics crate boundary.
+# Floating-point reassociation is not performed, so
+# results are bit-identical (verified by golden CSV hash).
+lto = "fat"
+codegen-units = 1

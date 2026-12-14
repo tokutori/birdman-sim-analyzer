@@ -9,7 +9,9 @@
 //! actuator mask, and the runner receives the finished
 //! controller as a `Box<dyn FlightController>`.
 
-use crate::aircraft::{CONTACT_ALTITUDE_M, PILOT_TRAVEL_LIMIT_M, RewriteAircraft, STALL_ALPHA_RAD};
+use crate::aircraft::{
+    CONTACT_ALTITUDE_M, PILOT_TRAVEL_LIMIT_M, STALL_ALPHA_RAD, nominal_trim_at, nominal_try_trim_at,
+};
 use crate::control::estimator::{DirectController, EstimatingController, EstimatorKind};
 use crate::control::laws::autopilot::{AutopilotParams, ElevatorAutopilot};
 use crate::control::laws::human::{HumanCgController, HumanParams};
@@ -306,6 +308,19 @@ pub const TUNE_KEYS: &[&str] = &[
     "ap-dob-limit",
     "ap-dob-rate",
     "ap-dob-slew-max",
+    "ap-slew-relax-max",
+    "ap-guard-floor-cap",
+    "ap-guard-pitch-floor",
+    "ap-ktheta-launch",
+    "ap-launch-fade-s",
+    "ap-ktheta-nosedown",
+    "ap-guard-pitch-floor-launch",
+    "ap-ktheta-nosedown-launch",
+    "ap-kq-launch",
+    "ap-maccready-k",
+    "ap-maccready-tau",
+    "ap-maccready-cap",
+    "ap-maccready-fade",
     "est-beta",
     "human-delay",
     "human-decision",
@@ -343,13 +358,16 @@ pub const TUNE_KEYS: &[&str] = &[
 
 /// Nominal aircraft knowledge for one scenario, assembled from
 /// the design aircraft (never the variations-applied plant).
-pub fn nominal_info(target_speed_mps: f64, exit: ExitState) -> NominalAircraftInfo {
-    let nominal = RewriteAircraft::new();
-    let trim = nominal.trim_at(target_speed_mps);
+pub fn nominal_info(
+    target_speed_mps: f64,
+    exit: ExitState,
+    launch_heading_rad: f64,
+) -> NominalAircraftInfo {
+    let trim = nominal_trim_at(target_speed_mps);
     let trim_table: Vec<TrimPoint> = [7.2, 7.6, 8.0, 8.6, 9.25, 10.0, 10.6, 11.2]
         .iter()
         .filter_map(|&speed| {
-            nominal.try_trim_at(speed).map(|t| TrimPoint {
+            nominal_try_trim_at(speed).map(|t| TrimPoint {
                 speed_mps: speed,
                 pilot_position_m: t.pilot_position_m(),
                 pitch_rad: t.theta_rad(),
@@ -357,8 +375,7 @@ pub fn nominal_info(target_speed_mps: f64, exit: ExitState) -> NominalAircraftIn
             })
         })
         .collect();
-    let initial_pilot_position_m = nominal
-        .try_trim_at(exit.airspeed_mps)
+    let initial_pilot_position_m = nominal_try_trim_at(exit.airspeed_mps)
         .map(|exit_trim| exit_trim.pilot_position_m())
         .filter(|position| (-PILOT_TRAVEL_LIMIT_M..=PILOT_TRAVEL_LIMIT_M).contains(position))
         .unwrap_or_else(|| trim.pilot_position_m());
@@ -376,7 +393,7 @@ pub fn nominal_info(target_speed_mps: f64, exit: ExitState) -> NominalAircraftIn
             alpha_rad: trim.alpha_rad(),
         },
         initial_pilot_position_m,
-        launch_heading_rad: 0.0,
+        launch_heading_rad,
     }
 }
 
@@ -391,6 +408,9 @@ pub struct BuildSpec<'a> {
     /// schedule cruising at target plus the cruise offset.
     pub constant_speed_mps: Option<f64>,
     pub exit: ExitState,
+    /// Launch heading (rad) the law's heading hold targets;
+    /// the scenario input, matching `RunSpec`.
+    pub launch_heading_rad: f64,
     pub observation: ObservationPlan,
     /// Known sensor mounting points, for the estimator's
     /// datum-referral compensation.
@@ -403,7 +423,7 @@ pub struct BuildSpec<'a> {
 /// observation adapter. Fresh state every call, so Monte Carlo
 /// runs each build their own.
 pub fn build_controller(spec: &BuildSpec<'_>) -> Box<dyn FlightController> {
-    let info = nominal_info(spec.target_speed_mps, spec.exit);
+    let info = nominal_info(spec.target_speed_mps, spec.exit, spec.launch_heading_rad);
     let law = build_law(spec, &info);
     let fusion_beta = spec
         .tune
@@ -572,7 +592,7 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
                 ElevatorAutopilot::new(
                     info.trim_table.clone(),
                     info.launch_heading_rad,
-                    sf_gains(current).schedule,
+                    tune_sf_gains(sf_gains(current)).schedule,
                     info.initial_pilot_position_m,
                     params,
                 )

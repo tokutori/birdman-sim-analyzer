@@ -290,6 +290,9 @@ impl Estimator {
             // `alpha_hat_rad` (see the estimator state).
             alpha_rad: Some(alpha_hat_rad),
             alpha_source: AlphaSource::EstimatedFromTrajectory,
+            // Rail-encoder channel passed through exactly;
+            // no estimation applies to own-body position.
+            pilot_position_m: meas.pilot_position_m,
         }
     }
 }
@@ -325,6 +328,10 @@ impl<L: ControlLaw> FlightController for DirectController<L> {
 
     fn alpha_guard_threshold_rad(&self) -> f64 {
         self.law.alpha_guard_threshold_rad()
+    }
+
+    fn guard_floor_binding(&self) -> bool {
+        self.law.guard_floor_binding()
     }
 
     fn step(&mut self, observation: &Observation, dt_s: f64) -> Option<ActuatorCommand> {
@@ -391,6 +398,10 @@ impl<L: ControlLaw> FlightController for EstimatingController<L> {
         self.law.alpha_guard_threshold_rad()
     }
 
+    fn guard_floor_binding(&self) -> bool {
+        self.law.guard_floor_binding()
+    }
+
     fn step(&mut self, observation: &Observation, dt_s: f64) -> Option<ActuatorCommand> {
         // Estimation runs every tick; the law updates at its
         // sampled period. Ideal observation (the delay-only
@@ -447,6 +458,7 @@ mod tests {
             specific_force_down_mps2: -9.81,
             heading_rad: 0.0,
             yaw_rate_rad_s: 0.0,
+            pilot_position_m: None,
         }
     }
 

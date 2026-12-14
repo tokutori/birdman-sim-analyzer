@@ -60,6 +60,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             args.set,
             args.seed_set,
             &args.axes,
+            &args.controllers,
             &args.out_dir,
         ),
     }

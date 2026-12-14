@@ -231,14 +231,15 @@ pub(crate) fn print_custom_exit_summary(
     );
     let alpha_eval = run.alpha_evaluation;
     println!(
-        "alpha evaluation ({} samples): e_alpha mean {:+.3} deg, rms {:.3} deg, max |e| {:.3} deg; guard intervention {:.2} s, missed {:.2} s, false {:.2} s",
+        "alpha evaluation ({} samples): e_alpha mean {:+.3} deg, rms {:.3} deg, max |e| {:.3} deg; guard intervention (floor binding) {:.2} s; exceedance both {:.2} s, missed {:.2} s, false {:.2} s",
         alpha_eval.samples,
         alpha_eval.mean_e_alpha_deg,
         alpha_eval.rms_e_alpha_deg,
         alpha_eval.max_abs_e_alpha_deg,
         alpha_eval.guard_intervention_s,
-        alpha_eval.guard_missed_s,
-        alpha_eval.guard_false_s
+        alpha_eval.exceedance_both_s,
+        alpha_eval.exceedance_missed_s,
+        alpha_eval.exceedance_false_s
     );
     println!("wrote {}", csv_path.display());
     Ok(())

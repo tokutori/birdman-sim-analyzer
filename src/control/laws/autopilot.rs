@@ -241,6 +241,108 @@ pub struct AutopilotParams {
     /// slow to hold attitude. Relaxation is smooth in the
     /// estimate, so nominal flights keep the quiet slew.
     pub dob_slew_max_rad_s: f64,
+    /// Excursion-relaxed slew ceiling (rad/s); 0 disables
+    /// (default). In Dryden turbulence the quiet slew is the
+    /// binding constraint exactly during large pitch
+    /// excursions (launch gust, flare gust): a fixed
+    /// 0.30 rad/s slew raised the light-turbulence pass rate
+    /// 13/20 to 15/20 but tripled elevator travel. Relaxing
+    /// the slew only while |pitch rate| or |attitude error|
+    /// is large keeps the quiet command in ordinary flight
+    /// and spends authority only on excursions.
+    pub slew_relax_max_rad_s: f64,
+    /// Cap on the alpha-guard elevator floor (rad incidence);
+    /// 0 disables (default, established floor up to the
+    /// elevator limit). At the launch the alpha proxy reads
+    /// high while the sink builds (theta - gamma_air with a
+    /// lagging vertical-wind estimate), and the guard floor
+    /// (gain 6 per rad of excess) slams the nose down; the
+    /// dive steepens the sink, the proxy stays above the
+    /// threshold, and the guard keeps pushing — a positive
+    /// feedback that flies the aircraft into the water at
+    /// about 30 m in light Dryden turbulence. Capping the
+    /// floor bounds the unload deflection the guard may
+    /// demand on a proxy reading alone.
+    pub guard_floor_cap_rad: f64,
+    /// Pitch floor (rad) below which the alpha guard fades
+    /// out; -1 disables (default). The guard exists to
+    /// unload a stalled wing; once the nose is already well
+    /// below the horizon the wing is unloading by attitude,
+    /// and further guard deflection only steepens the dive
+    /// that keeps the alpha proxy high. The fade band is
+    /// 0.05 rad above the floor.
+    pub guard_pitch_floor_rad: f64,
+    /// Launch-phase pitch gain (rad incidence per rad error);
+    /// 0 disables (default). The Dryden launch crash needs a
+    /// stiff attitude loop only in the first seconds, while a
+    /// permanently stiff gain (turb4, 1.3) destabilizes the
+    /// aft-CG and IMU-fault (analytic-redundancy lag) axes.
+    /// Scheduling the stiff gain over the launch window only
+    /// aims to keep the launch recovery without paying the
+    /// cruise/flare stability cost.
+    pub launch_pitch_gain: f64,
+    /// Launch-gain fade duration (s): full launch gain for
+    /// the first 40%, smoothstep fade to the cruise gain by
+    /// this time.
+    pub launch_fade_s: f64,
+    /// Extra pitch gain applied only on the nose-down side
+    /// (attitude error below -0.02 rad, smoothstep to full at
+    /// -0.08 rad); 0 disables (default). The launch crash is
+    /// a nose-down excursion; aft-CG / IMU-lag oscillation is
+    /// symmetric, so one-sided stiffening spends authority
+    /// only where the crash lives.
+    pub nosedown_pitch_gain_extra: f64,
+    /// Launch-phase guard pitch floor (rad); -1 disables
+    /// (default). Fades to `guard_pitch_floor_rad` with the
+    /// launch weight, so the guard can release earlier at
+    /// launch (turb4 used -0.03 permanently) without giving
+    /// up stall protection later in the flight.
+    pub guard_pitch_floor_launch_rad: f64,
+    /// 1 gates the nose-down extra gain by the launch
+    /// weight (launch window only); 0 (default) applies it
+    /// for the whole flight. Permanent one-sided stiffening
+    /// (turb6) matched turb4 on Dryden and kept aft-CG, but
+    /// collapsed the IMU-fault axis: the analytic-redundancy
+    /// attitude lag makes even one-sided gain destabilizing
+    /// once the IMU is gone, whenever that happens.
+    pub nosedown_launch_only: f64,
+    /// Launch-phase pitch-rate gain (rad incidence per
+    /// rad/s); 0 disables (default). The cruise rate gain is
+    /// weakened in the turbulence variants so the loop does
+    /// not chase gust pitch rate, but at the launch the
+    /// nose-down rate build is the crash precursor, so the
+    /// launch window can carry a stiffer rate gain that
+    /// fades to the cruise value.
+    pub launch_pitch_rate_gain: f64,
+    /// MacCready speed-to-fly gain (m/s of commanded cruise
+    /// speed per m/s of sustained excess energy-height decay);
+    /// 0 disables (default). The survival division's
+    /// composite/shear level-1 failures are sustained-downdraft
+    /// realizations (seed 1009: mean vertical gust +0.24 m/s,
+    /// about the nominal sink, for the whole flight; every
+    /// controller lands near 125 m), where the distance-optimal
+    /// speed is faster than the calm-air cruise: ground glide
+    /// Vg/(sink(V)+w) peaks well above the min-sink speed once
+    /// w is a few tenths. The excess decay is the slow-filtered
+    /// energy-height rate beyond the commanded decay, so
+    /// constant pitot/altitude biases do not corrupt it.
+    pub maccready_gain: f64,
+    /// Excess-decay estimate time constant (s); the 2.5 s
+    /// default targets sustained downdraft, but a discrete
+    /// cell is crossed in a few seconds, so a faster estimate
+    /// may react inside the cell.
+    pub maccready_tau_s: f64,
+    /// Cap on the commanded-speed increase (m/s).
+    pub maccready_cap_mps: f64,
+    /// Altitude band (m) over which the term fades in above
+    /// flare_start + 2 m; narrower keeps it active lower.
+    pub maccready_fade_m: f64,
+    /// Capture the launch heading from the first estimated
+    /// frame instead of trusting the constructed nominal:
+    /// 1 enables. The heading hold then keeps the actual
+    /// exit heading; without it an exit-heading offset is
+    /// fought by the rudder for the whole flight.
+    pub capture_launch_heading: f64,
 }
 
 impl Default for AutopilotParams {
@@ -281,6 +383,20 @@ impl Default for AutopilotParams {
             dob_limit_rad: 0.0,
             dob_rate_rad_per_mps_s: 0.012,
             dob_slew_max_rad_s: 0.35,
+            slew_relax_max_rad_s: 0.0,
+            guard_floor_cap_rad: 0.0,
+            guard_pitch_floor_rad: -1.0,
+            launch_pitch_gain: 0.0,
+            launch_fade_s: 8.0,
+            nosedown_pitch_gain_extra: 0.0,
+            guard_pitch_floor_launch_rad: -1.0,
+            nosedown_launch_only: 0.0,
+            launch_pitch_rate_gain: 0.0,
+            maccready_gain: 0.0,
+            maccready_tau_s: 2.5,
+            maccready_cap_mps: 1.5,
+            maccready_fade_m: 4.0,
+            capture_launch_heading: 0.0,
         }
     }
 }
@@ -324,6 +440,22 @@ impl AutopilotParams {
             "ap-dob-limit" => self.dob_limit_rad = value.clamp(0.0, 0.19),
             "ap-dob-rate" => self.dob_rate_rad_per_mps_s = value.clamp(0.0, 0.2),
             "ap-dob-slew-max" => self.dob_slew_max_rad_s = value.clamp(0.0, 1.0),
+            "ap-slew-relax-max" => self.slew_relax_max_rad_s = value.clamp(0.0, 1.0),
+            "ap-guard-floor-cap" => self.guard_floor_cap_rad = value.clamp(0.0, 0.19),
+            "ap-guard-pitch-floor" => self.guard_pitch_floor_rad = value.clamp(-1.0, 0.2),
+            "ap-ktheta-launch" => self.launch_pitch_gain = value.clamp(0.0, 3.0),
+            "ap-launch-fade-s" => self.launch_fade_s = value.clamp(0.5, 30.0),
+            "ap-ktheta-nosedown" => self.nosedown_pitch_gain_extra = value.clamp(0.0, 3.0),
+            "ap-guard-pitch-floor-launch" => {
+                self.guard_pitch_floor_launch_rad = value.clamp(-1.0, 0.2)
+            }
+            "ap-ktheta-nosedown-launch" => self.nosedown_launch_only = value.clamp(0.0, 1.0),
+            "ap-kq-launch" => self.launch_pitch_rate_gain = value.clamp(0.0, 3.0),
+            "ap-maccready-k" => self.maccready_gain = value.clamp(0.0, 4.0),
+            "ap-maccready-tau" => self.maccready_tau_s = value.clamp(0.1, 10.0),
+            "ap-maccready-cap" => self.maccready_cap_mps = value.clamp(0.0, 4.0),
+            "ap-maccready-fade" => self.maccready_fade_m = value.clamp(0.1, 20.0),
+            "ap-capture-heading" => self.capture_launch_heading = value.clamp(0.0, 1.0),
             _ => return false,
         }
         true
@@ -337,6 +469,7 @@ pub struct ElevatorAutopilot {
     limits: AirframeLimits,
     trim_table: Vec<TrimPoint>,
     launch_heading_rad: f64,
+    heading_captured: bool,
     fixed_pilot_position_m: f64,
     /// Low-passed pitch command (rad).
     pitch_command_rad: Option<f64>,
@@ -370,10 +503,20 @@ pub struct ElevatorAutopilot {
     /// Effective guard threshold at the most recent update
     /// (altitude-released), for guard evaluation.
     last_guard_threshold_rad: f64,
+    /// Whether the guard floor pushed the elevator demand
+    /// up at the most recent update (binding), for guard
+    /// evaluation. Recorded at the floor application,
+    /// before command filtering/slew attenuate it.
+    last_guard_floor_binding: bool,
     /// Previous low-passed pitch command and its filtered
     /// rate, for the exponential-decay reference feedforward.
     previous_pitch_command_rad: Option<f64>,
     pitch_command_rate_rad_s: f64,
+    /// Elapsed flight time (s), for launch-phase scheduling.
+    elapsed_s: f64,
+    /// Slow-filtered excess energy-height decay (m/s) for the
+    /// MacCready speed-to-fly term.
+    maccready_excess_mps: f64,
 }
 
 impl ElevatorAutopilot {
@@ -391,6 +534,7 @@ impl ElevatorAutopilot {
             limits: AirframeLimits::default(),
             trim_table,
             launch_heading_rad,
+            heading_captured: false,
             fixed_pilot_position_m,
             pitch_command_rad: None,
             ramped_commanded_speed_mps: None,
@@ -408,8 +552,11 @@ impl ElevatorAutopilot {
             filtered_altitude_m: None,
             flare_reference_altitude_m: None,
             last_guard_threshold_rad,
+            last_guard_floor_binding: false,
             previous_pitch_command_rad: None,
             pitch_command_rate_rad_s: 0.0,
+            elapsed_s: 0.0,
+            maccready_excess_mps: 0.0,
         }
     }
 
@@ -440,7 +587,15 @@ impl ControlLaw for ElevatorAutopilot {
         self.last_guard_threshold_rad
     }
 
+    fn guard_floor_binding(&self) -> bool {
+        self.last_guard_floor_binding
+    }
+
     fn step(&mut self, input: &EstimatedState, dt_s: f64) -> ActuatorCommand {
+        if self.params.capture_launch_heading > 0.0 && !self.heading_captured {
+            self.launch_heading_rad = input.heading_rad;
+            self.heading_captured = true;
+        }
         // Monotone flare reference (optional): low-pass the
         // altitude (0.3 s, so rangefinder negative spikes do not
         // latch the reference) and, once in the flare band, hold
@@ -461,7 +616,24 @@ impl ControlLaw for ElevatorAutopilot {
         } else {
             lead_altitude_m
         };
-        let scheduled_speed = self.commanded_speed_mps(schedule_altitude_m, input.headwind_mps);
+        let mut scheduled_speed = self.commanded_speed_mps(schedule_altitude_m, input.headwind_mps);
+        // MacCready speed-to-fly: sustained excess energy decay
+        // (downdraft) raises the cruise command; the flare
+        // schedule is untouched.
+        if self.params.maccready_gain > 0.0
+            && schedule_altitude_m >= self.params.flare_start_altitude_m
+        {
+            // Altitude fade: speeding up low, with the flare
+            // already owed, dives the remaining height away
+            // (gain 2 at seed 1009: 134 m to 62 m); the term
+            // only earns above the flare neighbourhood.
+            let weight = ((schedule_altitude_m - (self.params.flare_start_altitude_m + 2.0))
+                / self.params.maccready_fade_m)
+                .clamp(0.0, 1.0);
+            scheduled_speed += weight
+                * (self.params.maccready_gain * self.maccready_excess_mps.clamp(0.0, 2.0))
+                    .min(self.params.maccready_cap_mps);
+        }
         // Commanded-speed low-pass, continued through the flare
         // band: the launch ramp (0.3 s, as sf-v5) removes the
         // step speed error at t = 0, and keeping the filter in
@@ -522,6 +694,15 @@ impl ControlLaw for ElevatorAutopilot {
             self.energy_rate_mps = -self.params.energy_sink_command_mps;
         }
         self.previous_energy_height_m = Some(energy_height_m);
+        // Slow excess-decay estimate for speed-to-fly (2.5 s:
+        // sustained downdraft, not a single gust or the launch
+        // transient). Frozen outside the cruise band so the
+        // flare's own energy decay does not feed it.
+        if input.altitude_m > self.params.flare_start_altitude_m + 1.0 && self.elapsed_s > 2.0 {
+            let excess = -self.energy_rate_mps - self.params.energy_sink_command_mps;
+            let alpha = dt_s / (self.params.maccready_tau_s + dt_s);
+            self.maccready_excess_mps += alpha * (excess - self.maccready_excess_mps);
+        }
         let mut pitch_command_raw = trim_pitch_rad
             - self.params.speed_pitch_gain_rad_per_mps * speed_error
             + self.params.speed_derivative_pitch_gain_rad_per_mps2 * self.airspeed_rate_mps2
@@ -616,8 +797,17 @@ impl ControlLaw for ElevatorAutopilot {
 
         // Inner loop: attitude/rate damper plus trim feedforward
         // and the absorbed trim offset.
-        let feedforward_raw = self.params.trim_feedforward_rad_per_m
-            * (trim_pilot_position_m - self.fixed_pilot_position_m);
+        // Trim feedforward compensates against the pilot
+        // position the observation actually reports, so a
+        // measured CG offset from the built-in fixed
+        // position is absorbed here instead of presenting
+        // as a permanent trim error. Without a pilot-
+        // position observation the fixed position stands.
+        let pilot_position_m = input
+            .pilot_position_m
+            .unwrap_or(self.fixed_pilot_position_m);
+        let feedforward_raw =
+            self.params.trim_feedforward_rad_per_m * (trim_pilot_position_m - pilot_position_m);
         let feedforward_state = self.feedforward_rad.get_or_insert(feedforward_raw);
         let ff_alpha = dt_s / (self.params.feedforward_tau_s + dt_s);
         *feedforward_state += ff_alpha * (feedforward_raw - *feedforward_state);
@@ -642,8 +832,27 @@ impl ControlLaw for ElevatorAutopilot {
                 self.params.exp_command_ff * self.pitch_command_rate_rad_s - lambda * error_rad;
             self.params.pitch_rate_gain * (input.pitch_rate_rad_s - desired_rate_rad_s)
         } else {
-            self.params.pitch_gain * (input.pitch_rad - pitch_command)
-                + self.params.pitch_rate_gain * input.pitch_rate_rad_s
+            let error_rad = input.pitch_rad - pitch_command;
+            let mut gain = self.params.pitch_gain;
+            if self.params.launch_pitch_gain > 0.0 {
+                let weight = launch_weight(self.elapsed_s, self.params.launch_fade_s);
+                gain += weight * (self.params.launch_pitch_gain - gain);
+            }
+            if self.params.nosedown_pitch_gain_extra > 0.0 && error_rad < -0.02 {
+                let f = ((-error_rad - 0.02) / 0.06).clamp(0.0, 1.0);
+                let gate = if self.params.nosedown_launch_only > 0.5 {
+                    launch_weight(self.elapsed_s, self.params.launch_fade_s)
+                } else {
+                    1.0
+                };
+                gain += gate * f * f * (3.0 - 2.0 * f) * self.params.nosedown_pitch_gain_extra;
+            }
+            let mut rate_gain = self.params.pitch_rate_gain;
+            if self.params.launch_pitch_rate_gain > 0.0 {
+                let weight = launch_weight(self.elapsed_s, self.params.launch_fade_s);
+                rate_gain += weight * (self.params.launch_pitch_rate_gain - rate_gain);
+            }
+            gain * error_rad + rate_gain * input.pitch_rate_rad_s
         };
         let mut elevator_rad = feedforward_rad + self.trim_integral_rad + inner_rad;
         // Stall protection floor on the alpha proxy.
@@ -668,10 +877,29 @@ impl ControlLaw for ElevatorAutopilot {
             guard_threshold
         };
         self.last_guard_threshold_rad = guard_threshold;
-        elevator_rad = elevator_rad.max(alpha_guard_floor_rad(
-            alpha_proxy_rad(input),
-            guard_threshold,
-        ));
+        let mut guard_floor_rad = alpha_guard_floor_rad(alpha_proxy_rad(input), guard_threshold);
+        if self.params.guard_floor_cap_rad > 0.0 {
+            guard_floor_rad = guard_floor_rad.min(self.params.guard_floor_cap_rad);
+        }
+        let guard_pitch_floor_rad = if self.params.guard_pitch_floor_launch_rad > -0.99 {
+            let weight = launch_weight(self.elapsed_s, self.params.launch_fade_s);
+            self.params.guard_pitch_floor_rad
+                + weight
+                    * (self.params.guard_pitch_floor_launch_rad - self.params.guard_pitch_floor_rad)
+        } else {
+            self.params.guard_pitch_floor_rad
+        };
+        if guard_pitch_floor_rad > -0.99 {
+            // Fade the guard out as the nose drops through
+            // the pitch floor: attitude already unloads the
+            // wing there, and the guard would only steepen
+            // the dive that holds the alpha proxy high.
+            let weight = ((input.pitch_rad - guard_pitch_floor_rad) / 0.05).clamp(0.0, 1.0);
+            let weight = weight * weight * (3.0 - 2.0 * weight);
+            guard_floor_rad = -ELEVATOR_LIMIT_RAD + weight * (guard_floor_rad + ELEVATOR_LIMIT_RAD);
+        }
+        self.last_guard_floor_binding = guard_floor_rad > elevator_rad;
+        elevator_rad = elevator_rad.max(guard_floor_rad);
         self.elevator_saturated_high = elevator_rad >= ELEVATOR_LIMIT_RAD;
         self.elevator_saturated_low = elevator_rad <= -ELEVATOR_LIMIT_RAD;
         elevator_rad = elevator_rad.clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD);
@@ -686,7 +914,7 @@ impl ControlLaw for ElevatorAutopilot {
         // estimate grows past the established trim clamp —
         // large estimate, wrong nominal model, attitude
         // authority before quietness.
-        let slew_rad_s = if self.params.dob_limit_rad > 0.0 {
+        let mut slew_rad_s = if self.params.dob_limit_rad > 0.0 {
             let excess = ((self.trim_integral_rad.abs() - self.params.trim_integral_limit_rad)
                 / 0.06)
                 .clamp(0.0, 1.0);
@@ -697,11 +925,23 @@ impl ControlLaw for ElevatorAutopilot {
         } else {
             self.params.command_slew_rad_s
         };
+        if self.params.slew_relax_max_rad_s > slew_rad_s {
+            // Excursion measure: pitch rate past 0.10 rad/s
+            // (about 5.7 deg/s, beyond ordinary cruise
+            // oscillation) or attitude error past 0.08 rad,
+            // saturating at twice either threshold.
+            let excursion = (input.pitch_rate_rad_s.abs() / 0.10)
+                .max((input.pitch_rad - pitch_command).abs() / 0.08);
+            let excess = (excursion - 1.0).clamp(0.0, 1.0);
+            let weight = excess * excess * (3.0 - 2.0 * excess);
+            slew_rad_s += weight * (self.params.slew_relax_max_rad_s - slew_rad_s);
+        }
         let max_step = slew_rad_s * dt_s;
         elevator_rad = self.previous_elevator_rad
             + (elevator_rad - self.previous_elevator_rad).clamp(-max_step, max_step);
         self.previous_elevator_rad = elevator_rad;
 
+        self.elapsed_s += dt_s;
         // No demand on the CG channel: this law does not move
         // the pilot, and the runner holds the fixed position.
         ActuatorCommand {
@@ -712,9 +952,111 @@ impl ControlLaw for ElevatorAutopilot {
     }
 }
 
+/// Launch scheduling weight: 1 for the first 40% of the
+/// fade duration, smoothstep to 0 at the end.
+fn launch_weight(elapsed_s: f64, fade_s: f64) -> f64 {
+    let f = ((elapsed_s - 0.4 * fade_s) / (0.6 * fade_s)).clamp(0.0, 1.0);
+    1.0 - f * f * (3.0 - 2.0 * f)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::AutopilotParams;
+    use super::{AutopilotParams, ElevatorAutopilot};
+    use crate::control::laws::state_feedback::Gains;
+    use crate::control::{AlphaSource, ControlLaw, EstimatedState, TrimPoint};
+
+    fn autopilot() -> ElevatorAutopilot {
+        let trim_table = vec![
+            TrimPoint {
+                speed_mps: 7.0,
+                pilot_position_m: -0.1,
+                pitch_rad: 0.05,
+                alpha_rad: 0.10,
+            },
+            TrimPoint {
+                speed_mps: 11.0,
+                pilot_position_m: 0.1,
+                pitch_rad: -0.02,
+                alpha_rad: 0.0,
+            },
+        ];
+        ElevatorAutopilot::new(
+            trim_table,
+            0.0,
+            Gains::default().schedule,
+            0.0,
+            AutopilotParams::default(),
+        )
+    }
+
+    fn state(alpha_rad: f64, pitch_rad: f64, pilot_position_m: Option<f64>) -> EstimatedState {
+        EstimatedState {
+            airspeed_mps: 9.25,
+            altitude_m: 8.0,
+            pitch_rad,
+            heading_rad: 0.0,
+            pitch_rate_rad_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+            alpha_rad: Some(alpha_rad),
+            alpha_source: AlphaSource::EstimatedFromTrajectory,
+            sink_mps: 0.25,
+            headwind_mps: 0.0,
+            pilot_position_m,
+        }
+    }
+
+    /// Trim feedforward compensates against the observed
+    /// pilot position: a pilot 0.1 m forward of the fixed
+    /// position reduces the feedforward by kff * 0.1 rad,
+    /// while no observation keeps the fixed-position form.
+    #[test]
+    fn trim_feedforward_observes_pilot_position() {
+        // dt 1 s: the command slew cannot mask the step.
+        let mut fixed = autopilot();
+        let baseline = fixed
+            .step(&state(0.05, 0.0, None), 1.0)
+            .elevator_rad
+            .unwrap();
+        let mut observed = autopilot();
+        let compensated = observed
+            .step(&state(0.05, 0.0, Some(0.1)), 1.0)
+            .elevator_rad
+            .unwrap();
+        let expected = -AutopilotParams::default().trim_feedforward_rad_per_m * 0.1;
+        assert!(
+            (compensated - baseline - expected).abs() < 1e-12,
+            "baseline {baseline}, compensated {compensated}"
+        );
+        // Observed at the fixed position: identical command.
+        let mut at_fixed = autopilot();
+        let same = at_fixed
+            .step(&state(0.05, 0.0, Some(0.0)), 1.0)
+            .elevator_rad
+            .unwrap();
+        assert_eq!(same, baseline);
+    }
+
+    /// Guard-floor binding is reported only when the floor
+    /// actually pushes the demand up: alpha beyond the
+    /// threshold with the law already commanding above the
+    /// floor is exceedance, not intervention.
+    #[test]
+    fn guard_floor_binding_requires_the_floor_to_push() {
+        // Alpha beyond threshold, pitch at command: the
+        // floor is the binding term.
+        let mut law = autopilot();
+        law.step(&state(0.16, 0.0, None), 0.02);
+        assert!(law.guard_floor_binding());
+        // Alpha beyond threshold but a large nose-up pitch
+        // error already commands far above the floor.
+        let mut law = autopilot();
+        law.step(&state(0.16, 0.5, None), 0.02);
+        assert!(!law.guard_floor_binding());
+        // Alpha inside the threshold: never binding.
+        let mut law = autopilot();
+        law.step(&state(0.05, 0.0, None), 0.02);
+        assert!(!law.guard_floor_binding());
+    }
 
     #[test]
     fn exp_and_flare_coordination_tune_keys_apply() {
@@ -730,6 +1072,14 @@ mod tests {
             ("ap-guard-vcoord", 0.02),
             ("ap-exp-lambda-flare", 1.2),
             ("ap-exp-lambda-slow", 0.3),
+            ("ap-guard-floor-cap", 0.05),
+            ("ap-guard-pitch-floor", -0.14),
+            ("ap-ktheta-launch", 1.3),
+            ("ap-launch-fade-s", 8.0),
+            ("ap-ktheta-nosedown", 0.6),
+            ("ap-guard-pitch-floor-launch", -0.03),
+            ("ap-ktheta-nosedown-launch", 1.0),
+            ("ap-kq-launch", 0.75),
         ] {
             assert!(params.apply_tune(key, value), "{key}");
         }

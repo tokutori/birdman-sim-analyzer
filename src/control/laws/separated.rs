@@ -74,6 +74,10 @@ pub struct CombinedSeparatedController {
     slow_pitch_rate_rad_s: f64,
     issued_rad: f64,
     lp_rad: Option<f64>,
+    /// Whether the guard floor pushed the elevator demand
+    /// up at the most recent update (binding), for guard
+    /// evaluation.
+    last_guard_floor_binding: bool,
 }
 
 impl CombinedSeparatedController {
@@ -84,11 +88,16 @@ impl CombinedSeparatedController {
             slow_pitch_rate_rad_s: 0.0,
             issued_rad: 0.0,
             lp_rad: None,
+            last_guard_floor_binding: false,
         }
     }
 }
 
 impl ControlLaw for CombinedSeparatedController {
+    fn guard_floor_binding(&self) -> bool {
+        self.last_guard_floor_binding
+    }
+
     fn step(&mut self, input: &EstimatedState, dt_s: f64) -> ActuatorCommand {
         let cg_command = self.cg_law.step(input, dt_s);
         // High-pass pitch rate: fast content only.
@@ -98,10 +107,9 @@ impl ControlLaw for CombinedSeparatedController {
         let mut elevator_rad = self.params.damper_gain_rad_per_rad_s * fast_pitch_rate;
         // Stall guard floor (alpha proxy), the elevator's only
         // other duty.
-        elevator_rad = elevator_rad.max(alpha_guard_floor_rad(
-            alpha_proxy_rad(input),
-            ALPHA_GUARD_RAD,
-        ));
+        let guard_floor_rad = alpha_guard_floor_rad(alpha_proxy_rad(input), ALPHA_GUARD_RAD);
+        self.last_guard_floor_binding = guard_floor_rad > elevator_rad;
+        elevator_rad = elevator_rad.max(guard_floor_rad);
         let mut elevator_rad = elevator_rad.clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD);
         if self.params.cmd_tau_s > 0.0 {
             let state = self.lp_rad.get_or_insert(elevator_rad);

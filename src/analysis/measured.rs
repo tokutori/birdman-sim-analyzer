@@ -4,6 +4,13 @@
 //! module reads the log from a local cache directory OUTSIDE the analyzer
 //! repository (see `scripts/fetch-torica-data.sh`); nothing from the log is
 //! copied into the analyzer tree.
+//!
+//! Pitch channels are deliberately not loaded: `bno_pitch` is
+//! sign-inverted relative to `data_air_bno_pitch` (correlation
+//! -0.984, verified 2026-12-14), so neither may be read as
+//! nose-up positive until the sensor frames are settled. The
+//! log-derived headwind estimate (~1.06 m/s) is likewise withheld
+//! as evidence for the same reason.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};

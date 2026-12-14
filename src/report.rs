@@ -313,6 +313,11 @@ pub(crate) fn log_section(
         &mut section,
     );
     line(
+        "Steady energy-height decay 10-30 s",
+        &|r| opt(r.metrics.steady_energy_decay_mps, "m/s"),
+        &mut section,
+    );
+    line(
         "Float duration < 1.5 m",
         &|r| fmt(r.metrics.float_duration_s, "s"),
         &mut section,
@@ -320,6 +325,11 @@ pub(crate) fn log_section(
     line(
         "Float sink",
         &|r| opt(r.metrics.float_sink_mps, "m/s"),
+        &mut section,
+    );
+    line(
+        "Float energy-height decay",
+        &|r| opt(r.metrics.float_energy_decay_mps, "m/s"),
         &mut section,
     );
     section.push_str(&crate::interpretation::dip_difference_note(
@@ -435,6 +445,14 @@ pub(crate) fn metrics_table(rows: &[(&str, FlightMetrics)]) -> String {
         &mut table,
     );
     line(
+        "Steady energy-height decay 10-30 s",
+        &|m| {
+            m.steady_energy_decay_mps
+                .map_or("n/a".into(), |v| fmt(v, "m/s"))
+        },
+        &mut table,
+    );
+    line(
         "Float duration < 1.5 m",
         &|m| fmt(m.float_duration_s, "s"),
         &mut table,
@@ -442,6 +460,14 @@ pub(crate) fn metrics_table(rows: &[(&str, FlightMetrics)]) -> String {
     line(
         "Float sink",
         &|m| m.float_sink_mps.map_or("n/a".into(), |v| fmt(v, "m/s")),
+        &mut table,
+    );
+    line(
+        "Float energy-height decay",
+        &|m| {
+            m.float_energy_decay_mps
+                .map_or("n/a".into(), |v| fmt(v, "m/s"))
+        },
         &mut table,
     );
     table
@@ -586,6 +612,11 @@ pub(crate) fn transient_section(rows: &[TransientRow]) -> String {
     line(
         "Steady sink 10-30 s",
         &|r| opt(r.metrics.steady_sink_mps, "m/s"),
+        &mut section,
+    );
+    line(
+        "Steady energy-height decay 10-30 s",
+        &|r| opt(r.metrics.steady_energy_decay_mps, "m/s"),
         &mut section,
     );
 

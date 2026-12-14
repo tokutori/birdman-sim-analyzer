@@ -142,6 +142,9 @@ pub(crate) struct SurvivalArgs {
     /// fault axes (improvement-loop iteration on the axes a
     /// change targets). Empty = all axes.
     pub(crate) axes: Vec<String>,
+    /// `--survival-controllers a,b`: restrict the matrix to
+    /// these entrant names (exact). Empty = all entrants.
+    pub(crate) controllers: Vec<String>,
 }
 
 /// Arguments of the default comparison mode.
@@ -174,6 +177,9 @@ pub(crate) struct CustomExitArgs {
     pub(crate) exit_pitch_deg: Option<f64>,
     pub(crate) target_speed: Option<f64>,
     pub(crate) headwind_mps: f64,
+    /// Launch heading (deg, NED yaw; 0 = north, the
+    /// established scenario).
+    pub(crate) launch_heading_deg: f64,
     pub(crate) controller_kind: ControllerKind,
     pub(crate) mask: Option<ActuatorMask>,
     pub(crate) hands_off: bool,
@@ -209,6 +215,7 @@ pub(crate) const STRESS_KEYS: &[&str] = &[
     "pitot-scale",
     "altitude-dropout-prob",
     "airspeed-lag-tau-s",
+    "dryden-w20-kt",
     "sigma-scale",
     "exit-speed-sigma",
     "exit-pitch-sigma-deg",
@@ -277,6 +284,7 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
     let mut target_speed: Option<f64> = None;
     let mut also_target_speed: Option<f64> = None;
     let mut headwind: f64 = 0.0;
+    let mut launch_heading_deg: f64 = 0.0;
     let mut custom_exit = false;
     let mut controller_kind = ControllerKind::default();
     let mut controller_explicit = false;
@@ -297,9 +305,10 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
     let mut mc_exit_pitch_sigma_deg = 0.0_f64;
     let mut stress_used = false;
     let mut survival250 = false;
-    let mut survival_runs: usize = 10;
+    let mut survival_runs: usize = 8;
     let mut survival_set = SurvivalSet::Baseline;
     let mut survival_axes: Vec<String> = Vec::new();
+    let mut survival_controllers: Vec<String> = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -338,6 +347,9 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
             }
             "--headwind" => {
                 headwind = parse_finite(iter.next(), "--headwind")?;
+            }
+            "--launch-heading-deg" => {
+                launch_heading_deg = parse_finite(iter.next(), "--launch-heading-deg")?;
             }
             "--custom-exit" => custom_exit = true,
             "--controller" => {
@@ -520,6 +532,19 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
                         }
                         conditions.observation.airspeed_lag_tau_s = parsed;
                     }
+                    "dryden-w20-kt" => {
+                        // MIL-F-8785C Dryden turbulence at the
+                        // given W20 (light 15 kt, moderate
+                        // 30 kt), replacing the OU gust process
+                        // exactly as the survival division's
+                        // dryden-turbulence axis does, so laws
+                        // can be swept under turbulence with
+                        // --tune outside the division matrix.
+                        if parsed < 0.0 {
+                            return Err("--stress dryden-w20-kt must be non-negative".into());
+                        }
+                        conditions.environment.dryden_w20_mps = parsed * 0.514_444;
+                    }
                     _ => unreachable!("stress key checked above"),
                 }
             }
@@ -544,6 +569,12 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
             "--survival-axes" => {
                 let value = iter.next().ok_or("--survival-axes needs a comma list")?;
                 survival_axes = value.split(',').map(str::to_string).collect();
+            }
+            "--survival-controllers" => {
+                let value = iter
+                    .next()
+                    .ok_or("--survival-controllers needs a comma list")?;
+                survival_controllers = value.split(',').map(str::to_string).collect();
             }
             "--monte-carlo-lhs" => monte_carlo_lhs = true,
             "--mc-save-runs" => {
@@ -685,6 +716,9 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
     if headwind != 0.0 && !custom_exit {
         return Err("--headwind requires --custom-exit".into());
     }
+    if launch_heading_deg != 0.0 && !custom_exit {
+        return Err("--launch-heading-deg requires --custom-exit".into());
+    }
     if !tune.is_empty() && !custom_exit {
         return Err("--tune requires --custom-exit".into());
     }
@@ -783,6 +817,7 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
             set: survival_set,
             seed_set: seed_set.unwrap_or_default(),
             axes: survival_axes,
+            controllers: survival_controllers,
         }));
     }
     if custom_exit {
@@ -793,6 +828,7 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
             exit_pitch_deg,
             target_speed,
             headwind_mps: headwind,
+            launch_heading_deg,
             controller_kind,
             mask: division,
             hands_off,
