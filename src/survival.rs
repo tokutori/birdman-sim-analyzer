@@ -2644,6 +2644,32 @@ fn axes() -> Vec<Axis> {
                 },
             ],
         },
+        Axis {
+            // Reversed elevator wiring under added sensor
+            // noise on every channel (stage 24). The
+            // reversal detector reads the command/response
+            // correlation from the same noisy channels, so
+            // the pair prices detector robustness, not the
+            // two single faults in sequence: noise can mask
+            // the reversed response (late or missed
+            // detection) or trip the gates on a healthy
+            // surface. The noise ladder matches
+            // sensor-noise. Detection behaviour need not be
+            // monotone in the noise scale, so the axis is
+            // discrete (every level flown).
+            name: "composite-reversed-noise",
+            levels: [3.0_f64, 10.0, 30.0, 100.0, 300.0]
+                .iter()
+                .map(|&scale| {
+                    let mut fault = all_sensor_fault(SensorFaultKind::AddedNoise, scale);
+                    fault.actuator = Some(ActuatorFault::reversed());
+                    Level {
+                        label: format!("reversed+noise-x{scale}"),
+                        fault,
+                    }
+                })
+                .collect(),
+        },
     ]
 }
 
@@ -3316,6 +3342,7 @@ fn is_discrete_axis(name: &str) -> bool {
             | "imu-attitude-bias-neg"
             | "elevator-stuck"
             | "composite-sensor"
+            | "composite-reversed-noise"
             | "init-altitude-high"
     )
 }
@@ -3609,6 +3636,25 @@ mod tests {
         assert_eq!(names.len(), axes.len());
         for axis in &axes {
             assert!(!axis.levels.is_empty(), "{}", axis.name);
+        }
+        // Stage 24: reversed wiring plus added noise on
+        // every channel, on the sensor-noise ladder.
+        let axis = axes
+            .iter()
+            .find(|axis| axis.name == "composite-reversed-noise")
+            .expect("composite-reversed-noise axis");
+        assert!(is_discrete_axis(axis.name));
+        assert_eq!(axis.levels.len(), 5);
+        for (level, scale) in axis.levels.iter().zip([3.0, 10.0, 30.0, 100.0, 300.0]) {
+            assert_eq!(level.fault.actuator, Some(ActuatorFault::reversed()));
+            let noise: Vec<&SensorFault> = level.fault.sensor.iter().flatten().collect();
+            assert_eq!(noise.len(), 3);
+            assert!(
+                noise
+                    .iter()
+                    .all(|fault| fault.kind == SensorFaultKind::AddedNoise
+                        && fault.magnitude == scale)
+            );
         }
     }
 
