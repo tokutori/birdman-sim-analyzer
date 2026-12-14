@@ -322,6 +322,10 @@ impl<L> DirectController<L> {
 }
 
 impl<L: ControlLaw> FlightController for DirectController<L> {
+    fn preset_elevator_rad(&mut self, elevator_rad: f64) {
+        self.law.preset_elevator_rad(elevator_rad);
+    }
+
     fn alpha_estimate_rad(&self) -> Option<f64> {
         self.last_alpha_rad
     }
@@ -390,6 +394,10 @@ impl<L> EstimatingController<L> {
 }
 
 impl<L: ControlLaw> FlightController for EstimatingController<L> {
+    fn preset_elevator_rad(&mut self, elevator_rad: f64) {
+        self.law.preset_elevator_rad(elevator_rad);
+    }
+
     fn alpha_estimate_rad(&self) -> Option<f64> {
         self.last_alpha_rad
     }

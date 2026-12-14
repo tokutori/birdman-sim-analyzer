@@ -45,7 +45,7 @@ use crate::sim::fault::{
     ActuatorFault, FaultSpec, LocalWindCell, SensorChannel, SensorFault, SensorFaultKind,
     WindCellKind,
 };
-use crate::sim::realworld::{RealWorldConfig, SeedSet, error_draws};
+use crate::sim::realworld::{AircraftVariations, RealWorldConfig, SeedSet, error_draws};
 use crate::sim::{ExitState, RunSpec, run_flight};
 
 /// The division's distance threshold (m).
@@ -129,6 +129,16 @@ enum Wrapper {
     /// composite-chaos freezes the altimeter at 15 s,
     /// before the flare band).
     GuardNoiseDrFixedPos3Delay01Slope,
+    /// turb170 wrapper with band-limited reversal
+    /// regression (stage 25: reversed wiring plus high
+    /// sensor noise destroys the tick-difference q_dot).
+    GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag005,
+    GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01,
+    GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02,
+    GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag03,
+    GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe,
+    GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02Probe,
+    GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe6,
 }
 
 /// One controller entered in the division.
@@ -191,6 +201,51 @@ fn turb124_variant(name: &'static str, extra: &[(&str, f64)]) -> Entrant {
         wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
         ..turb84_variant(name, extra)
     }
+}
+
+/// A quiet-lineage descendant (stage 26): the exp06-g0110
+/// slew008 inner loop (exponential-decay reference
+/// lambda 0.6, alpha guard 0.110 rad, command slew
+/// 0.08 rad/s) behind the same FDI wrapper as turb124,
+/// with launch-heading capture. The quiet lineage keeps
+/// its own inner loop; only outer-loop and protection
+/// traits are transplanted from the turb lineage via
+/// `extra`, so the two lineages stay distinct rivals.
+fn quiet_variant(name: &'static str, extra: &[(&str, f64)]) -> Entrant {
+    let mut tune: Vec<(String, f64)> = vec![("ap-capture-heading".to_string(), 1.0)];
+    tune.extend(extra.iter().map(|(key, value)| (key.to_string(), *value)));
+    Entrant {
+        name,
+        kind: ControllerKind::ElevatorAutopilotExp06G0110Slew008,
+        mask: ActuatorMask::ELEVATOR_ONLY,
+        tune,
+        wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+    }
+}
+
+/// Protection traits transplanted from turb84 to the quiet
+/// lineage (stage 26): excursion-relaxed slew, stronger
+/// speed-floor gain, capped/fading alpha-guard floor and
+/// launch-window nose-down stiffening. Cruise speed,
+/// MacCready, sink gain and energy gain are priced
+/// separately per candidate.
+const QUIET_PROTECTION: &[(&str, f64)] = &[
+    ("ap-slew-relax-max", 0.3),
+    ("ap-vfloor-gain", 0.12),
+    ("ap-guard-floor-cap", 0.03),
+    ("ap-guard-pitch-floor", -0.14),
+    ("ap-ktheta-nosedown", 0.45),
+    ("ap-ktheta-nosedown-launch", 1.0),
+    ("ap-launch-fade-s", 6.0),
+    ("ap-guard-pitch-floor-launch", -0.03),
+];
+
+/// Quiet lineage with the protection transplant plus
+/// candidate-specific `extra` overrides.
+fn quiet_protected_variant(name: &'static str, extra: &[(&str, f64)]) -> Entrant {
+    let mut tune: Vec<(&str, f64)> = QUIET_PROTECTION.to_vec();
+    tune.extend_from_slice(extra);
+    quiet_variant(name, &tune)
 }
 
 /// The established laws, unmodified: the baseline matrix.
@@ -1834,6 +1889,384 @@ fn improved_entrants() -> Vec<Entrant> {
                 ("ap-capture-heading", 1.0),
             ],
         ),
+        // Flare-oscillation suppression (turb191-198; renumbered
+        // to avoid parallel stage-24/25 candidate names). The float
+        // oscillation in calm conditions is the sink-estimate
+        // noise entering the pitch command through ap-ksink
+        // 0.24; candidates cut the gain, filter the sink
+        // input, slow only the flare pitch command, or ratchet
+        // the flare reference altitude.
+        turb124_variant(
+            "elevator-autopilot-slew015+turb191+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-ksink", 0.12),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb192+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-ksink", 0.10),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb193+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-sink-tau", 0.5),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb194+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-theta-tau-flare", 0.6),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb195+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-ksink", 0.12),
+                ("ap-sink-tau", 0.5),
+                ("ap-theta-tau-flare", 0.6),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb196+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-ksink", 0.16),
+                ("ap-sink-tau", 0.5),
+                ("ap-theta-tau-flare", 0.6),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb197+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-ksink", 0.12),
+                ("ap-flare-monotone", 1.0),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb198+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-ksink", 0.08),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb199+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-ksink", 0.12),
+                ("ap-flare-monotone", 1.0),
+                ("ap-theta-tau-flare", 0.6),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb200+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-ksink", 0.16),
+                ("ap-flare-monotone", 1.0),
+                ("ap-theta-tau-flare", 0.6),
+            ],
+        ),
+        // Stage 25 (cross-division slew transplant; integrated 2026-12-15): candidates on turb170.
+        // Each prices one quiet/distance trait borrowed
+        // from the other divisions (slew010/exp06 quiet,
+        // cruise-speed distance, flare smoothing) against
+        // the balanced variant; existing controllers are
+        // unchanged.
+        turb124_variant(
+            "elevator-autopilot-slew015+turb181+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-slew", 0.10),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb182+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-slew", 0.12),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb183+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-flare-cmd-tau", 0.15),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb184+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-cmd-tau", 0.15),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb185+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("sf-cruise-speed", 8.6),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb186+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("sf-cruise-speed", 8.4),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb187+fdi2",
+            &[
+                ("ap-energy-k", 0.04),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+                ("ap-slew", 0.12),
+                ("ap-flare-cmd-tau", 0.15),
+            ],
+        ),
+        turb124_variant(
+            "elevator-autopilot-slew015+turb188+fdi2",
+            &[
+                ("ap-energy-k", 0.06),
+                ("ap-ktheta", 0.75),
+                ("ap-capture-heading", 1.0),
+            ],
+        ),
+        // Stage 25: turb170 + band-limited reversal
+        // regression / active probe, priced on the
+        // reversed-plus-noise composite axis (stage 24)
+        // with false-trip axes held alongside.
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag005,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb210+fdi2",
+                &[
+                    ("ap-energy-k", 0.04),
+                    ("ap-ktheta", 0.75),
+                    ("ap-capture-heading", 1.0),
+                ],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb211+fdi2",
+                &[
+                    ("ap-energy-k", 0.04),
+                    ("ap-ktheta", 0.75),
+                    ("ap-capture-heading", 1.0),
+                ],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb212+fdi2",
+                &[
+                    ("ap-energy-k", 0.04),
+                    ("ap-ktheta", 0.75),
+                    ("ap-capture-heading", 1.0),
+                ],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag03,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb213+fdi2",
+                &[
+                    ("ap-energy-k", 0.04),
+                    ("ap-ktheta", 0.75),
+                    ("ap-capture-heading", 1.0),
+                ],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb214+fdi2",
+                &[
+                    ("ap-energy-k", 0.04),
+                    ("ap-ktheta", 0.75),
+                    ("ap-capture-heading", 1.0),
+                ],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02Probe,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb215+fdi2",
+                &[
+                    ("ap-energy-k", 0.04),
+                    ("ap-ktheta", 0.75),
+                    ("ap-capture-heading", 1.0),
+                ],
+            )
+        },
+        Entrant {
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe6,
+            ..turb84_variant(
+                "elevator-autopilot-slew015+turb216+fdi2",
+                &[
+                    ("ap-energy-k", 0.04),
+                    ("ap-ktheta", 0.75),
+                    ("ap-capture-heading", 1.0),
+                ],
+            )
+        },
+        // Stage 26: quiet lineage chasing turb181. The
+        // exp06 inner loop is kept; cruise speed and the
+        // turb protection traits are transplanted and
+        // priced one at a time. quiet1 is the headline
+        // candidate (cruise 8.7 + protection).
+        quiet_variant("elevator-autopilot-exp06-g0110-slew008+fdi2", &[]),
+        quiet_protected_variant(
+            "elevator-autopilot-exp06-g0110-slew008+quiet1+fdi2",
+            &[("sf-cruise-speed", 8.7)],
+        ),
+        quiet_protected_variant(
+            "elevator-autopilot-exp06-g0110-slew008+quiet2+fdi2",
+            &[("sf-cruise-speed", 8.7), ("ap-maccready-k", 2.0)],
+        ),
+        quiet_protected_variant(
+            "elevator-autopilot-exp06-g0110-slew008+quiet3+fdi2",
+            &[("sf-cruise-speed", 8.7), ("ap-energy-k", 0.04)],
+        ),
+        quiet_variant(
+            "elevator-autopilot-exp06-g0110-slew008+quiet4+fdi2",
+            &[("sf-cruise-speed", 8.7)],
+        ),
+        quiet_protected_variant(
+            "elevator-autopilot-exp06-g0110-slew008+quiet5+fdi2",
+            &[
+                ("sf-cruise-speed", 8.7),
+                ("ap-maccready-k", 2.0),
+                ("ap-ksink", 0.24),
+                ("ap-energy-k", 0.04),
+            ],
+        ),
+        quiet_protected_variant(
+            "elevator-autopilot-exp06-g0110-slew008+quiet6+fdi2",
+            &[
+                ("sf-cruise-speed", 8.6),
+                ("ap-maccready-k", 2.0),
+                ("ap-ksink", 0.24),
+                ("ap-energy-k", 0.04),
+            ],
+        ),
+        quiet_protected_variant(
+            "elevator-autopilot-exp06-g0110-slew008+quiet7+fdi2",
+            &[
+                ("sf-cruise-speed", 8.8),
+                ("ap-maccready-k", 2.0),
+                ("ap-ksink", 0.24),
+                ("ap-energy-k", 0.04),
+            ],
+        ),
+        quiet_protected_variant(
+            "elevator-autopilot-exp06-g0110-slew008+quiet8+fdi2",
+            &[
+                ("sf-cruise-speed", 8.7),
+                ("ap-maccready-k", 2.0),
+                ("ap-ksink", 0.24),
+                ("ap-energy-k", 0.04),
+                ("ap-guard-threshold", 0.105),
+            ],
+        ),
+        quiet_protected_variant(
+            "elevator-autopilot-exp06-g0110-slew008+quiet9+fdi2",
+            &[
+                ("sf-cruise-speed", 8.7),
+                ("ap-maccready-k", 2.0),
+                ("ap-ksink", 0.24),
+                ("ap-energy-k", 0.04),
+                ("ap-slew", 0.10),
+            ],
+        ),
+        // Cross-division tournament entrants (integration
+        // 2026-12-15): the distance / quiet / CG division
+        // headline forms behind the division FDI package
+        // (turb124 wrapper + launch-heading capture for the
+        // elevator laws; the established probe wrapper for
+        // the CG laws, whose damper demand is too small for
+        // passive identification). Home-division forms are
+        // unchanged; these entrants price the same laws on
+        // the fault axes.
+        Entrant {
+            name: "elevator-autopilot-cruise87-slew009+fdi2",
+            kind: ControllerKind::ElevatorAutopilotCruise87Slew009,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![("ap-capture-heading".to_string(), 1.0)],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+        },
+        Entrant {
+            name: "elevator-autopilot-slew015-guardkq-cruise87+fdi2",
+            kind: ControllerKind::ElevatorAutopilotSlew015GuardKqCruise87,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![("ap-capture-heading".to_string(), 1.0)],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+        },
+        Entrant {
+            name: "elevator-autopilot-exp06-g0110-slew008-guard02+fdi2",
+            kind: ControllerKind::ElevatorAutopilotExp06G0110Slew008Guard02,
+            mask: ActuatorMask::ELEVATOR_ONLY,
+            tune: vec![("ap-capture-heading".to_string(), 1.0)],
+            wrapper: Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15,
+        },
+        Entrant {
+            name: "cg-human-damper-chase+fdi",
+            kind: ControllerKind::CgHumanDamperChase,
+            mask: ActuatorMask::COMBINED,
+            tune: Vec::new(),
+            wrapper: Wrapper::GuardReversalProbe,
+        },
+        Entrant {
+            name: "cg-human-damper-step+fdi",
+            kind: ControllerKind::CgHumanDamperStep,
+            mask: ActuatorMask::COMBINED,
+            tune: Vec::new(),
+            wrapper: Wrapper::GuardReversalProbe,
+        },
         entrant(
             "combined-separated+fdi",
             ControllerKind::CombinedSeparated,
@@ -1883,6 +2316,49 @@ fn all_sensor_fault(kind: SensorFaultKind, magnitude: f64) -> FaultSpec {
         spec = spec.with_sensor(SensorFault::new(channel, kind, 0.0).with_magnitude(magnitude));
     }
     spec
+}
+
+/// One airframe-parameter axis (stage 26): the plant's
+/// as-built parameters deviate from the design values the
+/// controller was built from. The offset composes on top of
+/// the drawn error items (common random numbers preserved);
+/// the controller, its trim table and its estimator keep
+/// the design aircraft. Level 1 is a plausible
+/// manufacturing/design-estimation mismatch, deeper levels
+/// escalate until the pass rate collapses.
+fn airframe_axis(name: &'static str, levels: Vec<(String, AircraftVariations)>) -> Axis {
+    Axis {
+        name,
+        levels: levels
+            .into_iter()
+            .map(|(label, airframe)| Level {
+                label,
+                fault: FaultSpec {
+                    airframe,
+                    ..FaultSpec::NONE
+                },
+            })
+            .collect(),
+    }
+}
+
+fn scale_axis(
+    name: &'static str,
+    label_prefix: &'static str,
+    scales: &[f64],
+    apply: fn(&mut AircraftVariations, f64),
+) -> Axis {
+    airframe_axis(
+        name,
+        scales
+            .iter()
+            .map(|&scale| {
+                let mut offset = AircraftVariations::default();
+                apply(&mut offset, scale);
+                (format!("{label_prefix}x{scale}"), offset)
+            })
+            .collect(),
+    )
 }
 
 /// The fault axes of the division. Longitudinal only; the
@@ -2449,6 +2925,167 @@ fn axes() -> Vec<Axis> {
                 })
                 .collect(),
         },
+        // Airframe-parameter mismatch axes (stage 26): the
+        // controller is designed against the document
+        // aircraft; the as-built plant differs. Inertia
+        // scales the whole tensor (Ixx/Iyy/Izz together:
+        // one mass-distribution error), tail effectiveness
+        // is the aerodynamic Cm_delta_e the design polar
+        // assumed, mass is the structure (pilot stays the
+        // design pilot), lift/drag scale the polar columns,
+        // pitch-moment scales static stability, and tail
+        // incidence is rigging error. The drawn error model
+        // already prices small sigmas of some of these; these
+        // axes price the deterministic ladder beyond them.
+        scale_axis(
+            "inertia-low",
+            "I",
+            &[0.7, 0.5, 0.35, 0.25, 0.15],
+            |o, scale| {
+                o.roll_inertia_scale = scale;
+                o.pitch_inertia_scale = scale;
+                o.yaw_inertia_scale = scale;
+            },
+        ),
+        scale_axis(
+            "inertia-high",
+            "I",
+            &[1.5, 2.0, 3.0, 4.0, 6.0],
+            |o, scale| {
+                o.roll_inertia_scale = scale;
+                o.pitch_inertia_scale = scale;
+                o.yaw_inertia_scale = scale;
+            },
+        ),
+        scale_axis(
+            "tail-effectiveness-low",
+            "tail",
+            &[0.8, 0.65, 0.5, 0.35, 0.2],
+            |o, scale| o.tail_effectiveness_scale = scale,
+        ),
+        scale_axis(
+            "tail-effectiveness-high",
+            "tail",
+            &[1.1, 1.2, 1.3, 1.4],
+            |o, scale| o.tail_effectiveness_scale = scale,
+        ),
+        airframe_axis(
+            "mass-heavy",
+            [5.0_f64, 10.0, 15.0, 20.0, 30.0]
+                .iter()
+                .map(|&kg| {
+                    (
+                        format!("airframe+{kg}kg"),
+                        AircraftVariations {
+                            airframe_mass_delta_kg: kg,
+                            ..AircraftVariations::default()
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        airframe_axis(
+            "mass-light",
+            [5.0_f64, 10.0, 15.0, 20.0]
+                .iter()
+                .map(|&kg| {
+                    (
+                        format!("airframe-{kg}kg"),
+                        AircraftVariations {
+                            airframe_mass_delta_kg: -kg,
+                            ..AircraftVariations::default()
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        scale_axis(
+            "lift-low",
+            "CL",
+            &[0.95, 0.9, 0.85, 0.8, 0.7],
+            |o, scale| {
+                o.lift_scale = scale;
+                o.clmax_scale = scale;
+            },
+        ),
+        scale_axis("drag-high", "CD", &[1.2, 1.5, 2.0, 2.5, 3.0], |o, scale| {
+            o.profile_drag_scale = scale;
+            o.induced_drag_scale = scale;
+        }),
+        scale_axis(
+            "pitch-moment-weak",
+            "Cm",
+            &[0.8, 0.65, 0.5, 0.35, 0.2],
+            |o, scale| o.pitch_moment_scale = scale,
+        ),
+        airframe_axis(
+            "tail-incidence-pos",
+            [1.0_f64, 2.0, 3.0, 5.0]
+                .iter()
+                .map(|&deg| {
+                    (
+                        format!("rigging+{deg}deg"),
+                        AircraftVariations {
+                            tail_incidence_offset_rad: deg.to_radians(),
+                            ..AircraftVariations::default()
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        airframe_axis(
+            "tail-incidence-neg",
+            [1.0_f64, 2.0, 3.0, 5.0]
+                .iter()
+                .map(|&deg| {
+                    (
+                        format!("rigging-{deg}deg"),
+                        AircraftVariations {
+                            tail_incidence_offset_rad: -deg.to_radians(),
+                            ..AircraftVariations::default()
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        // Combined as-built mismatch: every parameter off
+        // in the unfavourable direction at once, escalating.
+        // Level 1 is the "somewhat different from design"
+        // aircraft; the controller still flies the design
+        // trim table.
+        airframe_axis(
+            "composite-airframe",
+            [
+                // (inertia, tail, mass kg, lift, drag, Cm, rigging deg)
+                (0.7_f64, 0.8, 5.0, 0.95, 1.2, 0.8, 1.0),
+                (0.5, 0.65, 10.0, 0.9, 1.5, 0.65, 2.0),
+                (0.35, 0.5, 15.0, 0.85, 2.0, 0.5, 3.0),
+                (0.25, 0.35, 20.0, 0.8, 2.5, 0.35, 5.0),
+            ]
+            .iter()
+            .enumerate()
+            .map(|(index, &(inertia, tail, kg, lift, drag, cm, rigging))| {
+                let rigging_deg: f64 = rigging;
+                (
+                    format!("asbuilt{}", index + 1),
+                    AircraftVariations {
+                        roll_inertia_scale: inertia,
+                        pitch_inertia_scale: inertia,
+                        yaw_inertia_scale: inertia,
+                        tail_effectiveness_scale: tail,
+                        airframe_mass_delta_kg: kg,
+                        lift_scale: lift,
+                        clmax_scale: lift,
+                        profile_drag_scale: drag,
+                        induced_drag_scale: drag,
+                        pitch_moment_scale: cm,
+                        tail_incidence_offset_rad: rigging_deg.to_radians(),
+                        ..AircraftVariations::default()
+                    },
+                )
+            })
+            .collect(),
+        ),
         Axis {
             // Causal composite presets: faults that plausibly
             // arrive together, not the full cross product.
@@ -2768,7 +3405,14 @@ fn fly_trial(
         | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr10
         | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15
         | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar2
-        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05 => {
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag005
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag03
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02Probe
+        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe6 => {
             // Detector outside, guard inside: the detector
             // regresses on the raw pitch rate. The guard's
             // jump-limited pitch rate distorts the pitch
@@ -2811,6 +3455,13 @@ fn fly_trial(
                     | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15
                     | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar2
                     | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag005
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag03
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02Probe
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe6
             );
             let window = if matches!(
                 entrant.wrapper,
@@ -2847,6 +3498,13 @@ fn fly_trial(
                     | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15
                     | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar2
                     | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag005
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag03
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02Probe
+                    | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe6
             ) {
                 Some(1.5)
             } else {
@@ -2892,6 +3550,13 @@ fn fly_trial(
                         | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15
                         | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar2
                         | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag005
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag03
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02Probe
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe6
                 ) {
                     let sink = match entrant.wrapper {
                         Wrapper::GuardNoiseDeadReckoning36 => 0.36,
@@ -2936,7 +3601,14 @@ fn fly_trial(
                         | Wrapper::GuardNoiseDrFixedPos3Delay01DetCorr10
                         | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15
                         | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar2
-                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05 => {
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Corr05
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag005
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag03
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02Probe
+                        | Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe6 => {
                             guard.with_dr_fixed(0.03, 0.0).with_dr_delay(0.1)
                         }
                         Wrapper::GuardNoiseDrFixedPos3Delay02 => {
@@ -3002,6 +3674,51 @@ fn fly_trial(
                     min_demand_variance: 4.0e-4,
                     ..DetectorParams::default()
                 },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag005 => DetectorParams {
+                    early_threshold: 1.5,
+                    min_demand_variance: 4.0e-4,
+                    q_dot_lag_s: 0.05,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01 => DetectorParams {
+                    early_threshold: 1.5,
+                    min_demand_variance: 4.0e-4,
+                    q_dot_lag_s: 0.1,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02 => DetectorParams {
+                    early_threshold: 1.5,
+                    min_demand_variance: 4.0e-4,
+                    q_dot_lag_s: 0.2,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag03 => DetectorParams {
+                    early_threshold: 1.5,
+                    min_demand_variance: 4.0e-4,
+                    q_dot_lag_s: 0.3,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe => DetectorParams {
+                    early_threshold: 1.5,
+                    min_demand_variance: 4.0e-4,
+                    q_dot_lag_s: 0.1,
+                    probe_amplitude_rad: 0.03,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag02Probe => DetectorParams {
+                    early_threshold: 1.5,
+                    min_demand_variance: 4.0e-4,
+                    q_dot_lag_s: 0.2,
+                    probe_amplitude_rad: 0.03,
+                    ..DetectorParams::default()
+                },
+                Wrapper::GuardNoiseDrFixedPos3Delay01DetVar4Thr15Lag01Probe6 => DetectorParams {
+                    early_threshold: 1.5,
+                    min_demand_variance: 4.0e-4,
+                    q_dot_lag_s: 0.1,
+                    probe_amplitude_rad: 0.06,
+                    ..DetectorParams::default()
+                },
                 _ => DetectorParams::default(),
             };
             let detector = ReversalDetectorController::with_probe_window(
@@ -3035,6 +3752,8 @@ fn fly_trial(
         conditions: config,
         record_samples: false,
         stop_distance_m: Some(255.0),
+        initial_elevator_rad: 0.0,
+        deck_run: None,
     });
     match result {
         Ok(run_result) => {
@@ -3656,6 +4375,55 @@ mod tests {
                         && fault.magnitude == scale)
             );
         }
+    }
+
+    #[test]
+    fn airframe_axes_carry_plant_side_offsets_only() {
+        // Stage 26: design-vs-as-built mismatch. Every
+        // airframe level must move the plant parameters and
+        // nothing else (no sensor/actuator fault), and the
+        // neutral fault must stay neutral so established
+        // results reproduce.
+        assert_eq!(FaultSpec::NONE.airframe, AircraftVariations::default());
+        let axes = axes();
+        for name in [
+            "inertia-low",
+            "inertia-high",
+            "tail-effectiveness-low",
+            "tail-effectiveness-high",
+            "mass-heavy",
+            "mass-light",
+            "lift-low",
+            "drag-high",
+            "pitch-moment-weak",
+            "tail-incidence-pos",
+            "tail-incidence-neg",
+            "composite-airframe",
+        ] {
+            let axis = axes.iter().find(|axis| axis.name == name).expect(name);
+            for level in &axis.levels {
+                assert_ne!(level.fault.airframe, AircraftVariations::default());
+                assert!(level.fault.sensor.iter().all(Option::is_none));
+                assert!(level.fault.actuator.is_none());
+            }
+        }
+        // Composition: scales multiply, deltas add, neutral
+        // offset is the identity.
+        let mut drawn = AircraftVariations {
+            pitch_inertia_scale: 1.1,
+            airframe_mass_delta_kg: 2.0,
+            ..AircraftVariations::default()
+        };
+        let before = drawn;
+        drawn.apply_offset(&AircraftVariations::default());
+        assert_eq!(drawn, before);
+        drawn.apply_offset(&AircraftVariations {
+            pitch_inertia_scale: 0.5,
+            airframe_mass_delta_kg: 5.0,
+            ..AircraftVariations::default()
+        });
+        assert!((drawn.pitch_inertia_scale - 0.55).abs() < 1e-12);
+        assert!((drawn.airframe_mass_delta_kg - 7.0).abs() < 1e-12);
     }
 
     #[test]

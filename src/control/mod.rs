@@ -240,6 +240,14 @@ impl ActuatorCommand {
 pub trait FlightController {
     fn step(&mut self, observation: &Observation, dt_s: f64) -> Option<ActuatorCommand>;
 
+    /// Presets the elevator channel to a physical incidence the
+    /// surface already holds before the first update (deck
+    /// pre-positioning): a law with command-slew state seeds it
+    /// from this value instead of neutral, so the first demand
+    /// is slew-limited from the held incidence, not from zero.
+    /// Default: no slew state to seed.
+    fn preset_elevator_rad(&mut self, _elevator_rad: f64) {}
+
     /// The alpha value the law's guard terms most recently
     /// saw (rad), for evaluation only: the runner records
     /// `e_alpha = alpha_true - alpha_hat` and guard
@@ -275,6 +283,10 @@ pub trait FlightController {
 pub trait ControlLaw {
     fn step(&mut self, state: &EstimatedState, dt_s: f64) -> ActuatorCommand;
 
+    /// Seeds command-slew state from a pre-positioned elevator
+    /// incidence; see [`FlightController::preset_elevator_rad`].
+    fn preset_elevator_rad(&mut self, _elevator_rad: f64) {}
+
     /// This law's alpha guard threshold (rad), reported for
     /// evaluation of guard intervention/missed time.
     fn alpha_guard_threshold_rad(&self) -> f64 {
@@ -293,6 +305,10 @@ pub trait ControlLaw {
 impl ControlLaw for Box<dyn ControlLaw> {
     fn step(&mut self, state: &EstimatedState, dt_s: f64) -> ActuatorCommand {
         (**self).step(state, dt_s)
+    }
+
+    fn preset_elevator_rad(&mut self, elevator_rad: f64) {
+        (**self).preset_elevator_rad(elevator_rad)
     }
 
     fn alpha_guard_threshold_rad(&self) -> f64 {

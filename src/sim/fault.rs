@@ -36,6 +36,7 @@
 
 use crate::control::SensorFrame;
 use crate::sim::environment::Rng;
+use crate::sim::realworld::AircraftVariations;
 
 /// Which longitudinal sensor channel a fault corrupts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,6 +309,15 @@ pub struct FaultSpec {
     /// the absolute altitude at 10.5 m (deck geometry);
     /// positive offsets price a floated-up exit.
     pub exit_altitude_delta_m: f64,
+    /// Deterministic as-built airframe-parameter mismatch
+    /// (inertia tensor, mass, tail effectiveness, polar
+    /// coefficients, rigging) composed on top of the drawn
+    /// error items, plant-side only. The controller is
+    /// built from the design values and does not know: this
+    /// prices design-vs-as-built parameter error, which is
+    /// ordinary manufacturing reality, not a fault event.
+    /// The neutral offset leaves the plant unchanged.
+    pub airframe: AircraftVariations,
 }
 
 impl Default for FaultSpec {
@@ -331,6 +341,22 @@ impl FaultSpec {
         exit_pitch_rate_rad_s: 0.0,
         exit_heading_rad: 0.0,
         exit_altitude_delta_m: 0.0,
+        airframe: AircraftVariations {
+            pilot_mass_delta_kg: 0.0,
+            cg_offset_m: 0.0,
+            induced_drag_scale: 1.0,
+            profile_drag_scale: 1.0,
+            lift_scale: 1.0,
+            clmax_scale: 1.0,
+            stall_alpha_offset_rad: 0.0,
+            tail_incidence_offset_rad: 0.0,
+            tail_effectiveness_scale: 1.0,
+            pitch_inertia_scale: 1.0,
+            airframe_mass_delta_kg: 0.0,
+            roll_inertia_scale: 1.0,
+            yaw_inertia_scale: 1.0,
+            pitch_moment_scale: 1.0,
+        },
     };
 
     /// Spec with one sensor fault.

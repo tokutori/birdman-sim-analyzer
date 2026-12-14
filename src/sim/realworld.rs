@@ -27,7 +27,7 @@ use crate::sim::sensor::{ObservationParams, SensorInstallation};
 
 /// Aircraft uncertainty variations, applied in the analyzer's
 /// aircraft construction.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AircraftVariations {
     /// Pilot mass offset (kg) from the document 57 kg.
     pub pilot_mass_delta_kg: f64,
@@ -74,6 +74,22 @@ pub struct AircraftVariations {
     /// Pitch inertia (Iyy) scale (stress axis, set via
     /// `--stress pitch-inertia-scale=`; 1.0 nominal).
     pub pitch_inertia_scale: f64,
+    /// Airframe mass offset (kg) from the document 47 kg.
+    /// Separate from the pilot mass: the as-built structure
+    /// is heavier or lighter than designed while the pilot
+    /// is the design pilot.
+    pub airframe_mass_delta_kg: f64,
+    /// Roll / yaw inertia (Ixx / Izz) scales. Longitudinal
+    /// flight barely prices them, but the inertia tensor
+    /// mismatch is one physical quantity; the survival
+    /// axes scale all three together.
+    pub roll_inertia_scale: f64,
+    pub yaw_inertia_scale: f64,
+    /// Pitch-moment coefficient (Cm) scale of the polar:
+    /// static-stability mis-estimation. Below 1 the
+    /// as-built aircraft is less stable than the design
+    /// polar the controller's trim table came from.
+    pub pitch_moment_scale: f64,
 }
 
 impl Default for AircraftVariations {
@@ -89,7 +105,38 @@ impl Default for AircraftVariations {
             tail_incidence_offset_rad: 0.0,
             tail_effectiveness_scale: 1.0,
             pitch_inertia_scale: 1.0,
+            airframe_mass_delta_kg: 0.0,
+            roll_inertia_scale: 1.0,
+            yaw_inertia_scale: 1.0,
+            pitch_moment_scale: 1.0,
         }
+    }
+}
+
+impl AircraftVariations {
+    /// Composes a deterministic as-built offset on top of a
+    /// drawn variation set: mass/CG/incidence/stall-alpha
+    /// deltas add, coefficient and inertia scales multiply.
+    /// The neutral offset ([`AircraftVariations::default`])
+    /// leaves the drawn set unchanged. Used by the survival
+    /// division's airframe-parameter axes, where the
+    /// controller is built from the design values and only
+    /// the plant carries the mismatch.
+    pub fn apply_offset(&mut self, offset: &Self) {
+        self.pilot_mass_delta_kg += offset.pilot_mass_delta_kg;
+        self.airframe_mass_delta_kg += offset.airframe_mass_delta_kg;
+        self.cg_offset_m += offset.cg_offset_m;
+        self.induced_drag_scale *= offset.induced_drag_scale;
+        self.profile_drag_scale *= offset.profile_drag_scale;
+        self.lift_scale *= offset.lift_scale;
+        self.clmax_scale *= offset.clmax_scale;
+        self.stall_alpha_offset_rad += offset.stall_alpha_offset_rad;
+        self.tail_incidence_offset_rad += offset.tail_incidence_offset_rad;
+        self.tail_effectiveness_scale *= offset.tail_effectiveness_scale;
+        self.pitch_inertia_scale *= offset.pitch_inertia_scale;
+        self.roll_inertia_scale *= offset.roll_inertia_scale;
+        self.yaw_inertia_scale *= offset.yaw_inertia_scale;
+        self.pitch_moment_scale *= offset.pitch_moment_scale;
     }
 }
 

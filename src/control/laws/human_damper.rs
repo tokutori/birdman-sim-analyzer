@@ -116,6 +116,36 @@ pub struct DamperParams {
     /// and disable intervention. 0 is the original capture.
     pub exp_robust: f64,
     pub exp_hold_s: f64,
+    /// Assist terms transplanted from the turb autopilot
+    /// lineage (cruise-speed schedule, attitude gain,
+    /// alpha guard), added to the damper demand. Every
+    /// gain defaults to 0 (off): the established damper is
+    /// unchanged unless a variant enables them. The pilot
+    /// still flies pitch by CG; the device only trims the
+    /// errors the delayed human loop cannot close.
+    /// Elevator (rad) per commanded-speed deficit (m/s):
+    /// slow flight commands nose-down.
+    pub assist_speed_gain_rad_per_mps: f64,
+    /// Commanded cruise speed (m/s) of the assist schedule.
+    pub assist_cruise_speed_mps: f64,
+    /// Commanded speed (m/s) at contact altitude; the
+    /// schedule eases from cruise to this below 3 m.
+    pub assist_flare_speed_mps: f64,
+    /// Elevator (rad) per pitch above the reference (rad).
+    pub assist_theta_gain: f64,
+    /// Pitch reference (rad) of the attitude term.
+    pub assist_theta_ref_rad: f64,
+    /// Elevator (rad) per alpha above the threshold (rad).
+    pub assist_alpha_gain: f64,
+    /// Alpha threshold (rad) of the guard term.
+    pub assist_alpha_threshold_rad: f64,
+    /// Elevator (rad) per sink above the reference (m/s).
+    pub assist_sink_gain_rad_per_mps: f64,
+    /// Sink reference (m/s) of the sink term.
+    pub assist_sink_ref_mps: f64,
+    /// Symmetric limit (rad) on the total assist demand,
+    /// so the device cannot take over from the pilot.
+    pub assist_limit_rad: f64,
 }
 
 impl Default for DamperParams {
@@ -134,6 +164,16 @@ impl Default for DamperParams {
             exp_band_rad_s: 0.0,
             exp_robust: 0.0,
             exp_hold_s: 0.2,
+            assist_speed_gain_rad_per_mps: 0.0,
+            assist_cruise_speed_mps: 8.5,
+            assist_flare_speed_mps: 7.2,
+            assist_theta_gain: 0.0,
+            assist_theta_ref_rad: 0.0,
+            assist_alpha_gain: 0.0,
+            assist_alpha_threshold_rad: 0.11,
+            assist_sink_gain_rad_per_mps: 0.0,
+            assist_sink_ref_mps: 0.25,
+            assist_limit_rad: 0.15,
         }
     }
 }
@@ -158,6 +198,24 @@ impl DamperParams {
             "damper-exp-band-deg-s" => self.exp_band_rad_s = value.clamp(0.0, 5.0).to_radians(),
             "damper-exp-robust" => self.exp_robust = value.clamp(0.0, 1.0),
             "damper-exp-hold-s" => self.exp_hold_s = value.clamp(0.0, 2.0),
+            "damper-assist-speed-gain" => {
+                self.assist_speed_gain_rad_per_mps = value.clamp(0.0, 0.2)
+            }
+            "damper-assist-cruise" => self.assist_cruise_speed_mps = value.clamp(6.0, 12.0),
+            "damper-assist-flare-speed" => self.assist_flare_speed_mps = value.clamp(5.0, 10.0),
+            "damper-assist-theta-gain" => self.assist_theta_gain = value.clamp(0.0, 2.0),
+            "damper-assist-theta-ref-deg" => {
+                self.assist_theta_ref_rad = value.clamp(-10.0, 10.0).to_radians()
+            }
+            "damper-assist-alpha-gain" => self.assist_alpha_gain = value.clamp(0.0, 10.0),
+            "damper-assist-alpha-threshold" => {
+                self.assist_alpha_threshold_rad = value.clamp(0.0, 0.3)
+            }
+            "damper-assist-sink-gain" => self.assist_sink_gain_rad_per_mps = value.clamp(0.0, 0.5),
+            "damper-assist-sink-ref" => self.assist_sink_ref_mps = value.clamp(0.0, 2.0),
+            "damper-assist-limit-deg" => {
+                self.assist_limit_rad = value.clamp(0.0, 20.0).to_radians()
+            }
             _ => return false,
         }
         true
@@ -190,6 +248,45 @@ impl DamperParams {
     /// the pull-up; with no play present (ideal observation)
     /// the residual at small rates is a small fraction of the
     /// play half-width rather than the whole of it.
+    /// Assist demand (rad, positive nose-down) from the
+    /// estimated state: speed-schedule, attitude, alpha
+    /// guard and sink terms, total limited. Zero when
+    /// every assist gain is zero.
+    fn assist_demand(&self, input: &EstimatedState) -> f64 {
+        if self.assist_speed_gain_rad_per_mps == 0.0
+            && self.assist_theta_gain == 0.0
+            && self.assist_alpha_gain == 0.0
+            && self.assist_sink_gain_rad_per_mps == 0.0
+        {
+            return 0.0;
+        }
+        // Commanded speed: cruise above 3 m, easing to the
+        // flare speed at the 1.32 m contact altitude.
+        let fraction = ((input.altitude_m - 1.32) / (3.0 - 1.32)).clamp(0.0, 1.0);
+        let ease = fraction * fraction * (3.0 - 2.0 * fraction);
+        let commanded_speed_mps = self.assist_flare_speed_mps
+            + ease * (self.assist_cruise_speed_mps - self.assist_flare_speed_mps);
+        let mut demand = self.assist_speed_gain_rad_per_mps
+            * (commanded_speed_mps - input.airspeed_mps)
+            + self.assist_theta_gain * (input.pitch_rad - self.assist_theta_ref_rad)
+            + self.assist_sink_gain_rad_per_mps * (input.sink_mps - self.assist_sink_ref_mps);
+        if let Some(alpha_rad) = input.alpha_rad {
+            // Guard floor cap and pitch floor, transplanted
+            // from turb3: at launch the alpha proxy reads
+            // high while sink builds, and an uncapped guard
+            // slams the nose down into a dive that holds the
+            // proxy high. Cap the guard contribution at
+            // 0.03 rad and fade it out below -0.14 rad pitch.
+            let pitch_fade = ((input.pitch_rad + 0.14) / 0.10).clamp(0.0, 1.0);
+            demand += (self.assist_alpha_gain
+                * (alpha_rad - self.assist_alpha_threshold_rad).max(0.0))
+            .min(0.03)
+                * pitch_fade;
+        }
+        let limit = self.assist_limit_rad.max(0.0);
+        demand.clamp(-limit, limit)
+    }
+
     fn compensated_command(&self, desired_rad: f64, rate_rad_s: f64, altitude_m: f64) -> f64 {
         // No demand, no compensation: with the damper gain
         // at zero (or the envelope excess at zero) the
@@ -362,6 +459,8 @@ impl ControlLaw for HumanCgDamperController {
                 damped_rate_rad_s,
             )
         };
+        let desired_rad = (desired_rad + self.params.assist_demand(input))
+            .clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD);
         let raw_command_rad =
             self.params
                 .compensated_command(desired_rad, comp_rate_rad_s, input.altitude_m);

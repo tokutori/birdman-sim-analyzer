@@ -49,9 +49,16 @@ pub struct ServoModel {
 
 impl ServoModel {
     pub fn new(params: ServoParams) -> Self {
+        Self::with_initial(params, 0.0)
+    }
+
+    /// Servo already holding `applied_rad` (deck
+    /// pre-positioning): the surface starts there, inside the
+    /// angle limit, instead of slewing from neutral.
+    pub fn with_initial(params: ServoParams, applied_rad: f64) -> Self {
         Self {
             params,
-            applied_rad: 0.0,
+            applied_rad: applied_rad.clamp(-params.angle_limit_rad, params.angle_limit_rad),
         }
     }
 

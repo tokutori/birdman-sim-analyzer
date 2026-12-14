@@ -198,6 +198,14 @@ pub(crate) struct CustomExitArgs {
     pub(crate) mc_sigma_scale: f64,
     pub(crate) mc_exit_speed_sigma_mps: f64,
     pub(crate) mc_exit_pitch_sigma_deg: f64,
+    /// Elevator incidence (deg) held at exit (deck
+    /// pre-positioning); 0 is the established neutral start.
+    pub(crate) initial_elevator_deg: f64,
+    /// Deck-run duration (s) before exit with the controller
+    /// live; 0 starts the controller at exit.
+    pub(crate) deck_run_s: f64,
+    /// Smoothstep deck speed profile instead of linear.
+    pub(crate) deck_smoothstep: bool,
 }
 
 /// Stress-axis keys for `--stress key=value`: deterministic
@@ -304,6 +312,9 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
     let mut mc_exit_speed_sigma_mps = 0.0_f64;
     let mut mc_exit_pitch_sigma_deg = 0.0_f64;
     let mut stress_used = false;
+    let mut initial_elevator_deg: f64 = 0.0;
+    let mut deck_run_s: f64 = 0.0;
+    let mut deck_smoothstep = false;
     let mut survival250 = false;
     let mut survival_runs: usize = 8;
     let mut survival_set = SurvivalSet::Baseline;
@@ -352,11 +363,18 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
                 launch_heading_deg = parse_finite(iter.next(), "--launch-heading-deg")?;
             }
             "--custom-exit" => custom_exit = true,
+            "--initial-elevator-deg" => {
+                initial_elevator_deg = parse_finite(iter.next(), "--initial-elevator-deg")?;
+            }
+            "--deck-run-s" => {
+                deck_run_s = parse_finite(iter.next(), "--deck-run-s")?;
+            }
+            "--deck-smoothstep" => deck_smoothstep = true,
             "--controller" => {
                 let value = iter.next().ok_or("--controller needs a value")?;
                 controller_explicit = true;
                 controller_kind = ControllerKind::parse(value).ok_or_else(|| {
-                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, cg-plus-elevator, elevator-autopilot, elevator-autopilot-slew010, elevator-autopilot-slew015, elevator-energy, elevator-autopilot-exp06, elevator-autopilot-exp06-flare075, elevator-autopilot-exp06-g0110, elevator-autopilot-dob, elevator-ideal-tuned, cg-human, cg-human-tuned, combined-separated, or cg-human-damper)")
+                    format!("unknown controller: {value} (state-feedback, a sf-* revision name, legacy-pi, elevator-only, cg-plus-elevator, elevator-autopilot, elevator-autopilot-slew010, elevator-autopilot-slew015, elevator-autopilot-slew015-cruise85, elevator-autopilot-cruise87-slew009, elevator-autopilot-slew015-guardkq-cruise87, elevator-autopilot-slew015-guardkq-cruise85, elevator-energy, elevator-autopilot-exp06, elevator-autopilot-exp06-flare075, elevator-autopilot-exp06-g0110, elevator-autopilot-exp06-g0110-slew008, elevator-autopilot-exp06-g0110-slew008-cruise87, elevator-autopilot-dob, elevator-ideal-tuned, cg-human, cg-human-tuned, combined-separated, elevator-autopilot-exp06-g0110-slew008-guard02, elevator-autopilot-exp06-slew008-g01125, cg-human-damper, cg-human-damper-ramp10, or cg-human-damper-chase, or cg-human-damper-ramp10-cruise90, or cg-human-damper)")
                 })?;
             }
             "--division" => {
@@ -719,6 +737,19 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
     if launch_heading_deg != 0.0 && !custom_exit {
         return Err("--launch-heading-deg requires --custom-exit".into());
     }
+    if (initial_elevator_deg != 0.0 || deck_run_s != 0.0 || deck_smoothstep) && !custom_exit {
+        return Err(
+            "--initial-elevator-deg/--deck-run-s/--deck-smoothstep require --custom-exit".into(),
+        );
+    }
+    if initial_elevator_deg.abs() > 10.9 {
+        return Err(
+            "--initial-elevator-deg must be within the servo angle limit (±10.9 deg)".into(),
+        );
+    }
+    if !(0.0..=30.0).contains(&deck_run_s) {
+        return Err("--deck-run-s must be within 0..=30 s".into());
+    }
     if !tune.is_empty() && !custom_exit {
         return Err("--tune requires --custom-exit".into());
     }
@@ -843,6 +874,9 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Mode, Box<dyn Error>> {
             mc_sigma_scale,
             mc_exit_speed_sigma_mps,
             mc_exit_pitch_sigma_deg,
+            initial_elevator_deg,
+            deck_run_s,
+            deck_smoothstep,
             monte_carlo,
             monte_carlo_lhs,
             mc_save_runs,

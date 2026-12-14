@@ -252,6 +252,45 @@ pub const RYUKAI_EXIT_STATE: ExitState = ExitState {
     heading_rad: 0.0,
 };
 
+/// Deck run before platform exit: the aircraft accelerates
+/// along the deck, constrained to the exit pitch and altitude
+/// (carried / on its cart), while the controller, estimator,
+/// command delay and servos already run on live observations.
+/// At the end of the run the flight is released from exactly
+/// the [`ExitState`] the no-deck-run flight starts from, so
+/// the only difference is the controller/actuator state the
+/// run produced — including any launch-phase timers the law
+/// has already spent. Aerodynamic pitch response on the deck
+/// is not modelled: the constraint holds pitch and altitude,
+/// which is the carried-aircraft case; a free-rotation deck
+/// phase would need a ground-contact model the physics crate
+/// does not have.
+#[derive(Clone, Copy, Debug)]
+pub struct DeckRun {
+    /// Run duration (s) from start to exit.
+    pub duration_s: f64,
+    /// Airspeed at the start of the run (m/s); the headwind
+    /// alone at a standstill. Airspeed rises to the exit
+    /// airspeed over the run.
+    pub start_airspeed_mps: f64,
+    /// Smoothstep (ease-in-out) speed profile instead of
+    /// linear acceleration: zero acceleration at both ends.
+    pub smoothstep: bool,
+}
+
+impl DeckRun {
+    /// Airspeed at fraction `f` of the run.
+    fn airspeed_mps(&self, f: f64, exit_airspeed_mps: f64) -> f64 {
+        let f = f.clamp(0.0, 1.0);
+        let shape = if self.smoothstep {
+            f * f * (3.0 - 2.0 * f)
+        } else {
+            f
+        };
+        self.start_airspeed_mps + shape * (exit_airspeed_mps - self.start_airspeed_mps)
+    }
+}
+
 /// One flight to run. The division (mask + observation spec),
 /// the assembled controller, and the scenario (exit state, wind,
 /// plant/actuator/sensor/environment conditions) meet only here;
@@ -302,6 +341,16 @@ pub struct RunSpec {
     /// threshold: most passing flights are long, and their
     /// remaining float cannot un-pass them.
     pub stop_distance_m: Option<f64>,
+    /// Elevator incidence (rad) the surface already holds at
+    /// exit (deck pre-positioning). Seeds the physics
+    /// incidence, the servo state, the held command and the
+    /// law's command-slew state consistently, so the first
+    /// demand is slew-limited from the held incidence rather
+    /// than from neutral. 0 is the established start.
+    pub initial_elevator_rad: f64,
+    /// Deck run before exit; `None` starts the controller at
+    /// exit, as established.
+    pub deck_run: Option<DeckRun>,
 }
 
 /// Applies the additional tail (trim) drag as an aerodynamic
@@ -402,6 +451,8 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         conditions,
         record_samples,
         stop_distance_m,
+        initial_elevator_rad,
+        deck_run,
     } = spec;
     // Plant vs controller knowledge: the physics flies the
     // variations-applied aircraft, but the trim references (the
@@ -417,6 +468,7 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     let fault = conditions.fault;
     let mut variations = conditions.variations;
     variations.cg_offset_m += fault.cg_offset_m;
+    variations.apply_offset(&fault.airframe);
     let mut environment = conditions.environment;
     if fault.gust_scale > 0.0 {
         environment.gust_sigma_mps = EnvironmentParams::STAGE3.gust_sigma_mps * fault.gust_scale;
@@ -496,7 +548,7 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         &aircraft,
         0,
         flight_state,
-        TailIncidence::neutral(),
+        TailIncidence::try_new(initial_elevator_rad, 0.0)?,
         PilotPositionTarget::try_new(&aircraft, initial_pilot_position_m)?,
     )?;
     let config = TailFlightTickConfig::external(
@@ -515,12 +567,15 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         conditions.seed,
         conditions.installation,
     );
-    let mut elevator_servo = ServoModel::new(ServoParams {
-        tau_s: conditions.elevator_servo_tau_s,
-        angle_limit_rad: conditions.elevator_angle_limit_rad,
-        backlash_rad: ServoParams::ELEVATOR.backlash_rad * conditions.backlash_scale,
-        ..ServoParams::ELEVATOR
-    });
+    let mut elevator_servo = ServoModel::with_initial(
+        ServoParams {
+            tau_s: conditions.elevator_servo_tau_s,
+            angle_limit_rad: conditions.elevator_angle_limit_rad,
+            backlash_rad: ServoParams::ELEVATOR.backlash_rad * conditions.backlash_scale,
+            ..ServoParams::ELEVATOR
+        },
+        initial_elevator_rad,
+    );
     let mut rudder_servo = ServoModel::new(ServoParams {
         backlash_rad: ServoParams::RUDDER.backlash_rad * conditions.backlash_scale,
         ..ServoParams::RUDDER
@@ -536,7 +591,11 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     // longer than the configured delay.
     let mut command_queue: std::collections::VecDeque<(u64, ActuatorCommand)> =
         std::collections::VecDeque::new();
-    let mut held_command = ActuatorCommand::none();
+    controller.preset_elevator_rad(initial_elevator_rad);
+    let mut held_command = ActuatorCommand {
+        elevator_rad: Some(initial_elevator_rad),
+        ..ActuatorCommand::none()
+    };
     let mut effective_headwind_mps = headwind_mps;
     // Dryden shaping filters need the flight speed and the
     // span (q_g averaging lag); speed is the previous tick's
@@ -557,6 +616,108 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
     let mut alpha_eval_exceedance_both_s = 0.0;
     let mut alpha_eval_exceedance_missed_s = 0.0;
     let mut alpha_eval_exceedance_false_s = 0.0;
+
+    // Deck run: controller, estimator, delay queue and servos
+    // run while the aircraft is constrained to the exit pitch
+    // and altitude and accelerates to the exit airspeed. The
+    // flight state itself is untouched; only the
+    // controller/actuator state carries into the release, and
+    // the physics incidence at release is the applied servo
+    // incidence the run ended with. Fault injection and gusts
+    // start at exit, as established.
+    if let Some(deck) = deck_run {
+        let deck_ticks = (deck.duration_s / PHYSICS_DT_SECONDS).round() as i64;
+        let delay_ticks = (conditions.command_delay_s / PHYSICS_DT_SECONDS).round() as i64;
+        let mut deck_queue: std::collections::VecDeque<(i64, ActuatorCommand)> =
+            std::collections::VecDeque::new();
+        let mut applied_elevator_rad = initial_elevator_rad;
+        let mut applied_rudder_rad = 0.0;
+        for i in 0..deck_ticks {
+            // Tick index relative to exit: -deck_ticks .. -1.
+            let tick = i - deck_ticks;
+            let fraction = (i + 1) as f64 / deck_ticks.max(1) as f64;
+            let airspeed_mps = deck.airspeed_mps(fraction, exit.airspeed_mps);
+            let observation = match division.observation.spec() {
+                ObservationSpec::Ideal => Observation::Ideal(IdealState {
+                    airspeed_mps,
+                    altitude_m: exit.altitude_m,
+                    pitch_rad: exit.pitch_rad,
+                    heading_rad: total_heading_rad,
+                    pitch_rate_rad_s: 0.0,
+                    yaw_rate_rad_s: 0.0,
+                    // Horizontal velocity on the deck: the
+                    // flight-path angle is zero, so alpha is
+                    // the deck pitch.
+                    alpha_rad: Some(exit.pitch_rad),
+                    sink_mps: 0.0,
+                    headwind_mps,
+                    pilot_position_m: Some(initial_pilot_position_m),
+                }),
+                ObservationSpec::RealisticSensors => {
+                    let truth = TrueState {
+                        airspeed_mps,
+                        altitude_m: exit.altitude_m,
+                        slant_range_m: exit.altitude_m / exit.pitch_rad.cos().max(0.5),
+                        pitch_rad: exit.pitch_rad,
+                        pitch_rate_rad_s: 0.0,
+                        gnss_ground_speed_mps: airspeed_mps - headwind_mps,
+                        pilot_position_m: initial_pilot_position_m,
+                        // Constrained on the deck: the normal
+                        // force carries the weight.
+                        specific_force_down_mps2: -GRAVITY_MPS2 * exit.pitch_rad.cos(),
+                        heading_rad: total_heading_rad,
+                        yaw_rate_rad_s: 0.0,
+                    };
+                    Observation::Sensors(observation_model.measure(
+                        &truth,
+                        PHYSICS_DT_SECONDS,
+                        &mut rng,
+                    ))
+                }
+            };
+            if let Some(command) = controller.step(&observation, PHYSICS_DT_SECONDS) {
+                deck_queue.push_back((tick + delay_ticks, command));
+            }
+            while deck_queue
+                .front()
+                .is_some_and(|(release_tick, _)| *release_tick <= tick)
+            {
+                held_command = deck_queue.pop_front().expect("front checked").1;
+            }
+            let mask = division.mask;
+            let elevator_demand_rad = if mask.allow_elevator {
+                held_command.elevator_rad.unwrap_or(initial_elevator_rad)
+            } else {
+                initial_elevator_rad
+            };
+            let rudder_demand_rad = if mask.allow_rudder {
+                held_command.rudder_rad.unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if elevator_demand_rad.is_finite() && rudder_demand_rad.is_finite() {
+                if conditions.servo {
+                    applied_elevator_rad =
+                        elevator_servo.step(elevator_demand_rad, PHYSICS_DT_SECONDS);
+                    applied_rudder_rad = rudder_servo.step(rudder_demand_rad, PHYSICS_DT_SECONDS);
+                } else {
+                    applied_elevator_rad = elevator_demand_rad;
+                    applied_rudder_rad = rudder_demand_rad;
+                }
+            }
+        }
+        // Pending delayed commands carry over the release.
+        for (release_tick, command) in deck_queue {
+            command_queue.push_back((release_tick.max(0) as u64, command));
+        }
+        state = TailFlightTickState::try_new(
+            &aircraft,
+            0,
+            state.flight_state(),
+            TailIncidence::try_new(applied_elevator_rad, applied_rudder_rad)?,
+            PilotPositionTarget::try_new(&aircraft, initial_pilot_position_m)?,
+        )?;
+    }
 
     let max_ticks = (MAX_FLIGHT_SECONDS / PHYSICS_DT_SECONDS) as u64;
     let mut samples = Vec::new();
@@ -940,9 +1101,9 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
             initial_pilot_position_m
         };
         let elevator_demand_rad = if mask.allow_elevator {
-            held_command.elevator_rad.unwrap_or(TRIM_INCIDENCE_RAD)
+            held_command.elevator_rad.unwrap_or(initial_elevator_rad)
         } else {
-            TRIM_INCIDENCE_RAD
+            initial_elevator_rad
         };
         let rudder_demand_rad = if mask.allow_rudder {
             held_command.rudder_rad.unwrap_or(0.0)
@@ -963,7 +1124,7 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
             }
         };
         let pilot_position_m = sanitize(pilot_position_m, initial_pilot_position_m);
-        let elevator_demand_rad = sanitize(elevator_demand_rad, TRIM_INCIDENCE_RAD);
+        let elevator_demand_rad = sanitize(elevator_demand_rad, initial_elevator_rad);
         let rudder_demand_rad = sanitize(rudder_demand_rad, 0.0);
         // Actuator fault: reversed wiring / gain loss act on
         // the demand, the stuck surface on the applied
@@ -991,8 +1152,8 @@ pub fn run_flight(spec: RunSpec) -> Result<FlightRun, Box<dyn Error>> {
         // (scaling the hybrid tail efficiency alone barely
         // moves the strip lift increment). Neutral at 1.0.
         let elevator_rad = TRIM_INCIDENCE_RAD
-            + conditions.variations.tail_effectiveness_scale * (elevator_rad - TRIM_INCIDENCE_RAD)
-            + conditions.variations.tail_incidence_offset_rad;
+            + variations.tail_effectiveness_scale * (elevator_rad - TRIM_INCIDENCE_RAD)
+            + variations.tail_incidence_offset_rad;
         let pilot_target = PilotPositionTarget::try_new(&aircraft, pilot_position_m)?;
         let intent = mapping.normalized_target(pilot_target)?;
         let input = TailFlightTickInput::new(
@@ -1179,6 +1340,8 @@ mod tests {
             conditions: RealWorldConfig::ideal(),
             record_samples: true,
             stop_distance_m: None,
+            initial_elevator_rad: 0.0,
+            deck_run: None,
         })
         .expect("flight runs");
         assert!(run.samples.len() > 100);
@@ -1209,6 +1372,8 @@ mod tests {
             conditions: RealWorldConfig::ideal(),
             record_samples: true,
             stop_distance_m: None,
+            initial_elevator_rad: 0.0,
+            deck_run: None,
         })
         .expect("flight runs");
         let pilot = run.samples[0].pilot_position_m;
@@ -1242,6 +1407,8 @@ mod tests {
             conditions,
             record_samples: true,
             stop_distance_m: None,
+            initial_elevator_rad: 0.0,
+            deck_run: None,
         })
         .expect("flight runs");
         let max_altitude_m = run
@@ -1258,6 +1425,70 @@ mod tests {
             "flew {} m hands-off in light Dryden turbulence",
             run.final_distance_m
         );
+    }
+
+    #[test]
+    fn initial_elevator_preset_is_the_held_incidence() {
+        // Pre-positioned surface: sample 0 holds the preset,
+        // and under the uncontrolled mask it stays there (the
+        // fixed channel value is the preset, not neutral).
+        let preset_rad = 1.5_f64.to_radians();
+        let run = run_flight(RunSpec {
+            division: Division::new(ActuatorMask::UNCONTROLLED, ObservationPlan::ideal_direct()),
+            controller: Box::new(FullDemand),
+            exit: RYUKAI_EXIT_STATE,
+            headwind_mps: 0.0,
+            launch_heading_rad: 0.0,
+            target_speed_mps: 9.25,
+            fixed_pilot_position_m: None,
+            conditions: RealWorldConfig::ideal(),
+            record_samples: true,
+            stop_distance_m: None,
+            initial_elevator_rad: preset_rad,
+            deck_run: None,
+        })
+        .expect("flight runs");
+        for sample in &run.samples {
+            assert!(
+                (sample.elevator_deg - 1.5).abs() < 1e-9,
+                "elevator left the preset: {}",
+                sample.elevator_deg
+            );
+        }
+    }
+
+    #[test]
+    fn deck_run_releases_with_the_applied_incidence() {
+        // The controller runs during the deck acceleration;
+        // the release sample holds whatever incidence the
+        // servo ended the run with, and the flight completes.
+        let run = run_flight(RunSpec {
+            division: Division::new(ActuatorMask::ELEVATOR_ONLY, ObservationPlan::ideal_direct()),
+            controller: Box::new(FullDemand),
+            exit: RYUKAI_EXIT_STATE,
+            headwind_mps: 1.0,
+            launch_heading_rad: 0.0,
+            target_speed_mps: 9.25,
+            fixed_pilot_position_m: None,
+            conditions: RealWorldConfig::ideal(),
+            record_samples: true,
+            stop_distance_m: None,
+            initial_elevator_rad: 0.0,
+            deck_run: Some(DeckRun {
+                duration_s: 3.0,
+                start_airspeed_mps: 1.0,
+                smoothstep: false,
+            }),
+        })
+        .expect("flight runs");
+        assert!(run.samples.len() > 100);
+        assert!(
+            run.samples[0].elevator_deg > 5.0,
+            "deck demand never reached the surface: {}",
+            run.samples[0].elevator_deg
+        );
+        assert_eq!(run.samples[0].t_s, 0.0);
+        assert!((run.samples[0].airspeed_mps - RYUKAI_EXIT_STATE.airspeed_mps).abs() < 0.01);
     }
 
     #[test]

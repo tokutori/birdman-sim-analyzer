@@ -27,7 +27,7 @@ use crate::report::{
     write_sim_csv,
 };
 use crate::sim::realworld::RealWorldConfig;
-use crate::sim::{ExitState, FlightRun, RYUKAI_EXIT_STATE, RunSpec, run_flight};
+use crate::sim::{DeckRun, ExitState, FlightRun, RYUKAI_EXIT_STATE, RunSpec, run_flight};
 
 /// Flies one ideal-conditions flight with the given law under
 /// the given mask (the comparison and log-file modes).
@@ -61,6 +61,8 @@ pub(crate) fn fly_ideal(
         conditions: RealWorldConfig::ideal(),
         record_samples: true,
         stop_distance_m: None,
+        initial_elevator_rad: 0.0,
+        deck_run: None,
     })
 }
 
@@ -525,7 +527,22 @@ pub(crate) fn run_custom_exit(args: CustomExitArgs) -> Result<(), Box<dyn Error>
         mc_sigma_scale,
         mc_exit_speed_sigma_mps,
         mc_exit_pitch_sigma_deg,
+        initial_elevator_deg,
+        deck_run_s,
+        deck_smoothstep,
     } = args;
+    let initial_elevator_rad = initial_elevator_deg.to_radians();
+    let deck_run = (deck_run_s > 0.0).then_some(DeckRun {
+        duration_s: deck_run_s,
+        // Standstill on the deck: only the headwind flows.
+        start_airspeed_mps: headwind_mps,
+        smoothstep: deck_smoothstep,
+    });
+    if error_sensitivity && (initial_elevator_deg != 0.0 || deck_run.is_some()) {
+        return Err(
+            "--initial-elevator-deg/--deck-run-s do not apply to --error-sensitivity".into(),
+        );
+    }
     let out_dir = &out_dir;
     // --estimator selects the controller's estimator only; it does
     // not choose a preset. Single runs default to the stage-2
@@ -579,6 +596,8 @@ pub(crate) fn run_custom_exit(args: CustomExitArgs) -> Result<(), Box<dyn Error>
             mc_sigma_scale,
             mc_exit_speed_sigma_mps,
             mc_exit_pitch_sigma_deg,
+            initial_elevator_rad,
+            deck_run,
         );
     }
     if error_sensitivity {
@@ -625,6 +644,8 @@ pub(crate) fn run_custom_exit(args: CustomExitArgs) -> Result<(), Box<dyn Error>
         conditions: scenario.conditions.unwrap_or_else(RealWorldConfig::ideal),
         record_samples: true,
         stop_distance_m: None,
+        initial_elevator_rad,
+        deck_run,
     })?;
     std::fs::create_dir_all(out_dir)?;
     let csv_path = out_dir.join(if hands_off {

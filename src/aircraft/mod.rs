@@ -191,11 +191,11 @@ impl RewriteAircraft {
     /// variations reproduce the document aircraft exactly.
     pub fn with_variations(variations: &crate::sim::realworld::AircraftVariations) -> Self {
         let aircraft = AircraftModel::try_new(
-            47.0,
+            47.0 + variations.airframe_mass_delta_kg,
             InertiaTensor::diagonal(
-                993.02176,
+                993.02176 * variations.roll_inertia_scale,
                 50.7894 * variations.pitch_inertia_scale,
-                1028.25364,
+                1028.25364 * variations.yaw_inertia_scale,
             )
             .expect("document inertia is valid"),
             57.0 + variations.pilot_mass_delta_kg,
@@ -275,7 +275,7 @@ impl RewriteAircraft {
                         row.profile_drag * variations.profile_drag_scale,
                         row.side_force,
                         row.roll_moment,
-                        row.pitch_moment,
+                        row.pitch_moment * variations.pitch_moment_scale,
                         row.yaw_moment,
                     )
                     .expect("document polar row is valid"),

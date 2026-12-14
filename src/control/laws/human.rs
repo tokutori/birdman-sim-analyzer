@@ -72,6 +72,27 @@ pub struct HumanParams {
     /// flare pull is not delayed by cruise smoothing. 0 keeps
     /// smoothing at all altitudes (previous behaviour).
     pub command_release_altitude_m: f64,
+    /// Step-schedule mode: 1 makes the pilot a scheduler, not a
+    /// feedback controller. The pilot holds the cruise trim
+    /// position fixed for the whole cruise (no reaction to
+    /// perceived state, so no pilot-induced oscillation) and
+    /// steps once, at the human body rate, to the flare trim
+    /// position when the perceived altitude falls below the
+    /// flare trigger. The initial pull-up is the same step
+    /// executed at launch: from the exit trim position to the
+    /// cruise position. Oscillatory damping is left entirely
+    /// to the automatic elevator damper.
+    pub step_mode: f64,
+    /// Scheduled cruise pilot position (m), set from the trim
+    /// table by the factory; tune adds an offset.
+    pub step_cruise_position_m: f64,
+    /// Scheduled flare pilot position (m), set from the trim
+    /// table by the factory; tune adds an offset.
+    pub step_flare_position_m: f64,
+    /// Offset (m) added to the scheduled cruise position.
+    pub step_cruise_offset_m: f64,
+    /// Offset (m) added to the scheduled flare position.
+    pub step_flare_offset_m: f64,
 }
 
 impl Default for HumanParams {
@@ -89,6 +110,11 @@ impl Default for HumanParams {
             flare_contact_altitude_m: 1.32,
             command_tau_s: 0.0,
             command_release_altitude_m: 0.0,
+            step_mode: 0.0,
+            step_cruise_position_m: 0.0,
+            step_flare_position_m: 0.0,
+            step_cruise_offset_m: 0.0,
+            step_flare_offset_m: 0.0,
         }
     }
 }
@@ -109,6 +135,9 @@ impl HumanParams {
             "human-flare-floor" => self.flare_contact_altitude_m = value,
             "human-command-tau" => self.command_tau_s = value.max(0.0),
             "human-command-release-alt" => self.command_release_altitude_m = value.max(0.0),
+            "human-step-mode" => self.step_mode = value.clamp(0.0, 1.0),
+            "human-step-cruise-offset" => self.step_cruise_offset_m = value.clamp(-0.4, 0.4),
+            "human-step-flare-offset" => self.step_flare_offset_m = value.clamp(-0.4, 0.4),
             _ => return false,
         }
         true
@@ -139,6 +168,10 @@ pub struct HumanCgController {
     smoothed_position_m: Option<f64>,
     /// Elapsed time (s) since the time-based flare triggered.
     flare_elapsed_s: Option<f64>,
+    /// Step-schedule flare latch: once triggered, the flare
+    /// position is held to contact (no re-triggering on a
+    /// balloon back above the trigger altitude).
+    step_flare_latched: bool,
 }
 
 impl HumanCgController {
@@ -152,6 +185,7 @@ impl HumanCgController {
             commanded_position_m: None,
             smoothed_position_m: None,
             flare_elapsed_s: None,
+            step_flare_latched: false,
         }
     }
 }
@@ -177,6 +211,31 @@ impl ControlLaw for HumanCgController {
             self.perceived = Some(perceived);
         }
         let mut perceived = self.perceived.unwrap_or(delayed);
+        if self.params.step_mode > 0.5 {
+            // Scheduler pilot (see step_mode): fixed cruise
+            // position, one latched step to the flare position
+            // at the perceived-altitude trigger, executed at
+            // the human body rate. No feedback path exists, so
+            // the pilot cannot oscillate the CG.
+            if perceived.altitude_m < self.params.flare_trigger_altitude_m {
+                self.step_flare_latched = true;
+            }
+            let target = if self.step_flare_latched {
+                self.params.step_flare_position_m + self.params.step_flare_offset_m
+            } else {
+                self.params.step_cruise_position_m + self.params.step_cruise_offset_m
+            };
+            let initial = input.pilot_position_m.unwrap_or(target);
+            let position = self.commanded_position_m.get_or_insert(initial);
+            let max_step = self.params.position_rate_mps * dt_s;
+            *position += (target - *position).clamp(-max_step, max_step);
+            self.smoothed_position_m = Some(*position);
+            return ActuatorCommand {
+                pilot_position_m: Some(*position),
+                elevator_rad: None,
+                rudder_rad: None,
+            };
+        }
         // Time-based flare: after the trigger, the altitude fed
         // to the inner law descends by time, not by perceived
         // altitude (see HumanParams::flare_time_ramp_s).
@@ -207,6 +266,11 @@ impl ControlLaw for HumanCgController {
             command.pilot_position_m.unwrap_or(0.0),
             self.params.position_step_m,
         );
+        // Non-step laws keep the established start (commanded
+        // position initialised at the first target); only the
+        // step scheduler starts from the actual body position.
+        // Changing this silently moved cg-human 276.3 -> 281.5 m
+        // in integration testing (2026-12-15).
         let position = self.commanded_position_m.get_or_insert(target);
         if (target - *position).abs() > self.params.deadband_m {
             let max_step = self.params.position_rate_mps * dt_s;
@@ -242,7 +306,73 @@ impl ControlLaw for HumanCgController {
 
 #[cfg(test)]
 mod tests {
-    use super::HumanParams;
+    use super::{HumanCgController, HumanParams};
+    use crate::control::ControlLaw;
+
+    /// Step schedule: cruise position held fixed regardless of
+    /// perceived state, one latched monotone step to the flare
+    /// position at the trigger, no return on ballooning.
+    #[test]
+    fn step_schedule_holds_then_steps_once_monotonically() {
+        use crate::control::TrimPoint;
+        use crate::control::laws::state_feedback::{AutoController, Gains};
+        use crate::control::{AlphaSource, EstimatedState};
+        let trim_table = vec![
+            TrimPoint {
+                speed_mps: 7.0,
+                pilot_position_m: -0.1,
+                pitch_rad: 0.05,
+                alpha_rad: 0.10,
+            },
+            TrimPoint {
+                speed_mps: 11.0,
+                pilot_position_m: 0.1,
+                pitch_rad: -0.02,
+                alpha_rad: 0.0,
+            },
+        ];
+        let params = HumanParams {
+            step_mode: 1.0,
+            step_cruise_position_m: 0.05,
+            step_flare_position_m: -0.15,
+            position_rate_mps: 0.05,
+            ..HumanParams::default()
+        };
+        let mut pilot = HumanCgController::new(
+            AutoController::with_gains(trim_table, 0.0, Gains::default()),
+            params,
+        );
+        let state = |altitude_m: f64| EstimatedState {
+            airspeed_mps: 9.0,
+            altitude_m,
+            pitch_rad: 0.0,
+            heading_rad: 0.0,
+            pitch_rate_rad_s: 0.0,
+            yaw_rate_rad_s: 0.0,
+            alpha_rad: Some(0.05),
+            alpha_source: AlphaSource::Direct,
+            sink_mps: 0.25,
+            headwind_mps: 0.0,
+            pilot_position_m: Some(0.05),
+        };
+        // Cruise: fixed at the scheduled position.
+        for _ in 0..100 {
+            let cmd = pilot.step(&state(6.0), 0.02);
+            assert_eq!(cmd.pilot_position_m, Some(0.05));
+        }
+        // Flare trigger: monotone movement to the flare
+        // position at the body rate, then held; ballooning
+        // back above the trigger does not reverse it.
+        let mut previous = 0.05;
+        for tick in 0..300 {
+            let altitude = if tick < 150 { 1.8 } else { 5.0 };
+            let pos = pilot.step(&state(altitude), 0.02).pilot_position_m.unwrap();
+            assert!(pos <= previous + 1e-12, "non-monotone {previous} -> {pos}");
+            assert!(previous - pos <= 0.05 * 0.02 + 1e-12);
+            previous = pos;
+        }
+        assert_eq!(previous, -0.15);
+    }
 
     #[test]
     fn cruise_smoothing_release_tune_keys() {

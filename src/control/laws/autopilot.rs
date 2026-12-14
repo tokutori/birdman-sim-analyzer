@@ -343,6 +343,19 @@ pub struct AutopilotParams {
     /// exit heading; without it an exit-heading offset is
     /// fought by the rudder for the whole flight.
     pub capture_launch_heading: f64,
+    /// Pitch-command low-pass tau inside the flare band (s);
+    /// 0 keeps the cruise tau (default). The flare outer
+    /// loop reads the sink estimate, whose noise the sink
+    /// gain connects to the pitch command; slowing only the
+    /// flare pitch command calms the float oscillation
+    /// without slowing launch/gust attitude recovery.
+    pub flare_pitch_command_tau_s: f64,
+    /// Sink-estimate low-pass tau for the flare sink term
+    /// (s); 0 disables (default). Filtering the sink input
+    /// keeps the sink gain's steady authority (downdraft
+    /// response) while removing estimator noise from the
+    /// pitch command.
+    pub flare_sink_tau_s: f64,
 }
 
 impl Default for AutopilotParams {
@@ -397,6 +410,8 @@ impl Default for AutopilotParams {
             maccready_cap_mps: 1.5,
             maccready_fade_m: 4.0,
             capture_launch_heading: 0.0,
+            flare_pitch_command_tau_s: 0.0,
+            flare_sink_tau_s: 0.0,
         }
     }
 }
@@ -456,6 +471,8 @@ impl AutopilotParams {
             "ap-maccready-cap" => self.maccready_cap_mps = value.clamp(0.0, 4.0),
             "ap-maccready-fade" => self.maccready_fade_m = value.clamp(0.1, 20.0),
             "ap-capture-heading" => self.capture_launch_heading = value.clamp(0.0, 1.0),
+            "ap-theta-tau-flare" => self.flare_pitch_command_tau_s = value.clamp(0.0, 3.0),
+            "ap-sink-tau" => self.flare_sink_tau_s = value.clamp(0.0, 3.0),
             _ => return false,
         }
         true
@@ -517,6 +534,8 @@ pub struct ElevatorAutopilot {
     /// Slow-filtered excess energy-height decay (m/s) for the
     /// MacCready speed-to-fly term.
     maccready_excess_mps: f64,
+    /// Low-passed sink estimate for the flare sink term.
+    flare_sink_lp_mps: Option<f64>,
 }
 
 impl ElevatorAutopilot {
@@ -557,6 +576,7 @@ impl ElevatorAutopilot {
             pitch_command_rate_rad_s: 0.0,
             elapsed_s: 0.0,
             maccready_excess_mps: 0.0,
+            flare_sink_lp_mps: None,
         }
     }
 
@@ -583,6 +603,10 @@ impl ElevatorAutopilot {
 }
 
 impl ControlLaw for ElevatorAutopilot {
+    fn preset_elevator_rad(&mut self, elevator_rad: f64) {
+        self.previous_elevator_rad = elevator_rad.clamp(-ELEVATOR_LIMIT_RAD, ELEVATOR_LIMIT_RAD);
+    }
+
     fn alpha_guard_threshold_rad(&self) -> f64 {
         self.last_guard_threshold_rad
     }
@@ -723,9 +747,12 @@ impl ControlLaw for ElevatorAutopilot {
             let entry = ((self.params.flare_start_altitude_m + 0.5 - lead_altitude_m) / 0.5)
                 .clamp(0.0, 1.0);
             let entry_weight = entry * entry * (3.0 - 2.0 * entry);
+            let sink_lp = self.flare_sink_lp_mps.get_or_insert(input.sink_mps);
+            let sink_alpha = dt_s / (self.params.flare_sink_tau_s + dt_s);
+            *sink_lp += sink_alpha * (input.sink_mps - *sink_lp);
             pitch_command_raw += entry_weight
                 * self.params.sink_pitch_gain_rad_per_mps
-                * (input.sink_mps - sink_command_mps);
+                * (*sink_lp - sink_command_mps);
         }
         // Speed-floor protection (cruise band): a theta bias can
         // hide a stall from both the attitude loop and the alpha
@@ -745,7 +772,16 @@ impl ControlLaw for ElevatorAutopilot {
         // Pitch-command low-pass: outer-loop noise and estimation
         // steps reach the elevator only through this filter.
         let pitch_command = self.pitch_command_rad.get_or_insert(pitch_command_raw);
-        let alpha = dt_s / (self.params.pitch_command_tau_s + dt_s);
+        let pitch_tau_s = if self.params.flare_pitch_command_tau_s > 0.0 {
+            let entry = ((self.params.flare_start_altitude_m + 0.5 - lead_altitude_m) / 0.5)
+                .clamp(0.0, 1.0);
+            let weight = entry * entry * (3.0 - 2.0 * entry);
+            self.params.pitch_command_tau_s
+                + weight * (self.params.flare_pitch_command_tau_s - self.params.pitch_command_tau_s)
+        } else {
+            self.params.pitch_command_tau_s
+        };
+        let alpha = dt_s / (pitch_tau_s + dt_s);
         *pitch_command += alpha * (pitch_command_raw - *pitch_command);
         let pitch_command = *pitch_command;
         if let Some(previous) = self.previous_pitch_command_rad {
@@ -1080,6 +1116,8 @@ mod tests {
             ("ap-guard-pitch-floor-launch", -0.03),
             ("ap-ktheta-nosedown-launch", 1.0),
             ("ap-kq-launch", 0.75),
+            ("ap-theta-tau-flare", 0.6),
+            ("ap-sink-tau", 0.5),
         ] {
             assert!(params.apply_tune(key, value), "{key}");
         }

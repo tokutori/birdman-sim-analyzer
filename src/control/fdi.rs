@@ -561,6 +561,10 @@ impl SensorGuardController {
 }
 
 impl FlightController for SensorGuardController {
+    fn preset_elevator_rad(&mut self, elevator_rad: f64) {
+        self.inner.preset_elevator_rad(elevator_rad);
+    }
+
     fn step(&mut self, observation: &Observation, dt_s: f64) -> Option<ActuatorCommand> {
         match observation {
             Observation::Sensors(frame) => {
@@ -620,6 +624,15 @@ pub struct DetectorParams {
     pub early_correlation: f64,
     pub signature_ticks: u32,
     pub min_demand_variance: f64,
+    /// Lag (s) for the pitch-acceleration difference.
+    /// 0 keeps the tick-to-tick difference, which
+    /// amplifies gyro noise by 1/dt; a lagged difference
+    /// band-limits the regression input (stage 25:
+    /// reversed wiring plus high sensor noise).
+    pub q_dot_lag_s: f64,
+    /// Active doublet probe amplitude (rad); 0 disables.
+    /// Overrides the constructor probe flag when set.
+    pub probe_amplitude_rad: f64,
 }
 
 impl Default for DetectorParams {
@@ -629,6 +642,8 @@ impl Default for DetectorParams {
             early_correlation: EARLY_MIN_CORRELATION,
             signature_ticks: SIGNATURE_TICKS,
             min_demand_variance: MIN_DEMAND_VARIANCE,
+            q_dot_lag_s: 0.0,
+            probe_amplitude_rad: 0.0,
         }
     }
 }
@@ -784,10 +799,21 @@ impl ReversalDetectorController {
             if dt <= 0.0 {
                 continue;
             }
-            let q_dot = (q - window[0].2) / dt;
-            // Demand issued ALIGN_DELAY_S before this
-            // acceleration sample.
-            let demand = self.demand_at(t - ALIGN_DELAY_S);
+            let lag = self.params.q_dot_lag_s;
+            let (q_dot, demand_time) = if lag > dt {
+                // Band-limited acceleration: difference over
+                // the lag, centred at t - lag/2. Tick
+                // differences amplify gyro noise by 1/dt,
+                // which destroys the regression under the
+                // reversed-plus-noise composite fault.
+                let Some(q_lag) = self.q_at(t - lag) else {
+                    continue;
+                };
+                ((q - q_lag) / lag, t - 0.5 * lag - ALIGN_DELAY_S)
+            } else {
+                ((q - window[0].2) / dt, t - ALIGN_DELAY_S)
+            };
+            let demand = self.demand_at(demand_time);
             sum_d += demand;
             sum_a += q_dot;
             sum_dd += demand * demand;
@@ -813,6 +839,15 @@ impl ReversalDetectorController {
         Some((covariance / variance, correlation))
     }
 
+    fn q_at(&self, time_s: f64) -> Option<f64> {
+        let index = self.history.partition_point(|(t, _, _)| *t <= time_s);
+        if index == 0 {
+            None
+        } else {
+            Some(self.history[index - 1].2)
+        }
+    }
+
     fn demand_at(&self, time_s: f64) -> f64 {
         // History is time-ordered; the demand is piecewise
         // constant between controller updates. Binary search:
@@ -829,6 +864,11 @@ impl ReversalDetectorController {
 }
 
 impl FlightController for ReversalDetectorController {
+    fn preset_elevator_rad(&mut self, elevator_rad: f64) {
+        self.held_elevator_rad = elevator_rad;
+        self.inner.preset_elevator_rad(elevator_rad);
+    }
+
     fn step(&mut self, observation: &Observation, dt_s: f64) -> Option<ActuatorCommand> {
         self.time_s += dt_s;
         let pitch_rate = match observation {
@@ -844,7 +884,7 @@ impl FlightController for ReversalDetectorController {
             }
             self.history
                 .push((self.time_s, self.held_elevator_rad, pitch_rate));
-            let cutoff = self.time_s - WINDOW_S - ALIGN_DELAY_S - 0.1;
+            let cutoff = self.time_s - WINDOW_S - ALIGN_DELAY_S - self.params.q_dot_lag_s - 0.1;
             self.history.retain(|(t, _, _)| *t >= cutoff);
         } else {
             // Dead IMU: drop the regression history so a
@@ -881,16 +921,23 @@ impl FlightController for ReversalDetectorController {
             }
         }
         let mut command = self.inner.step(observation, dt_s)?;
-        if self.probe && self.detected_at_s.is_none() {
+        let probe_amplitude = if self.params.probe_amplitude_rad > 0.0 {
+            self.params.probe_amplitude_rad
+        } else if self.probe {
+            0.03
+        } else {
+            0.0
+        };
+        if probe_amplitude > 0.0 && self.detected_at_s.is_none() {
             // Known doublet, nose-down leg first (alpha
             // margin): +-0.03 rad for 0.3 s each from
             // t = 0.3 s. The regression above sees the
             // issued demand, so the sign becomes decidable
             // within the early window.
             let probe_rad = if (0.3..0.6).contains(&self.time_s) {
-                0.03
+                probe_amplitude
             } else if (0.6..0.9).contains(&self.time_s) {
-                -0.03
+                -probe_amplitude
             } else {
                 0.0
             };
@@ -1208,6 +1255,67 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn lagged_difference_detects_reversal_under_gyro_noise() {
+        // Stage 25: tick differences amplify gyro noise by
+        // 1/dt and destroy the regression (reversed wiring
+        // plus high sensor noise). A lagged difference
+        // band-limits q_dot and must still detect the
+        // reversal without tripping on correct wiring.
+        struct SquareLaw {
+            t: f64,
+        }
+        impl FlightController for SquareLaw {
+            fn step(&mut self, _observation: &Observation, dt_s: f64) -> Option<ActuatorCommand> {
+                self.t += dt_s;
+                let elevator = if (self.t * 2.0) as i64 % 2 == 0 {
+                    0.05
+                } else {
+                    -0.05
+                };
+                Some(ActuatorCommand {
+                    pilot_position_m: None,
+                    elevator_rad: Some(elevator),
+                    rudder_rad: None,
+                })
+            }
+        }
+        for sign in [4.0, -4.0] {
+            let params = DetectorParams {
+                q_dot_lag_s: 0.2,
+                ..DetectorParams::default()
+            };
+            let mut detector =
+                ReversalDetectorController::new(Box::new(SquareLaw { t: 0.0 })).with_params(params);
+            let mut q = 0.0_f64;
+            let mut delay_line: Vec<f64> = vec![0.0; 15];
+            for i in 0..400_u64 {
+                // Deterministic gyro noise, +-0.05 rad/s.
+                let noise = ((i.wrapping_mul(2_654_435_761) % 1000) as f64 / 1000.0 - 0.5) * 0.1;
+                let mut f = frame();
+                f.pitch_rate_rad_s = q + noise;
+                let command = detector
+                    .step(&Observation::Sensors(f), 0.01)
+                    .expect("command");
+                delay_line.push(command.elevator_rad.unwrap_or(0.0));
+                let applied = delay_line.remove(0);
+                q += sign * applied * 0.01;
+                q *= 0.999;
+            }
+            if sign > 0.0 {
+                assert!(
+                    detector.detected_at_s().is_some(),
+                    "lagged regression detects reversal under noise"
+                );
+            } else {
+                assert!(
+                    detector.detected_at_s().is_none(),
+                    "lagged regression never trips on correct wiring"
+                );
+            }
+        }
+    }
+
     #[test]
     fn dead_reckoning_propagates_altitude_on_total_loss() {
         let mut guard =

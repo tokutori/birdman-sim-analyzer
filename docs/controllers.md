@@ -945,3 +945,640 @@ the quiet balanced default.
   reproduces the established numbers exactly; a 90 deg
   stage2 autopilot run reproduces the 0 deg distance
   (455.3 m) with the projection along the new heading.
+
+### Quiet division stage 24 (2026-12-14): command slew on exp06-g0110
+
+Custom exit, MC60, mean / p10 / stall / travel / qHF.
+Current-code baseline exp06-g0110: training
+310.4 / 176.0 / 1 / 28.6 / 0.741, validation
+311.9 / 211.0 / 3 / 28.4 / 0.710, test
+339.9 / 220.5 / 6 / 29.0 / 0.680.
+
+Candidates on exp06-g0110 (training): energy-k 0.04
+306.4 / 170.4 / 2 / 32.4 / 0.775 (rejected: louder);
+lambda 0.55 308.6 / 174.8 / 1 / 27.2 / 0.725 (mild
+trade); flare lambda 0.68 309.3 / 176.7 / 1 / 30.2 /
+0.773 (rejected); ktheta 0.75 identical to baseline
+(exp-decay inner loop overrides pitch gain); slew
+0.06 303.4 / 172.1 / 1 / 18.7 / 0.636 (mean cost
+7 m); **slew 0.08 309.5 / 176.0 / 1 / 23.6 / 0.692**.
+
+Slew 0.08 seed separation: validation
+312.0 / 210.4 / 5 / 22.7 / 0.669, test
+337.9 / 221.1 / 6 / 24.1 / 0.651. Travel falls about
+17-20% and qHF about 4-7% in every set at equal p10;
+mean within 2 m; stall equal except validation
+3 -> 5/60. Formalized by name as
+`elevator-autopilot-exp06-g0110-slew008`, the quiet
+variant; defaults unchanged, existing variants
+preserved.
+
+### Quiet division stage 26 (2026-12-15): chasing turb181
+
+The quiet lineage kept its exp06 inner loop (lambda 0.6,
+guard 0.110 rad, slew 0.08 rad/s) and transplanted only
+outer-loop and protection traits from the turb lineage,
+behind the same FDI wrapper as turb124 with
+launch-heading capture. Custom exit (8.0 m/s, 11.0 m,
+-5 deg, headwind 2 m/s), ideal / stage2 single runs:
+
+| variant | ideal dist/travel | stage2 dist/travel | cruise airspeed std ideal/stage2 |
+|---|---|---|---|
+| exp06-g0110-slew008 (base) | 345.1 m / 5.5 deg | 349.1 m / 9.5 deg | 0.458 / 0.321 m/s |
+| quiet1: cruise 8.7 + protection | 340.4 m / 6.2 deg | 348.4 m / 6.9 deg | 0.111 / 0.081 m/s |
+| quiet5: quiet1 + MacCready/ksink/energy | 341.7 m / 6.2 deg | 338.8 m / 9.1 deg | 0.096 / 0.076 m/s |
+| turb181 (rival) | 343.6 m / 10.4 deg | 348.2 m / 23.8 deg | — |
+
+Mechanism: the exp06 default cruise 9.35 m/s leaves a
+phugoid (cruise airspeed std 0.46 m/s ideal, the
+altitude/airspeed oscillation visible in graphs despite
+low elevator HF); cruise 8.7 m/s damps it (std
+0.11 m/s) at about 5 m of ideal distance. The protection
+transplant (excursion-relaxed slew 0.3, speed-floor gain
+0.12, guard floor cap 0.03 rad, guard pitch floor
+-0.14 rad, launch nose-down stiffening) recovers the
+stage2 distance to 348.4 m, above turb181, at 29% of
+its elevator travel; qHF 0.255 against 0.623 deg/s.
+Cruise 8.5 damps further (std 0.047) but costs another
+2 m; 8.9 reopens the phugoid (std 0.201). Energy,
+MacCready, ksink, lambda 0.7, flare lambda 0.75 and
+slew 0.10 additions on quiet1 all lower the stage2
+distance and are preserved as quiet2/quiet3/quiet5
+survival entrants, not adopted as the quiet headline.
+
+MC60 stage3 training: quiet1 mean 313.1 m, p10
+167.1 m, stall 5/60, travel 20.9 deg, qHF 0.541;
+quiet5 311.3 / 166.2 / 2 / 29.7 / 0.638; turb181
+314.3 / 166.1 / 9 (travel not recorded in stage 25);
+base slew008 309.5 / 176.0 / 1 / 23.6.
+
+Formalized by name as
+`elevator-autopilot-exp06-g0110-slew008-cruise87`
+(quiet1 recipe; named form reproduces the tune recipe
+exactly in ideal and stage2 single runs). Defaults
+unchanged, existing variants preserved.
+### Distance division: cruise 8.5 variant (2026-12-14)
+
+Custom exit (8.0 m/s, 11.0 m, -5 deg, headwind 2 m/s),
+MC60 mean / p10 / stall exceedance / travel. Candidates on
+slew015 (training): energy-k 0.04 + ktheta 0.75 (the
+turb155 tune) 316.3 / 171.7 / 3 / 67.1; cruise speed
+8.5 m/s 316.8 / 172.2 / 3 / 52.5; both combined
+317.0 / 170.8 / 6 / 63.2; base slew015 re-measured
+313.6 / 173.9 / 3 / 55.8. Cruise 8.5 was confirmed on
+the held-out seed sets: validation 329.2 / 195.9 / 10 /
+54.8 against base 320.0 / 215.6 / 7 / 57.3; test
+351.6 / 201.9 / 11 / 53.5 against base 349.0 / 217.6 /
+8 / 58.4. Mean rises on all three seed sets
+(+3.2 / +9.2 / +2.6 m) and travel falls, but p10 falls
+on validation/test and stall exceedance rises there:
+a mean-leaning trade, not a dominance. Formalized as
+the named variant `elevator-autopilot-slew015-cruise85`
+(distance-division mean candidate); slew015 remains the
+tail-safer distance form. The energy/ktheta additions
+buy mean with travel and stall and are not adopted here.
+
+### Distance division: turb-element transplant (2026-12-15)
+
+The 250 m division (turb) elements were transplanted onto
+the distance form one at a time and in combination.
+Screening is custom exit (8.0 m/s, 11.0 m, -5 deg,
+headwind 2 m/s), MC30 training, mean / p10 / stall
+exceedance / travel; base cruise85 is
+303.5 / 172.2 / 3 / 47.5. Single elements are mostly
+inert: launch pack 303.4, vfloor gain 303.4, slew-relax
+303.4, MacCready 304.0, ksink 304.1 (travel 55.7),
+energy-k + ktheta 304.5 (travel 57.3), kq 0.35
+304.4 (travel 35.8), guard pack (guard floor cap
+0.03 rad + guard pitch floor -0.14 rad) 305.9 / 173.1 /
+3 / 40.5. The full turb84 tune without the FDI wrapper
+is 312.4 / 175.0 / 5 / 47.3 and the full turb170 tune
+310.7 / 172.2 / 5 / 58.5: the gain is in the
+combination, not in any single element. Guard pack +
+kq is 311.6 / 172.8 / 4 / 32.3; adding ksink 0.24 +
+MacCready 2.0 is 312.4 / 174.6 / 4 / 44.9 at cruise
+8.5 and 316.9 / 176.7 / 4 / 48.2 at cruise 8.7
+(cruise 8.9 falls back to 309.0 mean with p10 178.6;
+guard+kq alone peaks at cruise 8.5). Setting ksink to
+0 inside the full tune collapses the mean to 297.9
+(travel 18.2): the sink term carries much of the
+combination gain.
+
+Confirmed at MC60 on all three seed sets against
+cruise85 (training 316.8 / 172.2 / 3 / 52.5,
+validation 329.2 / 195.9 / 10 / 54.8, test
+351.6 / 201.9 / 11 / 53.5):
+
+- `elevator-autopilot-slew015-guardkq-cruise87`
+  (guard pack + kq 0.35 + ksink 0.24 + MacCready 2.0 +
+  cruise 8.7): training 327.2 / 176.7 / 7 / 47.6,
+  validation 340.9 / 215.9 / 10 / 51.3, test
+  370.1 / 226.0 / 17 / 52.0. Mean +10.4 / +11.7 /
+  +18.5 m and p10 up on every seed set; stall
+  exceedance rises on training/test. The new
+  distance-division mean form.
+- `elevator-autopilot-slew015-guardkq-cruise85`
+  (guard pack + kq 0.35 + cruise 8.5): training
+  323.3 / 172.8 / 8 / 33.0, validation
+  339.6 / 212.4 / 12 / 35.0, test
+  368.4 / 220.1 / 18 / 35.9. Mean +6.5 / +10.4 /
+  +16.8 m with travel about 15 deg below cruise85:
+  the quieter transplant, preserved beside the
+  cruise87 form. slew015 and cruise85 remain
+  selectable; neither is replaced.
+### Distance lineage vs turb181: cruise87-slew009 (2026-12-15)
+
+The distance lineage was pushed to catch turb181 (stage
+25) without adopting its FDI wrapper. Screening on the
+custom exit (8.0 m/s, 11.0 m, -5 deg, headwind 2 m/s)
+priced cruise speed, slew, energy-k, ktheta, ksink,
+MacCready, vfloor, guard and flare smoothing on
+slew015/cruise85. ksink and energy-k buy ideal distance
+but cost stage2 travel; the winning axis is cruise speed
+up plus command slew down. Formalized as
+`elevator-autopilot-cruise87-slew009` (cruise 8.7 m/s,
+slew 0.09 rad/s); all earlier variants are preserved.
+
+Same-condition comparison (distance / travel / q HF):
+
+| form | ideal | stage2 | MC60 training mean/p10/stall/travel |
+|---|---|---|---|
+| slew015 | 348.2 / 6.9 / 0.274 | 347.8 / 26.6 / 0.434 | 313.6 / 173.9 / 3 / 55.8 |
+| cruise85 | 342.8 / 6.3 / 0.249 | 346.3 / 21.4 / 0.332 | 316.8 / 172.2 / 3 / 52.5 |
+| turb181 (tune, no FDI) | 343.6 / 10.4 / 0.474 | 348.2 / 23.8 / 0.623 | 314.3 / 166.1 / 9 / - |
+| cruise87-slew009 | 344.4 / 5.8 / 0.240 | 350.8 / 11.0 / 0.258 | 317.7 / 176.1 / 4 / 33.2 |
+
+Validation MC60 for cruise87-slew009: mean 327.6 m,
+stall 11/60, travel 34.4 deg, against cruise85
+329.2 / 195.9 / 10 / 54.8. The mean edge over cruise85
+does not reproduce on validation; the travel reduction
+(-37%) and the stage2 distance/quiet lead over turb181
+do. Survival-250 L90 remains turb181's ground: without
+the FDI wrapper this lineage does not contest fault
+axes. The contest is therefore split - distance/quiet
+here, fault robustness in the turb lineage.
+### Quiet division stage 25 (2026-12-15): turb transplants on slew008
+
+Custom exit, MC60, mean / p10 / stall / travel / qHF.
+Baseline slew008: training 309.5 / 176.0 / 1 / 23.6 /
+0.692, validation 312.0 / 210.4 / 5 / 22.7 / 0.669,
+test 337.9 / 221.1 / 6 / 24.1 / 0.651. Each turb170
+element was transplanted singly (training): cruise
+8.5 m/s 300.4 / 166.2 / 8 / 23.3 / 0.731 (rejected:
+stall collapse under the slow exp inner loop);
+MacCready k 2.0 310.4 / 176.6 / 1 / 24.2 / 0.699
+(mild mean gain, louder); ksink 0.24 309.2 / 176.4 /
+1 / 27.8 / 0.782 (rejected: louder); vfloor gain 0.12
+309.3 / 176.1 / 1 / 23.9 / 0.700 (inert); guard-floor
+cap 0.03 + pitch floor -0.14 310.3 / 171.9 / 1 /
+21.7 / 0.596 (quieter, mean up); nosedown/launch
+gains 307.9 / 171.9 / 1 / 21.9 / 0.605 (quieter,
+mean down); kq 0.35 290.9 / 154.1 / 4 / 12.7 / 0.671
+(rejected: the exp loop already sets the rate demand);
+slew relax 0.3 308.5 / 171.9 / 1 / 25.9 / 0.707
+(rejected: louder); DOB limit 0.14 292.5 / 154.8 /
+4 / 28.1 / 0.871 (rejected). Energy-k and ktheta
+were already priced at stage 24 (louder / inert).
+
+Guard-cap tightening: soft (0.05 / -0.10) 307.9 /
+171.9 / 1 / 22.2 / 0.612; hard (0.02 / -0.18) 311.6 /
+171.9 / 1 / 21.2 / 0.586; harder (0.01 / -0.22)
+312.6 / 172.0 / 2 / 21.2 / 0.581. Adding MacCready
+to hard: 312.1 / 172.4 / 1 / 21.8 / 0.595 training,
+but test p10 falls to 207.1 with stall 9, so
+MacCready is not carried. Intermediate cap
+(0.025 / -0.16): 311.2 / 171.9 / 1 / 21.5 / 0.590,
+311.5 / 210.1 / 4 / 21.1 / 0.623, 342.7 / 221.1 /
+8 / 23.6 / 0.628 — no advantage over hard.
+
+Hard guard cap seed separation: validation 312.0 /
+210.1 / 4 / 21.0 / 0.620, test 343.6 / 221.1 / 9 /
+23.4 / 0.625. Mean is equal or higher in every set
+and travel / qHF fall about 3-10% / 4-15% in every
+set; the costs are training p10 -4.1 m and test
+stall 6 -> 9/60. Formalized by name as
+`elevator-autopilot-exp06-g0110-slew008-guard02`,
+the quiet variant; slew008 and all earlier variants
+preserved, defaults unchanged. Data:
+`~/workspace/flight-graphs/quiet25-20261215/`.
+### Stage 24: distance and quiet divisions re-evaluated (2026-12-14)
+
+Custom exit (8.0 m/s, 11.0 m, -5 deg, headwind 2 m/s),
+stage3 Monte Carlo 60; mean / p10 [m] / stall exceedance /
+mean elevator travel [deg]. Baselines re-measured at
+`93e948f` (after the verified-defect fixes, so they differ
+from the README table, which predates them): distance
+champion slew015 training 313.6 / 173.9 / 3 / 55.8
+(documented 313.7 / 182.2 / 4 / 56.8), quiet exp06-g0110
+training 310.4 / 176.0 / 1 / 28.6 (documented
+307.3 / 170.9 / 1 / 27.6). All comparisons below are
+against the re-measured baselines within the same seed set.
+
+Distance candidates on slew015 (training):
+
+| candidate | mean / p10 / stall / travel |
+|---|---|
+| slew015 (base) | 313.6 / 173.9 / 3 / 55.8 |
+| slew 0.125 | 312.1 / 173.4 / 3 / 45.7 |
+| slew 0.20 | 313.3 / 174.7 / 3 / 71.9 |
+| exp lambda 0.8, ff 0 | 314.7 / 175.1 / 3 / 48.8 |
+| exp lambda 0.7, ff 0 | 311.3 / 175.5 / 2 / 43.4 |
+| flare start 3.25 m | 314.9 / 173.8 / 3 / 57.6 |
+| flare speed 7.0 m/s | 317.1 / 182.3 / 5 / 57.0 |
+| slew-relax max 0.30 | 316.1 / 173.5 / 3 / 58.3 |
+| MacCready k 1.0 | 313.6 / 174.1 / 3 / 56.4 |
+| guard 0.120 rad | 316.8 / 174.0 / 3 / 56.1 |
+| exp lambda 0.8 + flare speed 7.0 | 314.7 / 175.2 / 3 / 49.2 |
+| flare speed 7.0 + guard 0.110 | 314.0 / 182.2 / 4 / 56.5 |
+| flare speed 7.0 + flare start 3.25 | 315.2 / 181.7 / 5 / 57.9 |
+
+Per-run diffs against the base show the training mean
+gains of flare speed 7.0, slew-relax and guard 0.120 are
+dominated by one long-flight draw (run 19: 497.6 m base,
+652-654 m under those candidates, +2.6 m of mean from a
+single run). Flare speed 7.0 also gains broadly (9 runs
+up > 0.5 m, 1 down; p10 +8.4 m), so it and the
+exp-lambda-0.8 combination (Pareto on all four training
+metrics) went to seed separation:
+
+| variant | training | validation | test |
+|---|---|---|---|
+| slew015 | 313.6/173.9/3/55.8 | 320.0/215.6/7/57.3 | 349.0/217.6/8/58.4 |
+| slew015 + flare speed 7.0 | 317.1/182.3/5/57.0 | 324.2/216.9/8/58.6 | 349.0/217.6/8/58.7 |
+| slew015 + exp lambda 0.8 + flare speed 7.0 | 314.7/175.2/3/49.2 | 319.2/215.3/8/48.4 | 347.7/219.9/9/52.7 |
+
+The flare-speed training p10 gain does not replicate
+(+1.3 m validation, 0 test) and stall worsens in
+training/validation (+2/+1) for a test mean gain of
+zero; not adopted as the distance champion, preserved as
+a tune recipe (`--tune ap-flare-speed=7.0` on slew015).
+The exp-lambda combination is distance-neutral
+(mean +1.1 / -0.8 / -1.3 m) with travel down 6-9 deg in
+every set and stall +1 in validation/test: a balanced
+recipe, not a distance update. **slew015 remains the
+distance champion.**
+
+Quiet candidates on exp06-g0110 (training; qHF is the
+> 0.5 Hz pitch-rate RMS [deg/s]):
+
+| candidate | mean / p10 / stall / travel / qHF |
+|---|---|
+| exp06-g0110 (base) | 310.4 / 176.0 / 1 / 28.6 / 0.741 |
+| lambda 0.55 | 308.6 / 174.8 / 1 / 27.2 / 0.725 |
+| lambda 0.65 | 310.0 / 175.8 / 1 / 29.7 / 0.757 |
+| flare lambda 0.68 | 309.3 / 176.7 / 1 / 30.2 / 0.773 |
+| slew 0.08 | 309.5 / 176.0 / 1 / 23.6 / 0.692 |
+| guard 0.1125 | 310.5 / 176.4 / 1 / 27.9 / 0.732 |
+| theta tau 0.35 s | 310.3 / 175.4 / 1 / 26.5 / 0.718 |
+| kq 0.65 | 310.3 / 174.7 / 1 / 23.1 / 0.708 |
+| flare speed 7.3 m/s | 308.7 / 175.9 / 1 / 27.9 / 0.735 |
+| slew 0.08 + kq 0.65 | 308.7 / 174.9 / 1 / 19.7 / 0.663 |
+| slew 0.08 + guard 0.1125 | 309.8 / 176.4 / 1 / 23.4 / 0.684 |
+| kq 0.65 + guard 0.1125 | 311.0 / 174.9 / 1 / 23.2 / 0.699 |
+| slew 0.08 + kq 0.65 + guard 0.1125 | 310.4 / 174.9 / 1 / 19.8 / 0.655 |
+
+Seed separation for the two quiet finalists:
+
+| variant | training | validation | test |
+|---|---|---|---|
+| exp06-g0110 | 310.4/176.0/1/28.6 | 311.9/211.0/3/28.4 | 339.9/220.5/6/29.0 |
+| slew 0.08 + guard 0.1125 | 309.8/176.4/1/23.4 | 312.0/211.4/5/22.5 | 339.4/221.1/6/24.1 |
+| slew 0.08 + kq 0.65 + guard 0.1125 | 310.4/174.9/1/19.8 | 310.8/209.8/4/19.0 | 337.4/207.0/8/20.0 |
+
+The triple combination cuts travel 31% but test p10
+falls 13.5 m and stall rises in validation/test
+(+1/+2); it is an ultra-quiet trade, preserved as a tune
+recipe, not the quiet champion. Slew 0.08 + guard 0.1125
+holds mean (-0.6 / +0.1 / -0.5 m), improves p10 in all
+three sets (+0.4 / +0.4 / +0.6 m) and cuts travel about
+18% (qHF -7%) in every set, at a validation stall cost
+of 5/60 against 3/60 (training/test equal; 12/180
+against 10/180 overall). That is a quiet-division
+update: formalized by name as
+`elevator-autopilot-exp06-slew008-g01125` (exp lambda
+0.6, ff 0, command slew 0.08 rad/s, guard 0.1125 rad).
+exp06-g0110 and all other established variants are
+preserved unchanged; defaults are unchanged.
+### Human CG + damper: time-ramp flare frontier (2026-12-14)
+
+The quiet human configuration (cruise-only smoothing
+tau 0.3 s / release 3.0 m, damper command slew 2 deg/s)
+was re-measured after the 2026-12-12 defect fixes, and
+the time-based flare ramp (`human-flare-ramp` /
+`human-flare-floor`, formerly a reference-only override
+on `cg-human-tuned`) was priced on top of it. Custom
+exit, stage-3 Monte Carlo; screening MC30 training,
+confirmation MC60 on all three seed sets. Data:
+`~/workspace/flight-graphs/cg-human-damper-20261214b/`.
+
+Screening (MC30 training, mean / p10 / stall exceedance;
+base 246.4 / 131.0 / 1): ramp 8 s to floor 1.45 m gains
+mean +15.2 m and p10 +10.4 m but stall exceedance rises
+to 7/30 — the slow float is bought past the stall break,
+the same failure the floor was raised against on
+`cg-human-tuned`. The frontier is the floor: 1.55-1.60 m
+gives 257.4-257.8 / 141.4 / 3, floor 1.70 m gives
+248.8 / 131.0 / 1. Alpha-guard scale x3-x5 trims one
+exceedance at about 1 m of mean (guard scale alone,
+without the ramp, is inert: bit-identical to base).
+Human gain 0.3 / 0.5, body rate 0.04 / 0.07 m/s and
+deadband 0.02 m do not dominate base (deadband 0.02 is
+the quiet/stall-leaning point: 241.0 / 129.0 / 0, travel
+5.3 deg, qHF 0.629 against base 5.7 / 0.684).
+
+Confirmation (MC60, mean / p10 / stall / travel):
+
+| config | training | validation | test |
+|---|---|---|---|
+| base (slew2 + smoothing) | 256.3/131.0/3/6.4 | 256.1/176.6/4/6.0 | 275.5/174.2/4/6.3 |
+| ramp10 floor1.60 guardx3 | 264.4/131.0/3/6.5 | 256.3/167.5/6/6.1 | 279.3/174.2/4/6.4 |
+| ramp8 floor1.60 guardx5 | 266.0/141.4/4/6.6 | 257.7/167.6/6/6.1 | 281.7/174.2/5/6.5 |
+
+The ramp raises mean on every seed set (+0.2 to
++9.7 m) at equal activity and HF, but p10 does not
+replicate outside training and total stall exceedance
+rises (base 11/180, ramp10 13/180, ramp8-guard5
+15/180). It is therefore formalized as the named
+distance-leaning variant `cg-human-damper-ramp10`
+(smoothing + slew 2 deg/s + ramp 10 s to floor 1.60 m
++ alpha-guard x3 preset; `--tune` overrides still
+win), not as a default change: `cg-human-damper`
+defaults and every earlier variant remain selectable
+unchanged. Low floors (1.45-1.50 m) are rejected on
+stall exceedance despite the largest mean gain.
+
+### Human CG + damper chasing turb (`cg-human-damper-chase`, 2026-12-15)
+
+The CG lineage was improved by transplanting turb
+elements into `cg-human-damper-ramp10`, pricing each on
+custom exit, stage3 Monte Carlo (screening MC30
+training; base ramp10 255.4 / 131.0 / 1, mean / p10 /
+stall exceedance). The largest single transplant is the
+turb cruise schedule: `sf-cruise-speed=8.5` alone gives
+271.9 / 164.1 but stall exceedance 9/30 — the slower
+cruise flies at higher alpha and gusts cross the break.
+Flare speed 7.5, human gain 0.25 and alpha-guard x10
+each help; stronger damper gain (kq 0.35-0.5) hurts.
+Damper assist terms were added (`damper-assist-*`,
+default off, existing variants unchanged): speed and
+sink assist are positive feedback through the delayed
+human loop and are rejected (mean 218-244, stall
+22/30); a guard-capped alpha assist (gain 0.5, cap
+0.03 rad, pitch-floor fade, the turb3 guard transplant)
+and a small attitude assist (gain 0.05) recover stall
+margin (theta 0.1 alone: stall 0/30 at mean 268.0).
+Vertical-fusion estimator (the autopilot preset) also
+helps this lineage.
+
+Adopted preset `cg-human-damper-chase`: ramp10 recipe
+plus cruise 8.5, flare speed 7.5, human gain 0.25,
+alpha-guard x10, assist alpha 0.5, assist theta 0.05,
+vertical estimator; `--tune` overrides still win, and
+the named variant reproduces the tune recipe exactly
+(MC30 274.5 / 142.5 / 2, travel 7.1 deg, qHF 0.621).
+Confirmation MC60 (mean / p10 / stall / travel):
+
+| config | training | validation | test |
+|---|---|---|---|
+| ramp10 | 264.4/131.0/3/6.5 | 256.3/167.5/6/6.1 | 279.3/174.2/4/6.4 |
+| chase | 287.6/142.5/8/7.5 | 286.2/173.3/10/7.2 | 311.3/192.7/8/7.0 |
+
+Mean rises +23 to +32 m and p10 rises on every seed
+set, at roughly equal elevator travel and qHF
+(0.62-0.67 deg/s); stall exceedance rises (26/180
+against 13/180) and remains the price. Against
+turb181 (MC60 training mean 314.3, p10 166.1, stall
+9/60, travel 23.8 deg) the CG lineage still trails by
+about 27 m mean and 24 m p10, with one third of the
+elevator travel: it has closed roughly half the gap
+from ramp10, not caught up. Data:
+`~/workspace/flight-graphs/cg-chase-20261215/`.
+### Human CG + damper: turb-line transplants (2026-12-15)
+
+Elements that carried the turb line (cruise-speed
+settling, sink damping, damper gain, exponential-decay
+target) were transplanted onto `cg-human-damper-ramp10`
+and priced at custom exit, stage-3 Monte Carlo,
+MC30 training (mean / p10 / stall exceedance / travel;
+base ramp10 recipe 255.4 / 131.0 / 1 / 5.8). Data:
+`~/workspace/flight-graphs/cg-turb-transplant-20261215/`.
+
+Cruise speed is the live axis, as in turb84: 8.5 m/s
+gives 271.9 / 164.1 / 9 / 7.6 and 9.0 m/s gives
+265.5 / 143.6 / 4 / 6.8, while 9.5 m/s falls below
+base (249.4 / 125.4 / 2). The mean and p10 gains are
+bought with stall exceedance in the slow float;
+raising the flare floor to 1.70 m at cruise 9.0
+halves it (263.4 / 143.6 / 2 / 6.7), and alpha-guard
+x6 is inert (266.3 / 143.5 / 4). Sink-damping scale
+x2 / x0.5 (245.7 / 251.5), damper kq 0.35 (turb
+ap-kq; 250.7, travel 8.0, qHF 0.666) and the
+exponential-envelope damper lambda 0.6 (242.6,
+travel 0.3, qHF 0.801) do not transfer.
+
+Confirmation MC30: cruise90 + floor1.70 against base
+is validation 263.6 / 198.6 / 2 against
+256.5 / 187.0 / 1, test 302.2 / 165.1 / 4 against
+287.8 / 165.1 / 2; training 263.4 / 143.6 / 2
+against 255.4 / 131.0 / 1. Mean rises on all three
+seed sets (+7 to +14 m), p10 rises or holds, stall
+exceedance rises by 1-2 per 30. It is
+formalized as `cg-human-damper-ramp10-cruise90`
+(ramp10 preset + cruise 9.0 m/s + floor 1.70 m;
+`--tune` overrides still win). Earlier variants are
+unchanged.
+## Scheduler pilot (`cg-human-damper-step`, 2026-12-15)
+
+The pilot does not fly pitch by feedback at all. Following a
+schedule only, the pilot holds the cruise trim CG position
+fixed for the whole cruise and moves smoothly and
+monotonically, at a slow body rate, to the flare position
+once the perceived altitude falls below the flare trigger
+(latched; ballooning back above the trigger does not reverse
+the movement). The launch pull-up is the same monotone
+movement from the exit trim position to the cruise position.
+There is no CG feedback path, so the pilot cannot oscillate
+the CG; oscillatory damping is the automatic elevator
+damper's alone (quiet preset, command slew 2 deg/s).
+Scheduled positions come from the nominal trim table at the
+inner schedule's cruise and flare speeds; tune keys
+`human-step-mode`, `human-step-cruise-offset`,
+`human-step-flare-offset`, `human-flare-trigger`,
+`human-rate` adjust them.
+
+Screening (custom exit, stage3, MC30 training) against the
+feedback reference (cruise smoothing tau 0.3 s / release
+3.0 m, damper slew 2 deg/s: mean 246.4 m, p10 131.0 m,
+stall exceedance 1/30, q HF RMS 0.684 deg/s):
+
+- Bare step to the full flare trim at 0.05 m/s, trigger
+  2.0 m: mean 262.0, p10 140.8, stall 14/30, qHF 0.635.
+  The held flare trim balloons and stalls (single stage2
+  flight: alpha peak 13.9 deg in the float, contact sink
+  0.92 m/s); earlier triggers (2.5-4.0 m) raise p10 but
+  stall exceedance reaches 24-26/30.
+- Flare position forward of trim and slower monotone
+  movement both help: offset +0.05 m gives stall 5/30;
+  rate 0.01-0.02 m/s lowers qHF to 0.47-0.57.
+- Cruise-position offsets of either sign degrade the mean
+  by 26-34 m; the scheduled cruise trim is the right fixed
+  point. Removing the damper costs stall margin (21/30).
+
+Adopted preset: rate 0.015 m/s, trigger 2.5 m, flare offset
++0.03 m. Confirmation MC60, all seed sets (mean / p10 /
+stall / elevator travel / qHF):
+
+| seed set | step preset | feedback reference |
+|---|---|---|
+| training | 290.9 / 147.2 / 21 / 4.6 / 0.523 | 256.3 / 131.0 / 3 / 6.4 / - |
+| validation | 281.4 / 184.2 / 20 / 4.0 / 0.514 | 256.1 / 176.6 / 4 / 6.0 / - |
+| test | 316.7 / 180.3 / 14 / 4.1 / 0.500 | 275.5 / 174.2 / 4 / 6.3 / - |
+
+The scheduler wins mean (+25 to +41 m), p10, elevator
+travel and HF pitch rate on every seed set, and loses stall
+margin decisively (55/180 against 11/180): with no feedback
+the flare float cannot be corrected, so alpha exceedance in
+the float is the price. It is a distance-and-quiet variant,
+not a stall-safe replacement; `cg-human-damper` remains the
+reference where stall margin decides. Data:
+`~/workspace/flight-graphs/cg-step-20261215/`.
+### Cross-division adaptation matrix (2026-12-15)
+
+Each division's winning elements transplanted into the
+other divisions, MC60 custom-exit stage3, mean / p10 /
+stall exceedance / elevator travel / qHF. Training unless
+noted; data `~/workspace/flight-graphs/cross-division-20261215/`.
+Bases: distance slew015 313.6/173.9/3/55.8/0.919, quiet
+exp06-g0110 310.4/176.0/1/28.6/0.741, CG cg-human-damper
+smooth (tau 0.3, release 3.0, damper slew 2) 256.3/131.0/
+3/6.4/0.688.
+
+- **turb170 law package** (cruise 8.5, MacCready 2.0,
+  ksink 0.24, energy-k 0.04, ktheta 0.75, kq 0.35, guard
+  floors, nosedown launch gains; FDI wrapper excluded)
+  into distance: 323.2/172.0/11/59.5/1.234 — mean +9.6 m
+  bought with stall 3->11 and qHF up. Into quiet:
+  306.2/165.9/14/11.8/0.483 — travel and qHF roughly
+  halved, mean -4.2, stall 1->14. Decomposition: removing
+  MacCready changes nothing (quiet 310.6/16 stall,
+  distance 322.4/12); removing cruise 8.5 restores stall
+  (quiet 293.7/4, travel 13.7) at mean -16.7. The slow
+  cruise schedule is the active ingredient both ways: it
+  quiets and stretches the flight, and the long slow
+  flights cross the stall break. Not adopted as a package
+  in either division; the cruise-speed axis itself is the
+  transferable element (see CG below).
+- **Quiet elements into distance:** exp lambda 0.6 +
+  guard 0.110 on slew015 is destructive (296.0/156.8/1/
+  105.0/2.419): the exponential-decay inner loop is not
+  separable from its slew 0.10 pairing. Slew 0.08 alone:
+  311.5/172.9/1/32.0/0.825 training, validation
+  315.6/214.1/4/29.6 against base 320.0/215.6/7/57.3,
+  test 338.5/219.7/5/32.6 against 349.0/217.6/8/58.4 —
+  travel halved and stall down in every seed set, mean
+  -2 to -10 m. A quiet-leaning distance trade, preserved
+  as a tune recipe.
+- **Distance bandwidth into quiet:** slew 0.15
+  (307.1/171.8/1/37.8/0.812) and flare lambda 0.93
+  (308.7/176.7/2/35.8/0.886) both cost mean and
+  activity; the quiet division's authority limit is
+  load-bearing, not slack.
+- **Turb cruise schedule into CG:** `sf-cruise-speed`
+  9.0 gives 269.0/143.1/6/7.1/0.675 training,
+  261.6/175.8/9 validation, 297.6/177.9/9 test against
+  base 256.3/131.0/3, 256.1/176.6/4, 275.5/174.2/4 —
+  mean up in all seed sets (+12.7/+5.5/+22.1), p10 up
+  training/test, stall roughly doubled. Cruise 8.5 is
+  stronger and worse (283.5/164.1/18); 9.2 is milder
+  (259.2/135.5/6). Alpha-guard scale 3 does not recover
+  the stall count (cruise 9.0: 268.7/6; 8.5: 283.2/17):
+  the exceedances are schedule-driven slow-flight alpha,
+  not guard-authority events. Preserved as a tune recipe;
+  adoption needs a stall-side countermeasure that works
+  on the schedule itself.
+- **CG human smoothing into autopilot:** command tau
+  0.3 costs distance (307.4/168.9/1/39.6/1.192) and
+  quiet (294.5/157.7/1/21.9/0.873) mean and raises qHF;
+  the human channel's smoothing does not transfer to the
+  elevator command path.
+
+Summary: elements transfer as trades, not as free wins.
+The cruise-speed schedule is the strongest cross-division
+lever (distance mean, quiet activity, CG mean/p10) and
+its cost is uniformly stall exceedance in long slow
+flights; slew limiting transfers distance->quiet as
+activity halving at small mean cost; inner-loop shape
+(exp lambda) and command smoothing do not transfer
+across their home pairings. Defaults unchanged; all
+variants preserved as tune recipes above.
+## Flare-vibration screening (2026-12-15, stage25 parallel)
+
+Custom-exit, stage3 realistic, MC20 training, slew015 base with tune
+overrides. Flare band is altitude < 4.5 m; metrics are mean distance,
+p10, flare pitch-rate RMS, and flare elevator travel.
+
+| candidate | mean [m] | p10 [m] | flare q RMS [deg/s] | flare elevator travel [deg] |
+|---|---:|---:|---:|---:|
+| base slew015 (ap-ksink 0.24) | 434.1 | 203.0 | 1.354 | 37.8 |
+| ap-ksink=0.12 | 450.8 | 215.1 | 1.242 | 32.4 |
+| ap-ksink=0.06 | 435.9 | 213.9 | 1.190 | 21.1 |
+
+Halving the flare sink gain improves mean, p10, and both vibration
+metrics in this screening; quartering it cuts flare elevator travel
+by 44% at equal mean. Ideal-observation calm flight is already quiet
+(flare q RMS 0.34 deg/s for turb170), so the vibration is a
+realistic-sensor effect entering through the sink-estimate channel.
+Screening only (MC20, one seed set); confirm on MC60 all seed sets
+and the 250 m axes before adopting. Existing variants unchanged.
+
+### Cross-division tournament (2026-12-15, integration)
+
+Parallel branches were integrated preserving every
+variant; stage numbers were made unique in
+docs/survival-250.md (flare turb191-200 = stage 27,
+band-limited detector turb210-216 = stage 28, quiet
+chase quiet1-9 = stage 29, initial elevator / deck
+run = stage 30). No candidate names collided.
+
+Final comparison, same conditions for all: survival-250
+all 44 axes (test seed, 10 candidates; training and
+validation for the top six), custom-exit stage3 MC60
+(training and test), and quiet metrics from a stage2
+single run including 0.05-0.5 Hz band RMS of altitude,
+airspeed and sink rate (the low-frequency phugoid the
+HF metrics miss) plus flare-band travel and q RMS.
+MC60 mean / p10 / stall, travel; stage2 distance /
+travel / qHF / airspeed band RMS:
+
+| candidate | MC training | MC test | stage2 |
+|---|---|---|---|
+| turb170 | 323.7/172.2/11, 60.8 | 367.8/218.3/15, 66.3 | 346.2/35.9/0.698/0.052 |
+| turb181 | 314.3/166.1/9, 57.0 | 365.5/222.2/11, 67.7 | 348.2/23.8/0.623/0.063 |
+| turb199 | 319.2/172.1/12, 30.4 | 355.0/218.8/17, 33.9 | 347.7/16.4/0.559/0.052 |
+| turb212 | law = turb170 | law = turb170 | law = turb170 |
+| quiet1-cruise87 | 313.1/167.1/5, 20.9 | 348.0/215.6/9, 22.3 | 348.4/6.9/0.255/0.051 |
+| cruise87-slew009 | 317.7/176.1/4, 33.2 | 354.9/218.7/11, 35.7 | 350.8/11.0/0.258/0.014 |
+| guardkq-cruise87 | 327.2/176.7/7, 47.6 | 370.1/226.0/17, 52.0 | 349.1/28.9/0.500/0.035 |
+| guard02 | 311.6/171.9/1, 21.2 | 343.6/221.1/9, 23.4 | 349.4/7.5/0.275/0.196 |
+| cg-chase | 287.6/142.5/8, 7.5 | 311.3/192.7/8, 7.0 | 308.4/1.2/0.344/0.039 |
+| cg-step | 290.9/147.2/21, 4.6 | 316.7/180.3/14, 4.1 | 297.0/0.4/0.210/0.080 |
+
+Division verdicts. Distance: guardkq-cruise87 wins
+mean and p10 on both seed sets; the price is stall
+exceedance (17/60 test) and travel. Quiet:
+cruise87-slew009 wins the low-frequency band by a
+factor of about four (airspeed band 0.014 m/s against
+0.051-0.063 for turb/quiet1) at travel 11.0 deg;
+quiet1 wins elevator travel (6.9 deg) and flare travel
+(4.7 deg). guard02 exposes the metric gap: travel and
+qHF are low but the airspeed band is 0.196 m/s, the
+9.35 m/s cruise phugoid. CG: cg-chase wins its division
+on distance; cg-step is quietest in travel but stall
+exceedance 21/60 training rejects it as a headline.
+250 m division: turb212 (see docs/survival-250.md
+stage 31). Overall balanced candidate: turb212 for
+robustness, with quiet1 as the quiet balanced rival;
+no single candidate wins every division. Data:
+`~/workspace/flight-graphs/tournament-20261215/` and
+`tournament-20261215-final-comparison-v2.png`;
+genealogy `controller-phylogeny-20261215e.md`.

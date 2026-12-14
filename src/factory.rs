@@ -60,6 +60,28 @@ pub enum ControllerKind {
     ElevatorAutopilotSlew010,
     /// Autopilot with command slew 0.15 rad/s.
     ElevatorAutopilotSlew015,
+    /// Slew015 with cruise speed 8.5 m/s: distance-division
+    /// mean-leaning variant (mean up on all seed sets, p10
+    /// and stall worse on validation/test).
+    ElevatorAutopilotSlew015Cruise85,
+    /// Slew015 with the turb-family guard pack (guard floor
+    /// cap 0.03 rad, guard pitch floor -0.14 rad), pitch-rate
+    /// gain 0.35, sink gain 0.24, MacCready gain 2.0 and
+    /// cruise 8.7 m/s: distance-division transplant of the
+    /// 250 m division elements (mean and p10 up on all seed
+    /// sets against cruise85, stall exceedance up).
+    ElevatorAutopilotSlew015GuardKqCruise87,
+    /// Guard pack + pitch-rate gain 0.35 + cruise 8.5 m/s:
+    /// the quieter transplant (travel about 35 deg against
+    /// about 50 deg for the cruise87 form, mean slightly
+    /// lower).
+    ElevatorAutopilotSlew015GuardKqCruise85,
+    /// Distance lineage chasing turb181 without the FDI
+    /// wrapper: cruise speed 8.7 m/s with command slew
+    /// tightened to 0.09 rad/s. Stage2 custom exit beats
+    /// turb181 on distance, travel and HF; training MC60
+    /// mean/p10/travel also lead (see docs/controllers.md).
+    ElevatorAutopilotCruise87Slew009,
     /// Autopilot (slew 0.10) plus energy-height-rate outer
     /// loop term (`ap-energy-k`).
     ElevatorEnergy,
@@ -76,6 +98,31 @@ pub enum ControllerKind {
     /// most of the 0.105 stall benefit without its test
     /// p10 loss (stall-leaning quiet variant).
     ElevatorAutopilotExp06G0110,
+    /// exp06-g0110 with command slew 0.08 rad/s: travel
+    /// and HF down about 17% / 6% at equal p10 and stall
+    /// (quiet variant, stage 24).
+    ElevatorAutopilotExp06G0110Slew008,
+    /// exp06-g0110-slew008 with cruise 8.7 m/s and the
+    /// turb-lineage protection transplant (excursion-
+    /// relaxed slew, speed-floor gain, capped/fading
+    /// alpha-guard floor, launch nose-down stiffening):
+    /// the quiet lineage's stage-26 rival to turb181.
+    /// Cruise 8.7 damps the phugoid the 9.35 m/s default
+    /// cruise leaves (airspeed std 0.46 -> 0.11 m/s
+    /// ideal); stage2 distance matches turb181 at about
+    /// 29% of its elevator travel.
+    ElevatorAutopilotExp06G0110Slew008Cruise87,
+    /// slew008 plus the turb guard-floor cap tightened
+    /// (floor cap 0.02 rad, pitch floor -0.18 rad):
+    /// travel and HF down a further about 8% / 8% at
+    /// equal or higher mean (quiet variant, stage 25).
+    ElevatorAutopilotExp06G0110Slew008Guard02,
+    /// exp06 with command slew 0.08 rad/s and alpha guard
+    /// threshold 0.1125 rad (stage-24 quiet variant:
+    /// elevator travel about 18% below exp06-g0110 at equal
+    /// mean and slightly better p10 in all three seed sets,
+    /// validation stall 5/60 against 3/60).
+    ElevatorAutopilotExp06Slew008G01125,
     /// Autopilot (slew 0.10) with trim disturbance observer:
     /// disturbance estimate clamp 0.14 rad (against the
     /// established 0.04 trim-integral clamp) and slew
@@ -109,6 +156,39 @@ pub enum ControllerKind {
     /// Home mask combined: CG by the pilot,
     /// elevator by the damper.
     CgHumanDamper,
+    /// Human CG + damper, quiet cruise smoothing and a
+    /// time-based flare ramp: cruise-only command lag
+    /// (tau 0.3 s, released at 3.0 m), damper command slew
+    /// 2 deg/s, and after the perceived altitude crosses
+    /// the flare start the altitude fed to the inner law
+    /// descends by time over 10 s to a 1.60 m floor, with
+    /// the alpha-guard gain scaled x3. The ramp spreads
+    /// the flare pull over human perception steps instead
+    /// of the altitude schedule's 2-3 quantized steps;
+    /// the raised floor keeps the resulting slow float
+    /// off the stall break (docs/controllers.md).
+    CgHumanDamperRamp10,
+    /// Human CG + damper chasing the turb lineage: ramp10
+    /// recipe plus turb transplants — cruise schedule
+    /// 8.5 m/s, flare speed 7.5 m/s, human gain 0.25,
+    /// alpha-guard x10, damper assist alpha gain 0.5
+    /// (guard-capped) and attitude gain 0.05, vertical-
+    /// fusion estimator (docs/controllers.md).
+    CgHumanDamperChase,
+    /// Ramp10 plus the turb-line cruise-speed transplant:
+    /// inner schedule cruise 9.0 m/s (turb84 settled at
+    /// 8.5 m/s; 8.5 here buys mean at 9/30 stall
+    /// exceedance, 9.0 is the frontier) and the flare
+    /// floor raised to 1.70 m, which halves the cruise
+    /// transplant's stall exceedance. See
+    /// docs/controllers.md.
+    CgHumanDamperRamp10Cruise90,
+    /// Scheduler pilot plus elevator damper: the pilot holds
+    /// the cruise trim CG position fixed and steps once to the
+    /// flare trim position at the flare trigger (no CG
+    /// feedback, hence no pilot-induced CG oscillation);
+    /// damping is the damper's alone.
+    CgHumanDamperStep,
     /// No demand on any channel (the uncontrolled division).
     NoOp,
 }
@@ -128,16 +208,40 @@ impl ControllerKind {
             "elevator-autopilot" => Some(Self::ElevatorAutopilot),
             "elevator-autopilot-slew010" => Some(Self::ElevatorAutopilotSlew010),
             "elevator-autopilot-slew015" => Some(Self::ElevatorAutopilotSlew015),
+            "elevator-autopilot-slew015-cruise85" => Some(Self::ElevatorAutopilotSlew015Cruise85),
+            "elevator-autopilot-slew015-guardkq-cruise87" => {
+                Some(Self::ElevatorAutopilotSlew015GuardKqCruise87)
+            }
+            "elevator-autopilot-slew015-guardkq-cruise85" => {
+                Some(Self::ElevatorAutopilotSlew015GuardKqCruise85)
+            }
+            "elevator-autopilot-cruise87-slew009" => Some(Self::ElevatorAutopilotCruise87Slew009),
             "elevator-energy" => Some(Self::ElevatorEnergy),
             "elevator-autopilot-exp06" => Some(Self::ElevatorAutopilotExp06),
             "elevator-autopilot-exp06-flare075" => Some(Self::ElevatorAutopilotExp06Flare075),
             "elevator-autopilot-exp06-g0110" => Some(Self::ElevatorAutopilotExp06G0110),
+            "elevator-autopilot-exp06-g0110-slew008" => {
+                Some(Self::ElevatorAutopilotExp06G0110Slew008)
+            }
+            "elevator-autopilot-exp06-g0110-slew008-cruise87" => {
+                Some(Self::ElevatorAutopilotExp06G0110Slew008Cruise87)
+            }
+            "elevator-autopilot-exp06-g0110-slew008-guard02" => {
+                Some(Self::ElevatorAutopilotExp06G0110Slew008Guard02)
+            }
+            "elevator-autopilot-exp06-slew008-g01125" => {
+                Some(Self::ElevatorAutopilotExp06Slew008G01125)
+            }
             "elevator-autopilot-dob" => Some(Self::ElevatorAutopilotDob),
             "elevator-ideal-tuned" => Some(Self::ElevatorIdealTuned),
             "cg-human" => Some(Self::CgHuman),
             "cg-human-tuned" => Some(Self::CgHumanTuned),
             "combined-separated" => Some(Self::CombinedSeparated),
             "cg-human-damper" => Some(Self::CgHumanDamper),
+            "cg-human-damper-ramp10" => Some(Self::CgHumanDamperRamp10),
+            "cg-human-damper-chase" => Some(Self::CgHumanDamperChase),
+            "cg-human-damper-ramp10-cruise90" => Some(Self::CgHumanDamperRamp10Cruise90),
+            "cg-human-damper-step" => Some(Self::CgHumanDamperStep),
             "hands-off" | "noop" => Some(Self::NoOp),
             _ => StateFeedbackRevision::parse(value).map(Self::StateFeedback),
         }
@@ -153,16 +257,36 @@ impl ControllerKind {
             Self::ElevatorAutopilot => "elevator-autopilot",
             Self::ElevatorAutopilotSlew010 => "elevator-autopilot-slew010",
             Self::ElevatorAutopilotSlew015 => "elevator-autopilot-slew015",
+            Self::ElevatorAutopilotSlew015Cruise85 => "elevator-autopilot-slew015-cruise85",
+            Self::ElevatorAutopilotSlew015GuardKqCruise87 => {
+                "elevator-autopilot-slew015-guardkq-cruise87"
+            }
+            Self::ElevatorAutopilotSlew015GuardKqCruise85 => {
+                "elevator-autopilot-slew015-guardkq-cruise85"
+            }
+            Self::ElevatorAutopilotCruise87Slew009 => "elevator-autopilot-cruise87-slew009",
             Self::ElevatorEnergy => "elevator-energy",
             Self::ElevatorAutopilotExp06 => "elevator-autopilot-exp06",
             Self::ElevatorAutopilotExp06Flare075 => "elevator-autopilot-exp06-flare075",
             Self::ElevatorAutopilotExp06G0110 => "elevator-autopilot-exp06-g0110",
+            Self::ElevatorAutopilotExp06G0110Slew008 => "elevator-autopilot-exp06-g0110-slew008",
+            Self::ElevatorAutopilotExp06G0110Slew008Cruise87 => {
+                "elevator-autopilot-exp06-g0110-slew008-cruise87"
+            }
+            Self::ElevatorAutopilotExp06G0110Slew008Guard02 => {
+                "elevator-autopilot-exp06-g0110-slew008-guard02"
+            }
+            Self::ElevatorAutopilotExp06Slew008G01125 => "elevator-autopilot-exp06-slew008-g01125",
             Self::ElevatorAutopilotDob => "elevator-autopilot-dob",
             Self::ElevatorIdealTuned => "elevator-ideal-tuned",
             Self::CgHuman => "cg-human",
             Self::CgHumanTuned => "cg-human-tuned",
             Self::CombinedSeparated => "combined-separated",
             Self::CgHumanDamper => "cg-human-damper",
+            Self::CgHumanDamperRamp10 => "cg-human-damper-ramp10",
+            Self::CgHumanDamperChase => "cg-human-damper-chase",
+            Self::CgHumanDamperRamp10Cruise90 => "cg-human-damper-ramp10-cruise90",
+            Self::CgHumanDamperStep => "cg-human-damper-step",
             Self::NoOp => "hands-off",
         }
     }
@@ -179,15 +303,27 @@ impl ControllerKind {
             | Self::ElevatorAutopilot
             | Self::ElevatorAutopilotSlew010
             | Self::ElevatorAutopilotSlew015
+            | Self::ElevatorAutopilotSlew015Cruise85
+            | Self::ElevatorAutopilotSlew015GuardKqCruise87
+            | Self::ElevatorAutopilotSlew015GuardKqCruise85
+            | Self::ElevatorAutopilotCruise87Slew009
             | Self::ElevatorEnergy
             | Self::ElevatorAutopilotExp06
             | Self::ElevatorAutopilotExp06Flare075
             | Self::ElevatorAutopilotExp06G0110
+            | Self::ElevatorAutopilotExp06G0110Slew008
+            | Self::ElevatorAutopilotExp06G0110Slew008Cruise87
+            | Self::ElevatorAutopilotExp06G0110Slew008Guard02
+            | Self::ElevatorAutopilotExp06Slew008G01125
             | Self::ElevatorAutopilotDob
             | Self::ElevatorIdealTuned => ActuatorMask::ELEVATOR_ONLY,
-            Self::Combined | Self::CombinedSeparated | Self::CgHumanDamper => {
-                ActuatorMask::COMBINED
-            }
+            Self::Combined
+            | Self::CombinedSeparated
+            | Self::CgHumanDamper
+            | Self::CgHumanDamperRamp10
+            | Self::CgHumanDamperChase => ActuatorMask::COMBINED,
+            Self::CgHumanDamperRamp10Cruise90 => ActuatorMask::COMBINED,
+            Self::CgHumanDamperStep => ActuatorMask::COMBINED,
             Self::NoOp => ActuatorMask::UNCONTROLLED,
         }
     }
@@ -202,11 +338,20 @@ impl ControllerKind {
             Self::ElevatorAutopilot
             | Self::ElevatorAutopilotSlew010
             | Self::ElevatorAutopilotSlew015
+            | Self::ElevatorAutopilotSlew015Cruise85
+            | Self::ElevatorAutopilotSlew015GuardKqCruise87
+            | Self::ElevatorAutopilotSlew015GuardKqCruise85
+            | Self::ElevatorAutopilotCruise87Slew009
             | Self::ElevatorEnergy
             | Self::ElevatorAutopilotExp06
             | Self::ElevatorAutopilotExp06Flare075
             | Self::ElevatorAutopilotExp06G0110
-            | Self::ElevatorAutopilotDob => EstimatorKind::VerticalFusion,
+            | Self::ElevatorAutopilotExp06G0110Slew008
+            | Self::ElevatorAutopilotExp06G0110Slew008Cruise87
+            | Self::ElevatorAutopilotExp06G0110Slew008Guard02
+            | Self::ElevatorAutopilotExp06Slew008G01125
+            | Self::ElevatorAutopilotDob
+            | Self::CgHumanDamperChase => EstimatorKind::VerticalFusion,
             _ => EstimatorKind::Legacy,
         }
     }
@@ -321,6 +466,9 @@ pub const TUNE_KEYS: &[&str] = &[
     "ap-maccready-tau",
     "ap-maccready-cap",
     "ap-maccready-fade",
+    "ap-capture-heading",
+    "ap-theta-tau-flare",
+    "ap-sink-tau",
     "est-beta",
     "human-delay",
     "human-decision",
@@ -337,6 +485,9 @@ pub const TUNE_KEYS: &[&str] = &[
     "human-alpha-guard-scale",
     "human-command-tau",
     "human-command-release-alt",
+    "human-step-mode",
+    "human-step-cruise-offset",
+    "human-step-flare-offset",
     "sep-kq",
     "sep-hp-tau",
     "sep-slew-deg-s",
@@ -354,6 +505,16 @@ pub const TUNE_KEYS: &[&str] = &[
     "damper-exp-band-deg-s",
     "damper-exp-robust",
     "damper-exp-hold-s",
+    "damper-assist-speed-gain",
+    "damper-assist-cruise",
+    "damper-assist-flare-speed",
+    "damper-assist-theta-gain",
+    "damper-assist-theta-ref-deg",
+    "damper-assist-alpha-gain",
+    "damper-assist-alpha-threshold",
+    "damper-assist-sink-gain",
+    "damper-assist-sink-ref",
+    "damper-assist-limit-deg",
 ];
 
 /// Nominal aircraft knowledge for one scenario, assembled from
@@ -553,10 +714,18 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
         ControllerKind::ElevatorAutopilot
         | ControllerKind::ElevatorAutopilotSlew010
         | ControllerKind::ElevatorAutopilotSlew015
+        | ControllerKind::ElevatorAutopilotSlew015Cruise85
+        | ControllerKind::ElevatorAutopilotSlew015GuardKqCruise87
+        | ControllerKind::ElevatorAutopilotSlew015GuardKqCruise85
+        | ControllerKind::ElevatorAutopilotCruise87Slew009
         | ControllerKind::ElevatorEnergy
         | ControllerKind::ElevatorAutopilotExp06
         | ControllerKind::ElevatorAutopilotExp06Flare075
         | ControllerKind::ElevatorAutopilotExp06G0110
+        | ControllerKind::ElevatorAutopilotExp06G0110Slew008
+        | ControllerKind::ElevatorAutopilotExp06G0110Slew008Cruise87
+        | ControllerKind::ElevatorAutopilotExp06G0110Slew008Guard02
+        | ControllerKind::ElevatorAutopilotExp06Slew008G01125
         | ControllerKind::ElevatorAutopilotDob => {
             let mut params = AutopilotParams::default();
             match spec.kind {
@@ -565,22 +734,74 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
                     params.command_slew_rad_s = 0.10;
                     params.dob_limit_rad = 0.14;
                 }
-                ControllerKind::ElevatorAutopilotSlew015 => params.command_slew_rad_s = 0.15,
+                ControllerKind::ElevatorAutopilotSlew015
+                | ControllerKind::ElevatorAutopilotSlew015Cruise85 => {
+                    params.command_slew_rad_s = 0.15
+                }
+                ControllerKind::ElevatorAutopilotSlew015GuardKqCruise87
+                | ControllerKind::ElevatorAutopilotSlew015GuardKqCruise85 => {
+                    params.command_slew_rad_s = 0.15;
+                    params.guard_floor_cap_rad = 0.03;
+                    params.guard_pitch_floor_rad = -0.14;
+                    params.pitch_rate_gain = 0.35;
+                    if spec.kind == ControllerKind::ElevatorAutopilotSlew015GuardKqCruise87 {
+                        params.sink_pitch_gain_rad_per_mps = 0.24;
+                        params.maccready_gain = 2.0;
+                    }
+                }
+                ControllerKind::ElevatorAutopilotCruise87Slew009 => {
+                    params.command_slew_rad_s = 0.09
+                }
                 ControllerKind::ElevatorEnergy => {
                     params.command_slew_rad_s = 0.10;
                     params.energy_rate_gain_rad_per_mps = 0.02;
                 }
                 ControllerKind::ElevatorAutopilotExp06
                 | ControllerKind::ElevatorAutopilotExp06Flare075
-                | ControllerKind::ElevatorAutopilotExp06G0110 => {
+                | ControllerKind::ElevatorAutopilotExp06G0110
+                | ControllerKind::ElevatorAutopilotExp06G0110Slew008
+                | ControllerKind::ElevatorAutopilotExp06G0110Slew008Cruise87
+                | ControllerKind::ElevatorAutopilotExp06G0110Slew008Guard02
+                | ControllerKind::ElevatorAutopilotExp06Slew008G01125 => {
                     params.command_slew_rad_s = 0.10;
                     params.exp_decay_lambda_per_s = 0.6;
                     params.exp_command_ff = 0.0;
                     if spec.kind == ControllerKind::ElevatorAutopilotExp06Flare075 {
                         params.exp_decay_lambda_flare_per_s = 0.75;
                     }
-                    if spec.kind == ControllerKind::ElevatorAutopilotExp06G0110 {
+                    if spec.kind == ControllerKind::ElevatorAutopilotExp06G0110
+                        || spec.kind == ControllerKind::ElevatorAutopilotExp06G0110Slew008
+                        || spec.kind == ControllerKind::ElevatorAutopilotExp06G0110Slew008Cruise87
+                        || spec.kind == ControllerKind::ElevatorAutopilotExp06G0110Slew008Guard02
+                    {
                         params.alpha_guard_threshold_rad = 0.110;
+                    }
+                    if spec.kind == ControllerKind::ElevatorAutopilotExp06G0110Slew008
+                        || spec.kind == ControllerKind::ElevatorAutopilotExp06G0110Slew008Cruise87
+                        || spec.kind == ControllerKind::ElevatorAutopilotExp06G0110Slew008Guard02
+                    {
+                        params.command_slew_rad_s = 0.08;
+                    }
+                    if spec.kind == ControllerKind::ElevatorAutopilotExp06G0110Slew008Cruise87 {
+                        // Turb-lineage protection transplant
+                        // (stage 26); --tune overrides below.
+                        params.slew_relax_max_rad_s = 0.3;
+                        params.speed_floor_gain_rad_per_mps = 0.12;
+                        params.guard_floor_cap_rad = 0.03;
+                        params.guard_pitch_floor_rad = -0.14;
+                        params.nosedown_pitch_gain_extra = 0.45;
+                        params.nosedown_launch_only = 1.0;
+                        params.launch_fade_s = 6.0;
+                        params.guard_pitch_floor_launch_rad = -0.03;
+                        params.capture_launch_heading = 1.0;
+                    }
+                    if spec.kind == ControllerKind::ElevatorAutopilotExp06G0110Slew008Guard02 {
+                        params.guard_floor_cap_rad = 0.02;
+                        params.guard_pitch_floor_rad = -0.18;
+                    }
+                    if spec.kind == ControllerKind::ElevatorAutopilotExp06Slew008G01125 {
+                        params.command_slew_rad_s = 0.08;
+                        params.alpha_guard_threshold_rad = 0.1125;
                     }
                 }
                 _ => {}
@@ -588,18 +809,43 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
             for (key, value) in spec.tune {
                 params.apply_tune(key, *value);
             }
+            let mut schedule = tune_sf_gains(sf_gains(current)).schedule;
+            if !spec.tune.iter().any(|(key, _)| key == "sf-cruise-speed") {
+                match spec.kind {
+                    ControllerKind::ElevatorAutopilotExp06G0110Slew008Cruise87
+                    | ControllerKind::ElevatorAutopilotSlew015GuardKqCruise87 => {
+                        schedule.cruise_speed_mps = 8.7;
+                    }
+                    ControllerKind::ElevatorAutopilotSlew015Cruise85
+                    | ControllerKind::ElevatorAutopilotSlew015GuardKqCruise85 => {
+                        schedule.cruise_speed_mps = 8.5;
+                    }
+                    _ => {}
+                }
+            }
+            if spec.kind == ControllerKind::ElevatorAutopilotCruise87Slew009
+                && !spec.tune.iter().any(|(key, _)| key == "sf-cruise-speed")
+            {
+                schedule.cruise_speed_mps = 8.7;
+            }
             Box::new(
                 ElevatorAutopilot::new(
                     info.trim_table.clone(),
                     info.launch_heading_rad,
-                    tune_sf_gains(sf_gains(current)).schedule,
+                    schedule,
                     info.initial_pilot_position_m,
                     params,
                 )
                 .with_limits(info.limits),
             )
         }
-        ControllerKind::CgHuman | ControllerKind::CgHumanTuned | ControllerKind::CgHumanDamper => {
+        ControllerKind::CgHuman
+        | ControllerKind::CgHumanTuned
+        | ControllerKind::CgHumanDamper
+        | ControllerKind::CgHumanDamperRamp10
+        | ControllerKind::CgHumanDamperChase
+        | ControllerKind::CgHumanDamperRamp10Cruise90
+        | ControllerKind::CgHumanDamperStep => {
             let tuned = spec.kind != ControllerKind::CgHuman;
             let mut params = HumanParams::default();
             if tuned {
@@ -611,9 +857,62 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
                 // re-excites it through the reaction delay.
                 params.position_rate_mps = 0.05;
             }
+            if spec.kind == ControllerKind::CgHumanDamperStep {
+                // Scheduler preset: step mode on, scheduled
+                // positions from the nominal trim table at the
+                // cruise and flare speeds of the inner schedule.
+                params.step_mode = 1.0;
+                // Screened preset (MC30 training, stage3):
+                // slow monotone body movement, flare trigger
+                // 2.5 m, flare position 3 cm forward of the
+                // flare trim (the full trim step balloons and
+                // stalls; see docs/controllers.md).
+                params.position_rate_mps = 0.015;
+                params.flare_trigger_altitude_m = 2.5;
+                params.step_flare_offset_m = 0.03;
+                let schedule = tune_sf_gains(sf_gains(current)).schedule;
+                let trim_position_at = |speed: f64| {
+                    let table = &info.trim_table;
+                    if speed <= table[0].speed_mps {
+                        return table[0].pilot_position_m;
+                    }
+                    for pair in table.windows(2) {
+                        if speed <= pair[1].speed_mps {
+                            let f = (speed - pair[0].speed_mps)
+                                / (pair[1].speed_mps - pair[0].speed_mps);
+                            return pair[0].pilot_position_m
+                                + f * (pair[1].pilot_position_m - pair[0].pilot_position_m);
+                        }
+                    }
+                    table[table.len() - 1].pilot_position_m
+                };
+                params.step_cruise_position_m = trim_position_at(schedule.cruise_speed_mps);
+                params.step_flare_position_m = trim_position_at(schedule.flare_speed_mps);
+            }
             let mut gain_scale = if tuned { 0.4 } else { 1.0 };
             let mut flare_start_altitude_m = None;
             let mut alpha_guard_scale = 1.0;
+            if matches!(
+                spec.kind,
+                ControllerKind::CgHumanDamperRamp10
+                    | ControllerKind::CgHumanDamperChase
+                    | ControllerKind::CgHumanDamperRamp10Cruise90
+            ) {
+                // Preset recipe (see the variant docs);
+                // explicit --tune overrides below still win.
+                params.command_tau_s = 0.3;
+                params.command_release_altitude_m = 3.0;
+                params.flare_time_ramp_s = 10.0;
+                params.flare_contact_altitude_m = 1.60;
+                alpha_guard_scale = 3.0;
+                if spec.kind == ControllerKind::CgHumanDamperRamp10Cruise90 {
+                    params.flare_contact_altitude_m = 1.70;
+                }
+            }
+            if spec.kind == ControllerKind::CgHumanDamperChase {
+                gain_scale = 0.25;
+                alpha_guard_scale = 10.0;
+            }
             for (key, value) in spec.tune {
                 params.apply_tune(key, *value);
                 if key == "human-gain-scale" {
@@ -627,6 +926,21 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
                 }
             }
             let mut gains = tune_sf_gains(sf_gains(current));
+            if spec.kind == ControllerKind::CgHumanDamperChase
+                && !spec.tune.iter().any(|(key, _)| key == "sf-cruise-speed")
+            {
+                gains.schedule.cruise_speed_mps = 8.5;
+            }
+            if spec.kind == ControllerKind::CgHumanDamperChase
+                && !spec.tune.iter().any(|(key, _)| key == "sf-flare-speed")
+            {
+                gains.schedule.flare_speed_mps = 7.5;
+            }
+            if spec.kind == ControllerKind::CgHumanDamperRamp10Cruise90
+                && !spec.tune.iter().any(|(key, _)| key == "sf-cruise-speed")
+            {
+                gains.schedule.cruise_speed_mps = 9.0;
+            }
             if let Some(start) = flare_start_altitude_m {
                 // Raising the flare start altitude spreads the
                 // altitude-based flare over more perception
@@ -645,8 +959,28 @@ fn build_law(spec: &BuildSpec<'_>, info: &NominalAircraftInfo) -> Box<dyn Contro
                     .with_limits(info.limits),
                 params,
             );
-            if spec.kind == ControllerKind::CgHumanDamper {
+            if matches!(
+                spec.kind,
+                ControllerKind::CgHumanDamper
+                    | ControllerKind::CgHumanDamperRamp10
+                    | ControllerKind::CgHumanDamperChase
+                    | ControllerKind::CgHumanDamperRamp10Cruise90
+                    | ControllerKind::CgHumanDamperStep
+            ) {
                 let mut damper_params = DamperParams::default();
+                if matches!(
+                    spec.kind,
+                    ControllerKind::CgHumanDamperRamp10
+                        | ControllerKind::CgHumanDamperChase
+                        | ControllerKind::CgHumanDamperRamp10Cruise90
+                        | ControllerKind::CgHumanDamperStep
+                ) {
+                    damper_params.cmd_slew_rad_s = 2.0_f64.to_radians();
+                }
+                if spec.kind == ControllerKind::CgHumanDamperChase {
+                    damper_params.assist_alpha_gain = 0.5;
+                    damper_params.assist_theta_gain = 0.05;
+                }
                 for (key, value) in spec.tune {
                     damper_params.apply_tune(key, *value);
                 }
@@ -684,11 +1018,23 @@ mod tests {
             "elevator-autopilot",
             "elevator-autopilot-slew010",
             "elevator-autopilot-slew015",
+            "elevator-autopilot-slew015-cruise85",
+            "elevator-autopilot-slew015-guardkq-cruise87",
+            "elevator-autopilot-slew015-guardkq-cruise85",
+            "elevator-autopilot-cruise87-slew009",
             "elevator-energy",
             "elevator-autopilot-exp06",
             "elevator-autopilot-exp06-flare075",
             "elevator-autopilot-exp06-g0110",
+            "elevator-autopilot-exp06-g0110-slew008",
+            "elevator-autopilot-exp06-g0110-slew008-cruise87",
+            "elevator-autopilot-exp06-g0110-slew008-guard02",
+            "elevator-autopilot-exp06-slew008-g01125",
             "elevator-autopilot-dob",
+            "cg-human-damper",
+            "cg-human-damper-ramp10",
+            "cg-human-damper-chase",
+            "cg-human-damper-ramp10-cruise90",
         ] {
             let kind = ControllerKind::parse(name).expect(name);
             assert_eq!(kind.name(), name);

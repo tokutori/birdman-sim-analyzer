@@ -20,7 +20,7 @@ use crate::sim::environment::Rng;
 use crate::sim::realworld::{
     ERROR_ITEMS, RealWorldConfig, SeedSet, error_draws, wilson_interval_95,
 };
-use crate::sim::{ExitState, FlightTermination, RunSpec, run_flight};
+use crate::sim::{DeckRun, ExitState, FlightTermination, RunSpec, run_flight};
 
 /// Whether a Monte Carlo run enters the distance/contact
 /// statistics: only finite water-contact runs do. Time-limit runs
@@ -70,6 +70,8 @@ pub(crate) fn run_monte_carlo(
     sigma_scale: f64,
     exit_speed_sigma_mps: f64,
     exit_pitch_sigma_deg: f64,
+    initial_elevator_rad: f64,
+    deck_run: Option<DeckRun>,
 ) -> Result<(), Box<dyn Error>> {
     let base_conditions = base.conditions.unwrap_or_else(RealWorldConfig::stage3);
     // Stall break from the single aircraft constant, not a rounded
@@ -136,6 +138,8 @@ pub(crate) fn run_monte_carlo(
             conditions: config,
             record_samples: true,
             stop_distance_m: None,
+            initial_elevator_rad,
+            deck_run,
         })?;
         if save_runs.contains(&run_index) {
             std::fs::create_dir_all(out_dir)?;
@@ -388,6 +392,8 @@ pub(crate) fn run_error_sensitivity(
                 conditions: config,
                 record_samples: true,
                 stop_distance_m: None,
+                initial_elevator_rad: 0.0,
+                deck_run: None,
             })?;
             let last = run.samples.last().ok_or("empty flight")?;
             let max_alpha = run
